@@ -9,7 +9,7 @@ const OUTCOMES = new Set(["started", "completed", "deferred", "cancelled", "fail
 const PHASES = new Set(["engine", "maintenance-skip", "cut-skip", "cut", "prestep", "official-compaction",
   "official-summary", "catalog-load-failed", "takeover", "shadow-access"]);
 const REASONS = new Set(["below-min-tokens", "above-big-gate", "official-checkpoint", "cooldown", "no-legal-span",
-  "tail-too-long", "low-gain", "capture-catchup", "maintenance-aborted", "maintenance-failed", "cut-not-committed",
+  "tail-too-long", "low-gain", "capture-catchup", "output-recovery", "maintenance-aborted", "maintenance-failed", "cut-not-committed",
   "cut-failed", "no-reduction", "invalid-pressure-config", "activation-failed", "ESHADOWACCESS"]);
 const ENGINES = new Set(["cloud", "local"]);
 const SOURCES = new Set(["config", "env", "address", "provider", "invalid-address", "unknown"]);
