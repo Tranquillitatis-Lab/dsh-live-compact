@@ -8,6 +8,8 @@
  * Open background jobs do not delay the cut; the card records that they were still running.
  */
 
+import { readEngineSetting } from "./settings.js";
+
 const MARK = "Spine extract.";
 const KEEP_BUDGET = 8000;
 const TEXTUAL = new Set(["text", "input_text", "output_text"]);
@@ -786,9 +788,9 @@ export function resolveProviderBaseURL({
   return catalogProviderURL(provider, catalog, model);
 }
 
-export function resolveEngine({ provider = "", baseURL = "", env = process.env } = {}) {
-  const override = String(env.SPINE_ENGINE || "").trim().toLowerCase();
-  if (override === "local" || override === "cloud") return { engine: override, source: "env" };
+export function resolveEngine({ provider = "", baseURL = "", env = process.env, config } = {}) {
+  const override = readEngineSetting(config, env);
+  if (override.engine === "local" || override.engine === "cloud") return override;
   if (/strata/i.test(String(provider || ""))) return { engine: "local", source: "provider" };
   if (provider === "deepseek-account" && baseURL) {
     try {

@@ -20,7 +20,7 @@ import { Worker } from "node:worker_threads";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { contextProperty, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
-import { DEFAULTS, engineConfig, readSettings } from "./settings.js";
+import { configuredShadowMaxMb, DEFAULTS, engineConfig, readSettings } from "./settings.js";
 import { attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, isToolFailure, jobCutDecision, keptToolRounds, messageText, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, PRUNE_MARKER, rawExcerptText, rawName, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw } from "./raw.js";
 import {
@@ -49,6 +49,8 @@ import { activeCompactionPeers, warnCompactionStandDown } from "./gate.js";
 
 const PI_AI_CATALOG = "@earendil-works/pi-ai/providers/all";
 const PI_AI_PACKAGE = "@earendil-works/pi-ai";
+const CATALOG_RETRY_MS = 60_000;
+const CATALOG_RETRIES = 5;
 
 function startMaintenanceStatus(state, turn, turnEndSeq) {
   const hasTurn = Number.isSafeInteger(turn) && turn >= 0;
@@ -65,13 +67,33 @@ function startMaintenanceStatus(state, turn, turnEndSeq) {
   return observation;
 }
 
-function endMaintenanceStatus(observation, outcome, signal) {
+function endMaintenanceStatus(observation, outcome, signal, state, catalogReady) {
   if (!observation) return;
   let result = "failed";
   if (outcome === true) result = "completed";
   else if (signal?.aborted) result = "cancelled";
   else if (outcome === null) result = "deferred";
-  appendMaintenanceStatus(shadowDirectory(), { ...observation, result });
+  appendMaintenanceStatus(shadowDirectory(), {
+    ...observation,
+    result,
+    reason: result === "cancelled" ? "maintenance-aborted" : observation.reason,
+    engine: state.engine ?? null,
+    engineSource: state.engineSource ?? null,
+    catalogReady,
+  });
+}
+
+function buildCheckpointMessage(summary, source) {
+  return createUserMessage({
+    content: [{ type: "text", text: `${CHECKPOINT_PREAMBLE}\n\n${MARK}` }, ...summary],
+    source,
+  });
+}
+
+function estimateCheckpoint(tokenMeter, message) {
+  return typeof tokenMeter.estimateMessage === "function"
+    ? tokenMeter.estimateMessage(message)
+    : Math.ceil(JSON.stringify(message.content || []).length / 4) + 8;
 }
 
 // DSH emits these user/message records as host bookkeeping. They are carried in
@@ -158,11 +180,19 @@ function catalogPackageRoots(anchor) {
   return roots;
 }
 
-async function importCatalogFromPackage(root) {
+function catalogError(errors, pathKind, error) {
+  const code = error?.code;
+  errors.add(`${pathKind}:${typeof code === "string" && /^(?:ERR_[A-Z0-9_]+|E[A-Z0-9_]+|MODULE_NOT_FOUND)$/.test(code) ? code : "LOAD_FAILED"}`);
+}
+
+async function importCatalogFromPackage(root, errors) {
   const packageFile = join(root, "package.json");
   if (!existsSync(packageFile)) return [];
   let packageJson;
-  try { packageJson = JSON.parse(readFileSync(packageFile, "utf8")); } catch { return []; }
+  try { packageJson = JSON.parse(readFileSync(packageFile, "utf8")); } catch (error) {
+    catalogError(errors, "package-manifest", error);
+    return [];
+  }
   const target = catalogExportTarget(packageJson.exports?.["./providers/all"]);
   const candidates = target
     ? [resolvePath(root, target)]
@@ -171,7 +201,8 @@ async function importCatalogFromPackage(root) {
     try {
       const normalized = normalizeCatalogModule(await import(pathToFileURL(candidate).href));
       if (normalized.length) return normalized;
-    } catch {}
+      errors.add("package-entry:EMPTY_CATALOG");
+    } catch (error) { catalogError(errors, "package-entry", error); }
   }
   return [];
 }
@@ -197,29 +228,38 @@ function normalizeCatalogModule(loaded) {
 }
 
 async function loadPiAiCatalog() {
+  const errors = new Set();
   try {
-    return normalizeCatalogModule(await import(PI_AI_CATALOG));
-  } catch {}
+    const catalog = normalizeCatalogModule(await import(PI_AI_CATALOG));
+    if (catalog.length) return { catalog };
+    errors.add("esm:EMPTY_CATALOG");
+  } catch (error) { catalogError(errors, "esm", error); }
   try {
     const resolved = typeof import.meta.resolve === "function" ? import.meta.resolve(PI_AI_CATALOG) : null;
-    if (resolved) return normalizeCatalogModule(await import(resolved));
-  } catch {}
+    if (resolved) {
+      const catalog = normalizeCatalogModule(await import(resolved));
+      if (catalog.length) return { catalog };
+      errors.add("esm-resolve:EMPTY_CATALOG");
+    }
+  } catch (error) { catalogError(errors, "esm-resolve", error); }
   const anchors = [import.meta.url];
-  try {
-    if (process.argv[1]) anchors.push(pathToFileURL(process.argv[1]).href);
-  } catch {}
-  for (const anchor of anchors) {
+  for (const filename of [process.argv[1], process.execPath]) {
+    if (!filename) continue;
+    try { anchors.push(pathToFileURL(filename).href); } catch (error) { catalogError(errors, "anchor", error); }
+  }
+  for (const anchor of new Set(anchors)) {
     for (const root of catalogPackageRoots(anchor)) {
-      const normalized = await importCatalogFromPackage(root);
-      if (normalized.length) return normalized;
+      const catalog = await importCatalogFromPackage(root, errors);
+      if (catalog.length) return { catalog };
     }
     try {
       const loaded = createRequire(anchor)(PI_AI_CATALOG);
-      const normalized = normalizeCatalogModule(loaded);
-      if (normalized.length) return normalized;
-    } catch {}
+      const catalog = normalizeCatalogModule(loaded);
+      if (catalog.length) return { catalog };
+      errors.add("require:EMPTY_CATALOG");
+    } catch (error) { catalogError(errors, "require", error); }
   }
-  return [];
+  return { catalog: [], errors: [...errors] };
 }
 
 const { BasicCompactionEngine } = await loadBase();
@@ -933,7 +973,7 @@ function saveShadowBodyImpl(
 ) {
   const shadow = shadowDirectory();
   const file = shadowFilePath(shadowFile, warnKey);
-  const cap = shadowMaxBytes();
+  const cap = shadowMaxBytes(process.env, configuredShadowMaxMb(this.liveConfig));
   const result = saveShadowTransaction({
     shadow,
     file,
@@ -1264,6 +1304,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   pruneGuarded = false;
   catalogCache = [];
   catalogPromise = null;
+  catalogFailures = 0;
+  catalogRetryAt = 0;
+  catalogErrors = [];
+  catalogFailureRecorded = false;
   __originalPruneSession = null;
   disposed = false;
 
@@ -1392,14 +1436,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const waitForInit = deferActivation && (effective.auto === undefined || effective.auto === true);
     super(ctx, waitForInit ? { ...effective, auto: false } : effective);
     this.persistCapture = true;
-    this.catalogPromise = loadPiAiCatalog().then((catalog) => {
-      this.catalogCache = catalog;
-      if (!catalog.length) this.catalogPromise = null;
-      return catalog;
-    }).catch(() => {
-      this.catalogPromise = null;
-      return [];
-    });
+    this.catalogProviders();
     if (process.env.SPINE_ENGINE_FAIL === "after-super") throw new Error("spine: after super");
     this.liveConfig = config;
     if (!deferActivation) this.registerLifecycle(ctx, strictActivation);
@@ -1506,26 +1543,30 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   recordDecision(state, record = {}) {
     const key = state?.key || DEFAULT_KEY;
-    const prefix = `${key}\0`;
-    const session = liveAgentOf(state)?.session;
-    this.reconcileCardRawPaths(state, session);
-    const protectPaths = [];
-    if (state?.lastCardPath) protectPaths.push(state.lastCardPath);
-    for (const rawPath of state?.cardRawPaths || []) {
-      if (!rawPath) continue;
-      protectPaths.push(rawPath, `${rawPath}.meta.json`);
-    }
-    const liveIds = new Set();
-    for (const seq of session?.surface?.nodes || []) {
-      const event = session.eventAt?.(seq);
-      const id = event?.type === "tool/result" ? event.data?.message?.toolCallId : "";
-      if (id) liveIds.add(id);
-    }
-    for (const [rawKey, raw] of this.rawSeen || []) {
-      if (!rawKey.startsWith(prefix) || !raw?.path || !liveIds.has(rawKey.slice(prefix.length))) continue;
-      protectPaths.push(raw.path, `${raw.path}.meta.json`);
-    }
-    return appendDecision(shadowDirectory(), { sid: key, ...record }, { protectPaths });
+    return appendDecision(shadowDirectory(), { sid: key, ...record }, {
+      cap: shadowMaxBytes(process.env, configuredShadowMaxMb(this.liveConfig)),
+      protectPaths: () => {
+        const prefix = `${key}\0`;
+        const session = liveAgentOf(state)?.session;
+        this.reconcileCardRawPaths(state, session);
+        const protectPaths = [];
+        if (state?.lastCardPath) protectPaths.push(state.lastCardPath);
+        for (const rawPath of state?.cardRawPaths || []) {
+          if (rawPath) protectPaths.push(rawPath, `${rawPath}.meta.json`);
+        }
+        const liveIds = new Set();
+        for (const seq of session?.surface?.nodes || []) {
+          const event = session.eventAt?.(seq);
+          const id = event?.type === "tool/result" ? event.data?.message?.toolCallId : "";
+          if (id) liveIds.add(id);
+        }
+        for (const [rawKey, raw] of this.rawSeen || []) {
+          if (!rawKey.startsWith(prefix) || !raw?.path || !liveIds.has(rawKey.slice(prefix.length))) continue;
+          protectPaths.push(raw.path, `${raw.path}.meta.json`);
+        }
+        return protectPaths;
+      },
+    });
   }
 
   reconcileCardRawPaths(state, session) {
@@ -1722,7 +1763,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         }
         if (stoppingTurn !== undefined) this.queueOutputRecovery(agent, signal, stoppingTurn, events);
       } finally {
-        endMaintenanceStatus(observation, outcome, maintenanceAbort.signal);
+        endMaintenanceStatus(observation, outcome, maintenanceAbort.signal, state, this.catalogCache?.length > 0);
         this.unpinLiveAgent(state);
         signal?.removeEventListener("abort", forwardAbort);
         this.pendingCuts.delete(job);
@@ -2198,6 +2239,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const boundary = latestCompletedTurnEnd(ev) || state.turnEndEvent;
         observation = startMaintenanceStatus(state, boundary?.data?.turn, boundary?.seq);
       }
+      const recordDecision = (record, statusReason = record.reason) => {
+        if (observation && statusReason) observation.reason = statusReason;
+        this.recordDecision(state, observation ? { operation: observation.operation, ...record } : record);
+      };
       const deferCapture = options.deferCapture === true;
       let catchup = { finished: true, progressed: false, retryRequested: false };
       if (options.skipCapture) {
@@ -2228,6 +2273,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (options.maintenanceRetry || (!deferCapture && ev.length <= CAPTURE_EVENT_BATCH)) {
           await catchup.promise;
         } else {
+          if (observation) observation.reason = "capture-catchup";
           outcome = null;
           return null;
         }
@@ -2256,7 +2302,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             state.maxTurnGrowth = 0;
           };
           if (measurement.totalTokens < settings.minTokens || measurement.totalTokens >= settings.bigGate) {
-            this.recordDecision(state, {
+            recordDecision({
               phase: "maintenance-skip",
               reason: measurement.totalTokens < settings.minTokens ? "below-min-tokens" : "above-big-gate",
               totalTokens: measurement.totalTokens,
@@ -2268,14 +2314,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           // Restored cards establish a baseline; a live card still skips once,
           // even when maintenance or engine construction is delayed.
           if (!op.aborted && skipLiveOfficialCompaction(agent.session)) {
-            this.recordDecision(state, { phase: "maintenance-skip", reason: "official-checkpoint" });
+            recordDecision({ phase: "maintenance-skip", reason: "official-checkpoint" });
             this.ctx.logger?.info?.("spine cooldown: live official compaction seen, skip this pass");
             settleTurnBaseline();
             markCompleted();
             return;
           }
           if (inCooldown(agent.session, { windowMs: settings.cooldownMs })) {
-            this.recordDecision(state, { phase: "maintenance-skip", reason: "cooldown" });
+            recordDecision({ phase: "maintenance-skip", reason: "cooldown" });
             settleTurnBaseline();
             markCompleted();
             return;
@@ -2284,21 +2330,23 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           // The pi-ai catalog is loaded asynchronously so ESM-only providers are
           // discoverable. Do not classify the first request as local merely
           // because catalogProviders() was called before the import settled.
+          this.catalogProviders(state);
           if (this.catalogPromise) await this.catalogPromise;
-          const resolved = this.engineFor(agent);
+          const resolved = this.engineFor(agent, state);
           if (state.engine !== resolved.engine || state.engineSource !== resolved.source) {
             this.ctx.logger?.info?.(`spine engine=${resolved.engine} source=${resolved.source}`);
             state.engine = resolved.engine;
             state.engineSource = resolved.source;
+            const header = agent?.session?.requestHeader?.()?.config;
+            recordDecision({
+              phase: "engine",
+              engine: resolved.engine,
+              source: resolved.source,
+              provider: header?.provider || "",
+              model: header?.model || "",
+              catalogReady: this.catalogCache.length > 0,
+            });
           }
-          this.recordDecision(state, {
-            phase: "engine",
-            engine: resolved.engine,
-            source: resolved.source,
-            provider: agent?.session?.requestHeader?.()?.config?.provider || "",
-            model: agent?.session?.requestHeader?.()?.config?.model || "",
-            catalogReady: this.catalogCache.length > 0,
-          });
           const cloud = resolved.engine !== "local";
           // 预测下一轮会过 32000 时收尾；没有增长基线时仍由已有 48000 紧急线接管。
           // Drain a projected request over 32000. Without a growth baseline, the existing 48000 urgent line still takes over.
@@ -2324,7 +2372,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             });
             if (chunk === null) {
               if (drain && measured.totalTokens > settings.keepRoundTokens) {
-                this.recordDecision(state, {
+                recordDecision({
                   phase: "cut-skip",
                   reason: "no-legal-span",
                   totalTokens: measured.totalTokens,
@@ -2332,14 +2380,26 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
                 });
                 this.ctx.logger?.warn?.(`spine drain stopped at ${measured.totalTokens}; no legal span`);
               } else {
-                this.recordDecision(state, { phase: "cut-skip", reason: "no-legal-span", totalTokens: measured.totalTokens, drain: false });
+                recordDecision({ phase: "cut-skip", reason: "no-legal-span", totalTokens: measured.totalTokens, drain: false });
                 this.ctx.logger?.debug?.("spine cut skipped");
               }
               break;
             }
             const tailBeyondKept = chunk.after - (chunk.keptTokens || 0);
-            if (!drain && tailBeyondKept > MAX_TAIL && measured.totalTokens < URGENT_TOKENS) break;
+            if (!drain && tailBeyondKept > MAX_TAIL && measured.totalTokens < URGENT_TOKENS) {
+              if (observation) observation.reason = "tail-too-long";
+              break;
+            }
             const before = measured.totalTokens;
+            if (pass === 0 && settings.minGainRatio > 0 && before < URGENT_TOKENS) {
+              const proposed = buildCheckpointMessage([{ type: "text", text: chunk.card.text }]);
+              const saved = Math.max(0, chunk.tokens - estimateCheckpoint(this.ctx.tokenMeter, proposed));
+              const rewrite = Math.max(0, before - saved - chunk.prefix);
+              if (Number.isFinite(saved) && (saved === 0 || saved < settings.minGainRatio * rewrite)) {
+                recordDecision({ phase: "cut-skip", reason: "low-gain", saved, rewrite });
+                break;
+              }
+            }
             const started = Date.now();
             let reduced = false;
             try {
@@ -2347,15 +2407,17 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               state.approvedCard = chunk.card;
               const committed = await this.commitSelectedSpan(agent, chunk, op, { drain, turn: options.stoppingTurn });
               if (committed === false) {
+                if (observation) observation.reason = op.aborted ? "maintenance-aborted" : "cut-not-committed";
                 maintenanceFailed = true;
                 break;
               }
+              if (observation) observation.cuts++;
               measurement = this.ctx.tokenMeter.measure(agent.session);
               const after = measurement.totalTokens;
               reduced = after < before;
               const saved = before - after;
               if (saved > 0) {
-                this.recordDecision(state, {
+                recordDecision({
                   phase: "cut",
                   result: "committed",
                   before,
@@ -2386,18 +2448,22 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
                 }
               }
               maintenanceFailed = true;
-              this.recordDecision(state, { phase: "cut", result: "failed", reason: message, drain });
+              const accessError = error?.code === "ESHADOWACCESS";
+              recordDecision({
+                phase: "cut", result: "failed", reason: message, drain,
+                ...(accessError && { code: "ESHADOWACCESS" }),
+              }, accessError ? "ESHADOWACCESS" : "cut-failed");
               this.ctx.logger?.warn?.(`spine cut failed: ${message}`);
               break;
             }
             if (!reduced) {
               maintenanceFailed = true;
+              if (observation) observation.reason = "no-reduction";
               this.ctx.logger?.warn?.(`spine cut did not reduce ${before}; leaving the prefix for the gate`);
               break;
             }
             if (!drain) break;
           }
-          if (observation) observation.cuts = drainNotes.filter((note) => note.kind === "cut" && note.saved > 0).length;
           if (drainNotes.length) flushDrainStats(shadowDirectory(), drainNotes, { sid: state.key, drain });
           state.turnBase = measurement.totalTokens;
           state.maxTurnGrowth = 0;
@@ -2410,6 +2476,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        if (observation) observation.reason = error?.code === "ESHADOWACCESS" ? "ESHADOWACCESS" : "maintenance-failed";
         this.ctx.logger?.warn?.(`spine after-turn skipped: ${message}`);
       } finally {
         state.localOnly = false;
@@ -2418,7 +2485,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       return outcome;
     } finally {
       if (ownedAbort && state.maintenanceAbort === ownedAbort) state.maintenanceAbort = null;
-      if (!options.observation) endMaintenanceStatus(observation, outcome, signal);
+      if (!options.observation) endMaintenanceStatus(observation, outcome, signal, state, this.catalogCache?.length > 0);
     }
   }
 
@@ -2537,16 +2604,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (this.standDown?.()) return false;
     assertCurrentSpan(shadowedSeqs);
     const compactionId = CompactionId(randomUUID());
-    const checkpointMessage = createUserMessage({
-      content: [
-        { type: "text", text: `${CHECKPOINT_PREAMBLE}\n\n${MARK}` },
-        ...summarized.summary,
-      ],
-      source: spineCheckpointSource(compactionId, chunk.card?.rawPaths || []),
-    });
-    const framedTokens = typeof this.ctx.tokenMeter.estimateMessage === "function"
-      ? this.ctx.tokenMeter.estimateMessage(checkpointMessage)
-      : Math.ceil(JSON.stringify(checkpointMessage.content || []).length / 4) + 8;
+    const checkpointMessage = buildCheckpointMessage(summarized.summary, spineCheckpointSource(compactionId, chunk.card?.rawPaths || []));
+    const framedTokens = estimateCheckpoint(this.ctx.tokenMeter, checkpointMessage);
     if (typeof framedTokens === "number" && framedTokens >= chunk.tokens) {
       throw new Error(`summary is not smaller than the shadowed content (${framedTokens} >= ${chunk.tokens})`);
     }
@@ -2622,8 +2681,13 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       state.reportedPressureConfigError = undefined;
       return result;
     } catch (error) {
-      if (error instanceof Error && error.constructor.name === "TargetPressureConfigError" &&
-          state.reportedPressureConfigError !== error.message) {
+      const pressureError = error?.name === "TargetPressureConfigError" || error?.constructor?.name === "TargetPressureConfigError";
+      const detail = error?.message;
+      if (pressureError && typeof detail === "string" && state.reportedPressureConfigError !== detail) {
+        const attempts = state.pressureConfigAttempts ??= new Map();
+        const count = attempts.get(detail) ?? 0;
+        if (count >= 3) throw error;
+        attempts.set(detail, count + 1);
         try {
           ensureShadowDir(shadowDirectory());
           const recorded = this.recordDecision(state, {
@@ -2631,9 +2695,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             trigger,
             result: "rejected",
             reason: "invalid-pressure-config",
-            detail: error.message,
+            detail,
           });
-          if (recorded) state.reportedPressureConfigError = error.message;
+          if (recorded) state.reportedPressureConfigError = detail;
         } catch {}
       }
       throw error;
@@ -2658,7 +2722,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   // Preserve explicit URL precedence. Only the exact account provider gets
   // its root settings / launch environment sources and a no-address fallback.
-  engineFor(agent) {
+  engineFor(agent, state) {
     const header = agent?.session?.requestHeader?.()?.config || {};
     const context = agent?.session?.requestContext?.() || {};
     const provider = header.provider || context.provider || "";
@@ -2673,9 +2737,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       directory: this.configurableProviders(provider),
       patchText: this.profilePatchText(),
       launchURL: this.accountLaunchURL(provider),
-      catalog: this.catalogProviders(),
+      catalog: this.catalogProviders(state),
     });
-    return resolveEngine({ provider, baseURL });
+    return resolveEngine({ provider, baseURL, config: this.liveConfig });
   }
 
   listedProviders() {
@@ -2728,18 +2792,30 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
   }
 
-  catalogProviders() {
-    if (!this.catalogPromise) {
-      this.catalogPromise = loadPiAiCatalog().then((catalog) => {
-        this.catalogCache = catalog;
-        if (!catalog.length) this.catalogPromise = null;
-        return catalog;
-      }).catch(() => {
-        this.catalogPromise = null;
-        return [];
+  catalogProviders(state) {
+    if (state && !this.catalogFailureRecorded && this.catalogErrors.length) {
+      this.catalogFailureRecorded = this.recordDecision(state, {
+        phase: "catalog-load-failed", codes: this.catalogErrors,
       });
     }
-    return this.catalogCache || [];
+    const exhausted = this.catalogFailures > CATALOG_RETRIES;
+    if (!this.disposed && !this.catalogCache.length && !this.catalogPromise && Date.now() >= this.catalogRetryAt &&
+        (!exhausted || (state && !state.catalogFinalProbe))) {
+      if (exhausted) state.catalogFinalProbe = true;
+      this.catalogPromise = loadPiAiCatalog()
+        .catch(() => ({ catalog: [], errors: ["catalog:LOAD_FAILED"] }))
+        .then(({ catalog, errors }) => {
+          if (this.disposed) return;
+          this.catalogCache = catalog;
+          this.catalogErrors = errors ?? [];
+          if (!catalog.length) {
+            this.catalogFailures++;
+            this.catalogRetryAt = Date.now() + CATALOG_RETRY_MS;
+          }
+        })
+        .finally(() => { this.catalogPromise = null; });
+    }
+    return this.catalogCache;
   }
 
   profilePatchText() {
@@ -3406,7 +3482,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
     const shadow = shadowDirectory();
     const file = shadowFilePath(shadowFile, warnKey);
-    const cap = shadowMaxBytes();
+    const cap = shadowMaxBytes(process.env, configuredShadowMaxMb(this.liveConfig));
     const result = await runShadowWorker({
       shadow,
       file,

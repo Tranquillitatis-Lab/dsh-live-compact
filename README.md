@@ -155,9 +155,10 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 | `SPINE_COOLDOWN_MS` | 0 | 官方压缩后的额外时间窗口；仅正数开启，未设置、空串、非数字、0 或负数均关闭。 |
 | `SPINE_SHADOW_DIR` | `~/.dsh/compaction-spine/shadow` | 备份目录；设了 `DSH_HOME` 时以它替代 `~/.dsh`。 |
 | `SPINE_SHADOW_SINGLE_PROCESS` | 关闭 | 仅 `1` 开启专用目录契约；必须另设专用 `SPINE_SHADOW_DIR`，详见下文。 |
-| `SPINE_SHADOW_MAX_BYTES` | 268435456 | 正数直接作为备份字节上限，优先于 `SPINE_SHADOW_MAX_MB`。 |
-| `SPINE_SHADOW_MAX_MB` | 256 | 未设置正数字节上限时，按 MB 设置备份上限。 |
-| `SPINE_ENGINE` | 自动识别 | 设为 `cloud` 或 `local` 可强制切法，其他值忽略。 |
+| `SPINE_SHADOW_MAX_BYTES` | 268435456 | 未配置 `shadowMaxMb` 时，正数优先于 `SPINE_SHADOW_MAX_MB`。 |
+| `SPINE_SHADOW_MAX_MB` | 256 | 配置和正数字节上限均缺省时，按 MiB 设置备份上限。 |
+| `SPINE_ENGINE` | 自动识别 | 未配置 `engine` 时可用 `cloud` 或 `local` 强制切法。 |
+| `SPINE_MIN_GAIN_RATIO` | 0 | 可启用首刀预计节省量除以预计重写量的门槛；48000 token 起沿用紧急线。 |
 | `SPINE_THUNDER` | 关闭 | 设为 `1` 才走雷霆。端侧不要开。 |
 | `SPINE_THUNDER_MODEL` | `flash` | 设为 `27b` 且前缀超过 8 万时，每次官方压缩都少发。端侧不要设。 |
 | `SPINE_ENGINE_FAIL` | 无 | **仅供测试**：用 `import`、`construct`、`after-super` 注入引擎故障。 |
@@ -166,6 +167,8 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 设置界面中的数值留空或重置会清除显式覆盖。优先级是：**显式配置 > 有效环境变量 > 默认值**；空串、纯空白和非数字环境变量视为未配置，显式 `0` 仍对允许零值的字段有效。未配置字段可显示为空，旁边的说明列出默认值。
 
 插件小切参数在每次轮后维护开始时取得本引擎的一致快照，保存后下一次维护生效，多个引擎互不覆盖。官方大压缩参数沿用宿主的构造时快照，保存后需要重建引擎或会话。宿主支持的 `retainRatio`、`maxTokens`、摘要模型路由、`modelPolicies`、溢出重试等配置继续由宿主校验并保留；`retainRatio` 与 `retainTokens` 互斥。
+
+`engine` 可选 `auto`、`local`、`cloud`，显式 `auto` 按 provider 和地址判定。`shadowMaxMb` 以 MiB 配置备份容量。`minGainRatio` 为 0 时关闭，启用后只判断一次收尾的第一刀。到达 48000 token 时照常切。
 
 接管开关只影响未来加载的预设及 `compaction` 隔离组；直接注册预设和 Include 加载的组也按原位换包。新预设按 **预设引擎显式配置 > 根插件显式配置 > 有效环境变量 > 默认值** 取值；已有预设保留加载时的数值，根设置后续修改需要重新加载预设。原生客户端 slot、资源声明和安装方式沿用现有接口。
 
@@ -211,7 +214,7 @@ npm install -g --force "https://download.merkyorlynn.com/downloads/plugins/dsh-l
 dsh-live-compact --version
 ```
 
-需要 DSH `>=0.2.0-rc.2 <0.3.0`。装上后跑长任务，日志里出现 `spine cut …ms` 才算这刀生效。页面：https://download.merkyorlynn.com/live-compact.html
+支持 DSH 0.2.x 正式版和 npm 严格匹配的预发布版，从 0.2.0-rc.2、0.2.2-rc.1、0.2.3-alpha.2 起，范围以 `package.json` 为准。装上后跑长任务，日志里的 `spine cut …ms` 表示已提交小切。 [插件页面](https://download.merkyorlynn.com/live-compact.html)
 
 DSH-TUI 先不要装。TUI 已在 v0.20.0 支持显示 `spine-checkpoint` 局部卡片，但本包目前只接管网页和 Desktop 预设里的压缩，TUI 预设仍走原版压缩；接管和联合验收完成后再开放支持。
 
@@ -219,9 +222,24 @@ DSH-TUI 先不要装。TUI 已在 v0.20.0 支持显示 `spine-checkpoint` 局部
 
 `spine-maintenance.jsonl` 在已有 shadow 目录记录轮末维护状态。同一个 `operation` 对应一次尝试，`deferred` 表示补抓未结束，`completed` 的 `cuts` 是该次提交的小切数。宿主拒绝模型压力预算时，配置原因会写入 `spine-decisions.jsonl`。
 
+### 命令行诊断
+
+`stats`、`status`、`report` 和 `search` 都从 `SPINE_SHADOW_DIR` 或 `$DSH_HOME/compaction-spine/shadow` 读取。
+
+```sh
+dsh-live-compact status
+dsh-live-compact report --redact
+dsh-live-compact search 'build failed' --ignore-case --limit 10 --session session-key
+dsh-live-compact search '^ERROR' --regex
+```
+
+`status` 显示最近一轮维护、已提交刀数、延期/取消/跳过原因、引擎与 catalog 状态，以及在诊断日志窗口内记录到的 `ESHADOWACCESS` 数。`report --redact` 输出脱敏的近期日志与统计，散列会话标识、provider、model 和诊断详情。复测请附 `dsh-live-compact report --redact` 输出。
+
+`search` 输出含文件、会话键、行号和截断原文的 JSON 行。省略 `--session` 时检查根及其直接子目录。搜索输出可能含私有原文，公开反馈请使用 `report --redact`。
+
 `dsh-live-compact stats` 的 `saved` 是切完当下少掉的 token，`rewrite` 是同一次收尾实际要重写的尾巴，只记一次。同一步连切不会按刀数把尾巴乘上去。这两个数口径不同，比值不是盈亏。桌面端没有终端，`rg "spine cut"` 只在终端输出里找得到。每个 shadow 根的 `spine-cuts.jsonl` 最多保留 1 MiB 最近的完整逐刀明细，累计计数记录在 `spine-stats.json`。
 
-POSIX 备份目录所在的文件系统须实际强制 0700/0600 权限。插件会读回目录及文件的权限，并在写正文前拒绝权限不符的备份。
+POSIX 备份目录所在的文件系统须支持 0700/0600 权限位并能读回。如果挂载始终返回 0777，插件会以 `ESHADOWACCESS` 拒绝备份，依赖这次备份的小切保留原文。用 `status` 可查看已记录的拒绝和当前目录权限。
 
 改上限：
 
@@ -237,7 +255,7 @@ rm -f ~/.dsh/compaction-spine/shadow/*/*.txt ~/.dsh/compaction-spine/shadow/*.tx
 
 设了 `DSH_HOME` 或 `SPINE_SHADOW_DIR` 时，目录在那边。删不掉旧文件时，这一刀不切，同一次会话只警告一次。
 
-默认目录（包括 `DSH_HOME` 下的目录）和未声明独占的目录，每次仍执行完整轮换扫描，可继续与旧版 writer 共用。仅设置 `SPINE_SHADOW_DIR` 不开启估算。需要减少扫描时，可将它指向一个**专用本地目录**，并另设 `SPINE_SHADOW_SINGLE_PROCESS=1`；即使显式指定默认目录，也不会开启。这个声明要求整个目录只由本进程的这一份插件使用，不能与旧版、不遵守协调协议的 writer、外部修改目录树或正文的程序共用。自定义代码调用底层备份函数时，必须传入同一 `root`，不能把会话子目录当根。无法满足契约时保持默认设置。
+默认目录（包括 `DSH_HOME` 下的目录）和未声明独占的目录，备份轮换继续执行完整扫描。决策日志可在成功扫描后的 30 秒内，每进程累计追加少于 256 KiB，并在根身份或容量改变时重新扫描。上限低于 256 KiB 时逐次核对容量。仅设置 `SPINE_SHADOW_DIR` 不开启正文估算。需要减少正文扫描时，可将它指向一个**专用本地目录**，并另设 `SPINE_SHADOW_SINGLE_PROCESS=1`；即使显式指定默认目录，也不会开启。这个声明要求整个目录只由本进程的这一份插件使用，不能与旧版、不遵守协调协议的 writer、外部修改目录树或正文的程序共用。自定义代码调用底层备份函数时，必须传入同一 `root`，不能把会话子目录当根。无法满足契约时保持默认设置。
 
 专用根首次完整扫描后，只有目录身份、容量和所有权不变、预计用量严格低于 80%，且完整校准还不到 60 秒时，才省去正文遍历。60 秒到期后，在下一次轮转时重新扫描；没有后台定时清理。快返回和写入都不会延长有效期。时钟异常或回退也改走全扫。扫描不完整或计量不合法时拒绝本次需要容量准入的备份，保留原内容，不用漏算后的数字放行。
 

@@ -10,6 +10,9 @@ export const DEFAULTS = Object.freeze({
   chunkMax: 32000, // 一刀上限，等于卡片轨道
   bigGate: 650000, // 绝对停切线
   cooldownMs: 0, // 0 = 只用 seq 一次性跳过
+  minGainRatio: 0, // 0 = 关闭首刀收益门
+  engine: "auto",
+  shadowMaxMb: 256,
 });
 
 /** 旧的环境变量仍然有效，但只作为 config 缺席时的兜底。 */
@@ -21,6 +24,9 @@ export const ENV = Object.freeze({
   chunkMin: "SPINE_CHUNK_MIN",
   chunkMax: "SPINE_CHUNK_MAX",
   cooldownMs: "SPINE_COOLDOWN_MS",
+  minGainRatio: "SPINE_MIN_GAIN_RATIO",
+  engine: "SPINE_ENGINE",
+  shadowMaxMb: "SPINE_SHADOW_MAX_MB",
 });
 
 // volatile 字段的现值是 cosmokit 的取值对象，读之前先摊平。
@@ -72,17 +78,41 @@ const finite = (value) => {
   return Number.isFinite(number) ? number : undefined;
 };
 
+const ENGINES = ["auto", "local", "cloud"];
+
+export function readEngineSetting(config, env = process.env) {
+  const configured = plain(config?.engine);
+  if (ENGINES.includes(configured)) return { engine: configured, source: "config" };
+  const fallback = String(env?.[ENV.engine] || "").trim().toLowerCase();
+  if (fallback === "local" || fallback === "cloud") return { engine: fallback, source: "env" };
+  return { engine: DEFAULTS.engine };
+}
+
+export function configuredShadowMaxMb(config) {
+  const mb = finite(config?.shadowMaxMb);
+  return mb > 0 && Number.isSafeInteger(Math.floor(mb * 1024 * 1024)) && mb * 1024 * 1024 >= 1 ? mb : undefined;
+}
+
 export function readSettings(config = {}, env = process.env) {
   const next = {};
   for (const [key, fallback] of Object.entries(DEFAULTS)) {
+    if (key === "engine" || key === "shadowMaxMb") continue;
     const envName = ENV[key];
     const numeric = (value) => {
       const number = finite(value);
-      return key === "keepRounds" && (!Number.isInteger(number) || number < 1) ? undefined : number;
+      if (key === "keepRounds" && (!Number.isInteger(number) || number < 1)) return undefined;
+      if (key === "minGainRatio" && number < 0) return undefined;
+      return number;
     };
     next[key] =
       numeric(config?.[key]) ?? numeric(envName ? env?.[envName] : undefined) ?? fallback;
   }
+  next.engine = readEngineSetting(config, env).engine;
+  const bytes = Number(env?.SPINE_SHADOW_MAX_BYTES);
+  const mb = Number(env?.[ENV.shadowMaxMb]);
+  next.shadowMaxMb = configuredShadowMaxMb(config) ??
+    (Number.isFinite(bytes) && bytes > 0 ? bytes / (1024 * 1024)
+      : Number.isFinite(mb) && mb > 0 ? mb : DEFAULTS.shadowMaxMb);
   if (!next.pointerTokens) next.pointerTokens = next.chunkMax;
   return Object.freeze(next);
 }
@@ -131,6 +161,15 @@ export function configSchema(z, stockSchema) {
       .volatile(),
     cooldownMs: count(0)
       .description("官方压缩之后跳过小切的时间窗；0 = 只按事件序号跳过一次。")
+      .volatile(),
+    minGainRatio: z.number().min(0)
+      .description("首刀最小节省/重写比例；0 = 关闭，紧急线以上照常切。")
+      .volatile(),
+    engine: z.union(ENGINES.map((value) => z.const(value)))
+      .description("小切模式：auto 按地址判定，local 单刀，cloud 可连续收尾。")
+      .volatile(),
+    shadowMaxMb: z.number().min(1 / (1024 * 1024))
+      .description("shadow 容量上限（MiB）；留空沿用环境变量或 256 MiB。")
       .volatile(),
   });
 }

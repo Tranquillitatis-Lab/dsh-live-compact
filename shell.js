@@ -5,9 +5,10 @@
  * 预检查只解析配置，校验交给实际引擎；构造失败时释放本次注册，不重试原版盖掉报错。
  * Resolve config before construction; let the engine validate it and preserve its actual error.
  */
-import { contextProperty, loadBase, loadCompaction, loadSchema, STOCK_ENGINE } from "./adapter.js";
+import { contextProperty, entryOf, loadBase, loadCompaction, loadSchema, STOCK_ENGINE } from "./adapter.js";
 import { configSchema, engineConfig } from "./settings.js";
 import { installPresetGate } from "./gate.js";
+import { appendDecision, shadowDirectory } from "./shadow.js";
 
 const CORDIS_INIT = Symbol.for("cordis.init");
 const ISOLATE = Symbol.for("cordis.isolate");
@@ -62,44 +63,48 @@ export function preflightConfig(config = {}) {
 }
 
 function compactionRecord(ctx) {
-  const key = ctx?.[ISOLATE]?.compaction;
-  return key === undefined ? undefined : ctx?.reflect?.store?.[key];
+  const key = contextProperty(ctx, ISOLATE)?.compaction;
+  return key === undefined ? undefined : contextProperty(ctx, "reflect")?.store?.[key];
 }
 
-function releaseCompaction(ctx, previous, key = ctx?.[ISOLATE]?.compaction) {
-  const store = ctx?.reflect?.store;
+function releaseCompaction(ctx, previous, key = contextProperty(ctx, ISOLATE)?.compaction) {
+  const store = contextProperty(ctx, "reflect")?.store;
   const current = key === undefined ? undefined : store?.[key];
-  const currentFiber = current?.fiber ?? current?.ctx?.fiber;
-  const contextFiber = ctx?.fiber;
-  if (!current || current === previous || currentFiber !== contextFiber) return false;
+  const currentFiber = contextProperty(current, "fiber") ?? contextProperty(contextProperty(current, "ctx"), "fiber");
+  const contextFiber = contextProperty(ctx, "fiber");
+  if (!current || current === previous || !contextFiber || currentFiber !== contextFiber) return false;
   delete store[key];
-  if (contextFiber?.store?.compaction === current) delete contextFiber.store.compaction;
+  const fiberStore = contextProperty(contextFiber, "store");
+  if (fiberStore?.compaction === current) delete fiberStore.compaction;
   return true;
 }
 
 function detachRootStockCompaction(ctx) {
-  const store = ctx?.reflect?.store;
+  const store = contextProperty(ctx, "reflect")?.store;
   const current = compactionRecord(ctx);
-  const key = ctx?.[ISOLATE]?.compaction;
-  const fiber = current?.fiber ?? current?.ctx?.fiber;
-  const moduleName = fiber?.entry?.options?.name;
-  if (!current || moduleName !== STOCK_ENGINE || fiber === ctx?.fiber) return false;
+  const key = contextProperty(ctx, ISOLATE)?.compaction;
+  const fiber = contextProperty(current, "fiber") ?? contextProperty(contextProperty(current, "ctx"), "fiber");
+  const contextFiber = contextProperty(ctx, "fiber");
+  const entry = entryOf(fiber);
+  const moduleName = contextProperty(entry, "options")?.name;
+  if (!current || !contextFiber || !fiber || moduleName !== STOCK_ENGINE || fiber === contextFiber) return false;
   if (compactionRecord(ctx) !== current) return false;
-  const fiberStore = fiber?.store;
+  const fiberStore = contextProperty(fiber, "store");
   if (fiberStore?.compaction === current) delete fiberStore.compaction;
   delete store[key];
-  return { store, key, current, fiber, fiberStore, uid: fiber?.uid, epoch: fiber?._runner?.epoch };
+  return { store, key, current, fiber, entry, fiberStore,
+    uid: contextProperty(fiber, "uid"), epoch: contextProperty(fiber, "_runner")?.epoch };
 }
 
 function commitRootStockCompaction(replacement) {
   if (!replacement || replacement.committed) return false;
-  const options = replacement.fiber?.entry?.options;
+  const options = contextProperty(replacement.entry, "options");
   const disabled = options && Object.getOwnPropertyDescriptor(options, "disabled");
   try {
     // The loader writes unrequested disposals back as disabled. Mark this
     // synchronous notification as intentional without changing its config.
     if (options) options.disabled = true;
-    replacement.retirement = Promise.resolve(replacement.fiber?.dispose?.());
+    replacement.retirement = Promise.resolve(contextProperty(replacement.fiber, "dispose")?.call(replacement.fiber));
     replacement.retirement.catch(() => {});
     replacement.committed = true;
   } finally {
@@ -111,14 +116,17 @@ function commitRootStockCompaction(replacement) {
 
 function rollbackRootStockCompaction(replacement) {
   if (!replacement || replacement.committed) return false;
-  const { fiber, uid, epoch, key } = replacement;
-  const entry = fiber?.entry;
-  const scope = replacement.current.ctx?.[ISOLATE];
-  if (fiber?.uid === null || fiber?.uid !== uid || fiber?._runner?.epoch !== epoch ||
-      (fiber?.state !== undefined && ![1, 2].includes(fiber.state)) ||
-      (scope && scope.compaction !== key) || entry?.disabled) return false;
-  if (entry?.parent?.tree && (!currentLoaderEntry(entry) || entry.fiber?.ctx?.fiber !== fiber ||
-      ![1, 2].includes(entry.parent.ctx?.fiber?.state) || ![1, 2].includes(entry.parent.tree.ctx?.fiber?.state))) return false;
+  const { fiber, entry, uid, epoch, key } = replacement;
+  const scope = contextProperty(contextProperty(replacement.current, "ctx"), ISOLATE);
+  const state = contextProperty(fiber, "state");
+  if (uid === null || contextProperty(fiber, "uid") !== uid || contextProperty(fiber, "_runner")?.epoch !== epoch ||
+      (state !== undefined && ![1, 2].includes(state)) ||
+      (scope && scope.compaction !== key) || contextProperty(entry, "disabled")) return false;
+  const parent = contextProperty(entry, "parent");
+  const tree = contextProperty(parent, "tree");
+  const entryFiber = contextProperty(entry, "fiber");
+  if (tree && (!currentLoaderEntry(entry) || contextProperty(contextProperty(entryFiber, "ctx"), "fiber") !== fiber ||
+      ![1, 2].includes(loaderFiberState(parent)) || ![1, 2].includes(loaderFiberState(tree)))) return false;
   const current = replacement.store?.[replacement.key];
   if (current !== undefined && current !== replacement.current) return false;
   replacement.store[replacement.key] = replacement.current;
@@ -145,47 +153,56 @@ export function releaseRootStockCompaction(ctx, { deferDispose = false } = {}) {
 }
 
 function currentLoaderEntry(entry) {
-  return entry && entry.parent?.tree?.store?.[entry.options?.id] === entry;
+  return entry && contextProperty(contextProperty(entry, "parent"), "tree")?.store?.[contextProperty(entry, "options")?.id] === entry;
+}
+
+function loaderFiberState(loader) {
+  return contextProperty(contextProperty(contextProperty(loader, "ctx"), "fiber"), "state");
 }
 
 function configuredRootStock(ctx) {
-  const owner = ctx.fiber?.entry;
-  if (owner?.options?.id !== "compaction-spine") return undefined;
-  const stock = owner.parent?.tree?.store?.["compaction-basic"];
-  return stock?.options?.name === STOCK_ENGINE && stock.options.isolate?.compaction !== true && !stock.disabled ? stock : undefined;
+  const owner = entryOf(contextProperty(ctx, "fiber"), ctx);
+  if (contextProperty(owner, "options")?.id !== "compaction-spine") return undefined;
+  const stock = contextProperty(contextProperty(owner, "parent"), "tree")?.store?.["compaction-basic"];
+  const options = contextProperty(stock, "options");
+  return options?.name === STOCK_ENGINE && options.isolate?.compaction !== true && !contextProperty(stock, "disabled") ? stock : undefined;
 }
 
 function sameCompactionRealm(ctx, entry) {
-  return ctx[ISOLATE]?.compaction === entry.ctx?.[ISOLATE]?.compaction;
+  const scope = contextProperty(ctx, ISOLATE);
+  const other = contextProperty(contextProperty(entry, "ctx"), ISOLATE);
+  return Boolean(scope && other && scope.compaction === other.compaction);
 }
 
 function activationCheck(ctx) {
-  const fiber = ctx.fiber;
-  const entry = fiber?.entry;
-  const uid = fiber?.uid;
-  const epoch = fiber?._runner?.epoch;
-  const scope = ctx[ISOLATE];
-  return () => !fiber?.runtime || (uid != null && fiber.uid === uid && fiber._runner?.epoch === epoch &&
-    ctx[ISOLATE] === scope && (!entry || (currentLoaderEntry(entry) && !entry.disabled)));
+  const fiber = contextProperty(ctx, "fiber");
+  const entry = entryOf(fiber, ctx);
+  const uid = contextProperty(fiber, "uid");
+  const epoch = contextProperty(fiber, "_runner")?.epoch;
+  const scope = contextProperty(ctx, ISOLATE);
+  return () => !contextProperty(fiber, "runtime") ||
+    (uid != null && contextProperty(fiber, "uid") === uid && contextProperty(fiber, "_runner")?.epoch === epoch &&
+      contextProperty(ctx, ISOLATE) === scope && (!entry || (currentLoaderEntry(entry) && !contextProperty(entry, "disabled"))));
 }
 
 function restoreStockOnUnload(ctx, replacement) {
-  const entry = replacement.fiber?.entry;
-  if (typeof entry?.update !== "function") return;
+  const entry = replacement.entry;
+  const update = contextProperty(entry, "update");
+  if (typeof update !== "function") return;
   const installed = compactionRecord(ctx);
   ctx.effect(() => async () => {
     if (!replacement.committed) return;
     await replacement.retirement;
-    const parent = entry.parent?.ctx?.fiber;
-    const tree = entry.parent?.tree?.ctx?.fiber;
-    if (!currentLoaderEntry(entry) || entry.disabled || ![1, 2].includes(parent?.state) ||
-        ![1, 2].includes(tree?.state) ||
-        entry.ctx?.[ISOLATE]?.compaction !== ctx[ISOLATE]?.compaction) return;
+    const parent = contextProperty(entry, "parent");
+    if (!currentLoaderEntry(entry) || contextProperty(entry, "disabled") || ![1, 2].includes(loaderFiberState(parent)) ||
+        ![1, 2].includes(loaderFiberState(contextProperty(parent, "tree"))) ||
+        !sameCompactionRealm(ctx, entry)) return;
     const current = compactionRecord(ctx);
     if (current && current !== installed) return;
     releaseCompaction(ctx, replacement.current);
-    await entry.update({}, false, true);
-    await entry.fiber?.await?.();
+    await update.call(entry, {}, false, true);
+    const fiber = contextProperty(entry, "fiber");
+    await contextProperty(fiber, "await")?.call(fiber);
   });
 }
 
@@ -193,6 +210,7 @@ function visibleTakeover(ctx, reason) {
   const line = `spine: ${MARK}。${reason}`;
   console.error(line);
   try { contextProperty(ctx, "logger")?.warn?.(line); } catch {}
+  appendDecision(shadowDirectory(), { phase: "takeover", reason: "activation-failed", detail: reason });
 }
 
 const MARK = "本会话未接管";
@@ -224,14 +242,17 @@ export default class LiveCompactEntry {
   constructor(ctx, config) {
     const isCurrent = activationCheck(ctx);
     const stock = configuredRootStock(ctx);
-    if (stock && (stock._initTask || (stock.fiber?.state === 1 && sameCompactionRealm(ctx, stock)))) {
+    const stockFiber = contextProperty(stock, "fiber");
+    const init = contextProperty(stock, "_initTask");
+    if (stock && (init || (contextProperty(stockFiber, "state") === 1 && sameCompactionRealm(ctx, stock)))) {
       // Loader mounts siblings in parallel. Wait for the configured stock
       // entry to finish publishing before choosing the owner to replace.
       return { [CORDIS_INIT]: async () => {
-        try { await stock._initTask; } catch {} // The loader reports import failures.
+        try { await init; } catch {} // The loader reports import failures.
         if (!isCurrent() || configuredRootStock(ctx) !== stock) return;
         if (sameCompactionRealm(ctx, stock)) {
-          try { await stock.fiber?.await?.(); } catch {} // The loader reports activation failures.
+          const fiber = contextProperty(stock, "fiber");
+          try { await contextProperty(fiber, "await")?.call(fiber); } catch {} // The loader reports activation failures.
         }
         if (!isCurrent() || configuredRootStock(ctx) !== stock) return;
         const engine = this.activate(ctx, config, isCurrent);
@@ -298,7 +319,7 @@ export default class LiveCompactEntry {
       }
     }
     cause ??= new Error("spine: engine missing");
-    if (previousCompaction || (constructed && ctx.fiber?.runtime)) {
+    if (previousCompaction || (constructed && contextProperty(contextProperty(ctx, "fiber"), "runtime"))) {
       visibleTakeover(ctx, reasonText(cause));
       throw cause;
     }

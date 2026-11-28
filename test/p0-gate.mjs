@@ -729,12 +729,13 @@ check("p0-15 bigGate stays 650000 with SPINE_MAX_TOKENS=1", () => {
   assert.equal(output, "650000");
 });
 
-check("p0-15 package does not call shadow search", () => {
+check("p0-15 only the read-only CLI calls shadow search", () => {
   const files = packageJavaScriptFiles(packageRoot)
     .filter((file) => !file.endsWith(`${sep}shadow-search.js`));
   assert.ok(files.length > 0);
   for (const file of files) {
-    assert.equal(/shadow-search|searchShadow/.test(readFileSync(file, "utf8")), false, file);
+    assert.equal(/shadow-search|searchShadow/.test(readFileSync(file, "utf8")),
+      file.endsWith(`${sep}bin${sep}shadow-diagnostics.js`), file);
   }
 });
 

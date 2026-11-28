@@ -13,6 +13,7 @@ window.__ModuleLoader__.load({
         id: "advanced",
         keys: [
           "chunkMin", "chunkMax", "keepRoundTokens", "bigGate", "cooldownMs",
+          "minGainRatio", "engine", "shadowMaxMb",
           "thresholdRatio", "headroomTokens", "retainTokens", "compactionRetries",
         ],
       },
@@ -35,6 +36,16 @@ window.__ModuleLoader__.load({
         return { kind: "set", value: raw };
       },
     };
+    const ENGINE_FIELD = {
+      field: "engine",
+      format: (value) => value ?? "",
+      parse: (text) => {
+        const value = String(text ?? "").trim();
+        if (!value) return { kind: "clear" };
+        if (["auto", "local", "cloud"].includes(value)) return { kind: "set", value };
+        return undefined;
+      },
+    };
     const LABELS = {
       minTokens: ["起切 token 数", "默认 20000"],
       pointerTokens: ["大结果只留指针", "0 = 跟随一刀上限"],
@@ -44,6 +55,9 @@ window.__ModuleLoader__.load({
       keepRoundTokens: ["收尾停止线", "默认 32000"],
       bigGate: ["绝对停切线", "默认 650000"],
       cooldownMs: ["官方压缩后冷却 ms", "0 = 只跳过一次"],
+      minGainRatio: ["首刀最小节省/重写", "默认 0，紧急线以上照常切"],
+      engine: ["小切模式", "auto / local / cloud"],
+      shadowMaxMb: ["Shadow 容量上限（MiB）", "默认 256，留空使用环境变量"],
       thresholdRatio: ["官方大压缩触发比例", "默认 0.8"],
       headroomTokens: ["官方大压缩预留", "默认 65536"],
       retainTokens: ["官方大压缩保留", "默认 8192"],
@@ -60,6 +74,7 @@ window.__ModuleLoader__.load({
       save: "保存",
       saving: "保存中…",
       invalid: "请填有效数字；留空清除覆盖，使用环境变量或默认值。",
+      invalidEngine: "请输入 auto、local 或 cloud。",
       unavailable: "当前配置不可写",
       saveFailed: "保存失败，修改已保留，请检查后重试。",
       overridden: "已覆盖",
@@ -76,6 +91,7 @@ window.__ModuleLoader__.load({
       save: "Save",
       saving: "Saving…",
       invalid: "Enter a valid number; leave blank to use the environment or default.",
+      invalidEngine: "Enter auto, local, or cloud.",
       unavailable: "Configuration is not writable",
       saveFailed: "Save failed; your edits have been kept.",
       overridden: "Overridden",
@@ -94,11 +110,11 @@ window.__ModuleLoader__.load({
           id: `live-compact-${name}`,
           label,
           hint,
-          numeric: true,
+          numeric: name !== "engine",
           disabled: !state.writable || state.saving,
           overriddenLabel: t("overridden"),
           resetLabel: t("reset"),
-          invalidLabel: t("invalid"),
+          invalidLabel: t(name === "engine" ? "invalidEngine" : "invalid"),
           ...state[name],
           onEdit: (text) => props.edit(name, text),
           onReset: () => props.resetField(name),
@@ -142,7 +158,9 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         const t = ctx.locale.bind("liveCompact");
         ctx.effect(() => ctx.locale.register("liveCompact", { zh, en }), "live-compact: settings dictionary");
-        const model = new SettingsFormModel(ctx.configForms.get(NS), [PRESET_FIELD, ...KEYS.map(settingsNumberField)]);
+        const model = new SettingsFormModel(ctx.configForms.get(NS), [
+          PRESET_FIELD, ...KEYS.map((name) => name === "engine" ? ENGINE_FIELD : settingsNumberField(name)),
+        ]);
         const store = model.bind(() => ({
           ...model.shell(),
           takeoverPresets: model.field("takeoverPresets"),

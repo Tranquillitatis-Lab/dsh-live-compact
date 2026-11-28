@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { contextProperty, rootContext, STOCK_ENGINE as STOCK } from "./adapter.js";
+import { contextProperty, entryOf, rootContext, STOCK_ENGINE as STOCK } from "./adapter.js";
 import { configSnapshot, engineConfig } from "./settings.js";
 
 const OURS = "dsh-live-compact";
@@ -25,7 +25,7 @@ export function activeCompactionPeers(ctx) {
     for (const runtime of registry.values()) {
       const name = runtime?.name;
       if (!COMPETING_COMPRESSORS.has(name)) continue;
-      const active = [...(runtime?.fibers || [])].some((fiber) => COMPETING_FIBER_STATES.has(fiber?.state));
+      const active = [...(runtime?.fibers || [])].some((fiber) => COMPETING_FIBER_STATES.has(contextProperty(fiber, "state")));
       if (active && !peers.includes(name)) peers.push(name);
     }
   } catch {
@@ -89,7 +89,7 @@ function takeoverSelected(config, entry, selector) {
     entry?.id,
     entry?.presetId,
     ...(Array.isArray(entry?.presetIds) ? entry.presetIds : []),
-    entry?.options?.id,
+    contextProperty(entry, "options")?.id,
   ].filter((id) => typeof id === "string");
   return ids.some((id) => selector.includes(id));
 }
@@ -101,27 +101,26 @@ function outerPresetIds(fiber) {
   const push = (value) => {
     if (value && (typeof value === "object" || typeof value === "function") && !seen.has(value)) queue.push(value);
   };
-  try { push(fiber?.parent); } catch {}
-  try { push(fiber?.fiber?.parent); } catch {}
+  push(contextProperty(fiber, "parent"));
+  push(contextProperty(contextProperty(fiber, "fiber"), "parent"));
   while (queue.length) {
     const current = queue.shift();
     if (seen.has(current)) continue;
     seen.add(current);
-    let ids = [];
-    try {
-      ids = [
-        current?.entry?.options?.id,
-        current?.fiber?.entry?.options?.id,
-        current?.config?.id,
-        current?.id,
-      ];
-    } catch {}
+    const inner = contextProperty(current, "fiber");
+    const parent = contextProperty(current, "parent");
+    const ids = [
+      contextProperty(entryOf(current), "options")?.id,
+      contextProperty(entryOf(inner), "options")?.id,
+      contextProperty(current, "config")?.id,
+      contextProperty(current, "id"),
+    ];
     const candidate = ids.find((id) => typeof id === "string" && id.length > 0);
     if (candidate && !found.includes(candidate)) found.push(candidate);
-    try { push(current.parent); } catch {}
-    try { push(current.fiber); } catch {}
-    try { push(current.parent?.fiber); } catch {}
-    try { push(current.fiber?.parent); } catch {}
+    push(parent);
+    push(inner);
+    push(contextProperty(parent, "fiber"));
+    push(contextProperty(inner, "parent"));
   }
   return found;
 }
@@ -188,7 +187,8 @@ const installedGates = new WeakMap();
 
 function entryDepth(ctx) {
   let depth = 0;
-  for (let fiber = contextProperty(ctx, "fiber"); fiber?.runtime; fiber = contextProperty(fiber.parent, "fiber")) depth++;
+  for (let fiber = contextProperty(ctx, "fiber"); contextProperty(fiber, "runtime");
+    fiber = contextProperty(contextProperty(fiber, "parent"), "fiber")) depth++;
   return depth;
 }
 
@@ -218,7 +218,7 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
     const selector = enabled();
     if (!selector || (Array.isArray(selector) && selector.length === 0)) return resolved;
     const loadable = packageLoadable();
-    const entry = fiber?.entry?.options;
+    const entry = contextProperty(entryOf(fiber), "options");
     const presetIds = outerPresetIds(fiber);
     const selectedEntry = presetIds.length ? { ...entry, presetId: presetIds[0], presetIds } : entry;
     const rewritten = rewritePresetConfig(resolved, loadable, config, selectedEntry, selector);

@@ -59,9 +59,17 @@ const MAX_LOCK_ENTRIES = 4096;
 let shadowFuseState = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 const shadowWarnings = new Set();
 const DECISION_ROTATION_INTERVAL_MS = 1000;
+const SHARED_DECISION_INTERVAL_MS = 30_000;
+const SHARED_DECISION_SLACK_BYTES = 256 * 1024;
 const decisionRotationAt = new Map();
 const decisionUsageBytes = new Map();
 const decisionUsageMtime = new Map();
+const sharedDecisionWindows = new Map();
+let rotationScanCount = 0;
+
+export function getRotationScanCount() {
+  return rotationScanCount;
+}
 
 // No shared byte ledger. A positively dead holder leaves an immutable fence:
 // recovery enables the original shared scans, never ownership or an estimate.
@@ -681,6 +689,9 @@ export function noteShadowWarning(logger, error) {
   const key = separateReason ? `${code}:${step}` : code;
   if (shadowWarnings.has(key)) return;
   shadowWarnings.add(key);
+  if (error?.code === "ESHADOWACCESS") {
+    appendMaintenanceStatus(shadowDirectory(), { phase: "shadow-access", code: "ESHADOWACCESS" });
+  }
   const status = error?.cause?.status ?? error?.status;
   const where = step ? ` ${step}` : "";
   const exit = status == null ? "" : ` exit ${status}`;
@@ -732,7 +743,8 @@ export const MAINTENANCE_NAME = "spine-maintenance.jsonl";
 const CUTS_LOG_MAX_BYTES = 1024 * 1024;
 const MAINTENANCE_LOG_MAX_BYTES = 256 * 1024;
 
-export function appendDecision(dir, record = {}, { protectPaths = [] } = {}) {
+export function appendDecision(dir, record = {}, { protectPaths = [], cap = shadowMaxBytes() } = {}) {
+  let sharedKey;
   try {
     if (!existsSync(dir)) return false;
     const body = `${JSON.stringify({
@@ -748,16 +760,27 @@ export function appendDecision(dir, record = {}, { protectPaths = [] } = {}) {
       const now = Date.now();
       const lastRotation = decisionRotationAt.get(rotationKey) || 0;
       const incomingBytes = Buffer.byteLength(body, "utf8");
-      const cap = shadowMaxBytes();
       let knownUsage = decisionUsageBytes.get(rotationKey);
       let rootMtime = null;
       try { rootMtime = statSync(rotationKey).mtimeMs; } catch {}
       const knownMtime = decisionUsageMtime.get(rotationKey);
       const fastPath = rotationScope.exclusive && shadowUsage?.root === rotationKey &&
-        shadowUsage?.identity === rotationScope.identity &&
+        shadowUsage?.identity === rotationScope.identity && shadowUsage?.cap === cap &&
         now - lastRotation < DECISION_ROTATION_INTERVAL_MS &&
         Number.isSafeInteger(knownUsage) && rootMtime !== null && knownMtime === rootMtime;
-      if (!fastPath) {
+      // A configured cap smaller than the allowance retains exact admission.
+      const shared = !rotationScope.exclusive && cap >= SHARED_DECISION_SLACK_BYTES && rotationScope.identity;
+      const tick = shared ? performance.now() : 0;
+      const window = shared ? sharedDecisionWindows.get(rotationKey) : undefined;
+      const skipSharedScan = window?.identity === shared && window.cap === cap &&
+        tick >= window.at && tick - window.at < SHARED_DECISION_INTERVAL_MS &&
+        incomingBytes <= cap && window.bytes + incomingBytes < SHARED_DECISION_SLACK_BYTES;
+      let scannedAt;
+      if (shared) sharedKey = rotationKey;
+      // A failed scan or append invalidates the window. Raw backup transactions
+      // still perform their own reconciliation under the same root lock.
+      sharedDecisionWindows.delete(rotationKey);
+      if (!fastPath && !skipSharedScan) {
         const rotation = rotateShadowLocked({
           incomingBytes,
           protectPath: path,
@@ -766,11 +789,12 @@ export function appendDecision(dir, record = {}, { protectPaths = [] } = {}) {
           cap,
         });
         if (!rotation.ok || rotation.oversize) return false;
+        if (shared) scannedAt = performance.now();
         decisionRotationAt.set(rotationKey, now);
         knownUsage = rotation.used;
         decisionUsageBytes.set(rotationKey, knownUsage);
         try { decisionUsageMtime.set(rotationKey, statSync(rotationKey).mtimeMs); } catch {}
-      } else if (Number.isSafeInteger(knownUsage) && knownUsage + incomingBytes > cap) {
+      } else if (fastPath && Number.isSafeInteger(knownUsage) && knownUsage + incomingBytes > cap) {
         return false;
       }
       if (existsSync(path)) {
@@ -807,9 +831,17 @@ export function appendDecision(dir, record = {}, { protectPaths = [] } = {}) {
         decisionUsageBytes.set(rotationKey, (knownUsage ?? 0) + incomingBytes);
         if (rootMtime !== null) decisionUsageMtime.set(rotationKey, rootMtime);
       }
+      if (shared) {
+        sharedDecisionWindows.set(rotationKey, {
+          identity: shared, cap,
+          at: skipSharedScan ? window.at : scannedAt,
+          bytes: (skipSharedScan ? window.bytes : 0) + incomingBytes,
+        });
+      }
       return true;
     });
   } catch {
+    if (sharedKey) sharedDecisionWindows.delete(sharedKey);
     return false;
   }
 }
@@ -1537,7 +1569,8 @@ export function writeShadowOwner(dir, access = {}, root) {
   );
 }
 
-export function shadowMaxBytes(env = process.env) {
+export function shadowMaxBytes(env = process.env, configuredMb) {
+  if (configuredMb !== undefined) return Math.floor(configuredMb * 1024 * 1024);
   const bytes = Number(env.SPINE_SHADOW_MAX_BYTES);
   if (Number.isFinite(bytes) && bytes > 0) return Math.floor(bytes);
   const mb = Number(env.SPINE_SHADOW_MAX_MB);
@@ -1737,11 +1770,8 @@ function rotateShadowLocked({
   }
   shadowUsage = null;
   let complete = true;
+  rotationScanCount++;
   const files = listShadowEntries(root, alive, { readdir, stat, onError() { complete = false; } });
-  const protect = new Set([protectPath, ...protectPaths].filter(Boolean).map((path) => {
-    try { return join(realDirectory(dirname(path)), basename(path)); } catch { return resolve(path); }
-  }));
-  const current = sanitizeSessionKey(sessionKey);
   let used = files.reduce((sum, file) => sum + file.size, 0);
   const validBytes = [used, incomingBytes, cap].every(Number.isSafeInteger) && used >= 0 && incomingBytes >= 0 && cap > 0;
   // Missing entries make used a lower bound, never evidence of free space.
@@ -1763,6 +1793,11 @@ function rotateShadowLocked({
     publishUsage();
     return { ok: true, deleted: 0, freed: 0, used, cap, oversize: false, failed: false };
   }
+  const paths = typeof protectPaths === "function" ? protectPaths() : protectPaths;
+  const protect = new Set([protectPath, ...paths].filter(Boolean).map((path) => {
+    try { return join(realDirectory(dirname(path)), basename(path)); } catch { return resolve(path); }
+  }));
+  const current = sanitizeSessionKey(sessionKey);
   const legacy = [];
   const dead = [];
   const mine = [];

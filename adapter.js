@@ -7,6 +7,7 @@
 export const STOCK_ENGINE = "@deepseek-ai/dsh-compaction-basic";
 
 const ROOT = Symbol.for("cordis.root");
+const ENTRY = Symbol.for("cordis.entry");
 
 export function contextProperty(ctx, key) {
   try { return ctx?.[key]; } catch { return undefined; }
@@ -15,6 +16,11 @@ export function contextProperty(ctx, key) {
 export function rootContext(ctx) {
   const root = contextProperty(ctx, ROOT) ?? contextProperty(ctx, "root") ?? ctx;
   return root && (typeof root === "object" || typeof root === "function") ? root : undefined;
+}
+
+export function entryOf(fiber, ctx = contextProperty(fiber, "ctx")) {
+  return contextProperty(fiber, "entry") ?? contextProperty(ctx, ENTRY) ??
+    contextProperty(contextProperty(fiber, "parent"), ENTRY);
 }
 
 export const loadBase = () => import("@deepseek-ai/dsh-compaction-basic");

@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
-import { Context } from "@deepseek-ai/cordis";
 import Loader from "@deepseek-ai/cordis-plugin-loader";
 import Include from "@deepseek-ai/cordis-plugin-include";
 import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
@@ -16,6 +15,7 @@ import Spine from "../index.js";
 import { STOCK_ENGINE } from "../adapter.js";
 
 const LIVE = "dsh-live-compact";
+const { Context } = process.env.SPINE_TEST_CORDIS_RC12 === "1" ? await import("cordis") : await import("@deepseek-ai/cordis");
 const INIT = Symbol.for("cordis.init");
 const STOCK_CONFIG = { thresholdRatio: 0.6, retainRatio: 0.1, auto: true };
 const stockRow = () => ({ id: "compaction-basic", name: STOCK_ENGINE, config: { ...STOCK_CONFIG } });
@@ -52,6 +52,28 @@ async function host(t, { importLive, importStock, projections, throwOn } = {}) {
     hookCount: (name) => ctx.events._hooks[name]?.length ?? 0,
   };
 }
+
+test("failed hot reload leaves stock enabled with its existing configuration", async (t) => {
+  const h = await host(t);
+  const previous = process.env.SPINE_ENGINE_FAIL;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SPINE_ENGINE_FAIL;
+    else process.env.SPINE_ENGINE_FAIL = previous;
+  });
+  await h.ctx.loader.root.update([stockRow(), structuredClone(liveRow)]);
+  await h.ctx.loader.await();
+  const stock = h.ctx.loader.store["compaction-basic"];
+  const live = h.ctx.loader.store["compaction-spine"];
+  assert.ok(h.owner() instanceof Spine);
+  process.env.SPINE_ENGINE_FAIL = "construct";
+  await assert.rejects(() => live.fiber.restart(), /constructor refused/);
+  await h.ctx.loader.await();
+  assert.ok(h.owner() instanceof BasicCompactionEngine);
+  assert.ok(!(h.owner() instanceof Spine));
+  assert.equal(stock.disabled, false);
+  assert.deepEqual(stock.options.config, STOCK_CONFIG);
+  assert.ok(h.warnings.some((line) => line.includes("本会话未接管")), h.warnings.join("\n"));
+});
 
 for (const slow of [STOCK_ENGINE, LIVE]) {
   test(`bundle keeps a single engine with ${slow} imported last and restores stock on disable`, async (t) => {
