@@ -3520,10 +3520,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const state = this.stateFor(agent);
     state.approvedCard = null;
     if (decision.kind === "refuse") throw new Error(decision.reason);
+    this.reconcileCardRawPaths?.(state, agent?.session);
     if (decision.kind === "local") {
       const card = input?.liveCompact?.card;
       if (card?.needsBackup && !card.shadowFile) throw new Error("spine: omit refused; backup path missing");
-      this.reconcileCardRawPaths?.(state, agent?.session);
       const protectPaths = [];
       for (const rawPath of state?.cardRawPaths || []) {
         if (rawPath) protectPaths.push(rawPath, `${rawPath}.meta.json`);

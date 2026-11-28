@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import fs, { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { setImmediate } from "node:timers/promises";
@@ -10,6 +10,35 @@ import { contentHash, pointerFor, PRUNE_MARKER, rawName } from "../raw.js";
 import { sessionDir } from "../shadow.js";
 import { fixture, runtime } from "./helpers/runtime.mjs";
 import { windowsAclCall } from "./helpers/windows-acl.mjs";
+
+test("official backup keeps raw referenced by a restored card after a skipped cut", async (t) => {
+  const h = runtime(t);
+  process.env.SPINE_SHADOW_MAX_BYTES = "1000";
+  const { engine } = h.engine({ minTokens: 999999 });
+  const f = h.use(fixture());
+  const retainedName = rawName("restored-card");
+  f.user("Spine extract. Restored checkpoint.", {
+    kind: "spine-checkpoint", compactionId: "restored-checkpoint", rawNames: [retainedName],
+  });
+  const dir = sessionDir(h.root, f.session.id);
+  mkdirSync(dir, { mode: 0o700 });
+  const retained = join(dir, retainedName);
+  const reclaimable = join(dir, rawName("unreferenced"));
+  writeFileSync(retained, "a".repeat(600), { mode: 0o600 });
+  writeFileSync(reclaimable, "b".repeat(600), { mode: 0o600 });
+  const older = new Date("2025-01-01T00:00:00Z");
+  utimesSync(retained, older, older);
+  const agent = f.agent();
+  assert.equal(await engine.finishTurn(agent, undefined, { skipCapture: true }), true);
+  assert.equal(f.summaries().length, 0);
+  engine.summarizeOfficial = async () => ({ summary: [{ type: "text", text: "fixture summary" }] });
+  await engine.summarize({ messages: [{ role: "user", content: [{ type: "text", text: "c".repeat(100) }] }] },
+    agent, new AbortController().signal);
+  assert.ok(existsSync(retained), "the visible card's raw file must survive rotation");
+  assert.equal(readFileSync(retained, "utf8"), "a".repeat(600));
+  assert.equal(existsSync(reclaimable), false);
+  assert.ok(readdirSync(dir).some((name) => name.startsWith("official-")));
+});
 
 test("capture cursor never writes through a parent replaced while opening the temporary file", { skip: process.platform === "win32" }, (t) => {
   const h = runtime(t);
