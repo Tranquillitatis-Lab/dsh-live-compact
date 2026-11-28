@@ -58,17 +58,15 @@ const lockedFiles = new Map();
 const MAX_LOCK_ENTRIES = 4096;
 let shadowFuseState = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 const shadowWarnings = new Set();
-const DECISION_ROTATION_INTERVAL_MS = 1000;
-const SHARED_DECISION_INTERVAL_MS = 30_000;
-const SHARED_DECISION_SLACK_BYTES = 256 * 1024;
-const decisionRotationAt = new Map();
-const decisionUsageBytes = new Map();
-const decisionUsageMtime = new Map();
-const sharedDecisionWindows = new Map();
 let rotationScanCount = 0;
+let decisionWriteFailures = 0;
 
 export function getRotationScanCount() {
   return rotationScanCount;
+}
+
+export function getDecisionWriteFailureCount() {
+  return decisionWriteFailures;
 }
 
 // No shared byte ledger. A positively dead holder leaves an immutable fence:
@@ -700,7 +698,7 @@ export function noteShadowWarning(logger, error) {
 const SESSION_MARK = /^# spine-session (\S+)/;
 
 export function isPluginShadowName(name) {
-  return name === "spine-decisions.jsonl" || PLUGIN_NAME.test(name);
+  return PLUGIN_NAME.test(name);
 }
 
 export function sanitizeSessionKey(key) {
@@ -741,109 +739,24 @@ export const CUTS_NAME = "spine-cuts.jsonl";
 export const DECISIONS_NAME = "spine-decisions.jsonl";
 export const MAINTENANCE_NAME = "spine-maintenance.jsonl";
 const CUTS_LOG_MAX_BYTES = 1024 * 1024;
+const DECISIONS_LOG_MAX_BYTES = 1024 * 1024;
 const MAINTENANCE_LOG_MAX_BYTES = 256 * 1024;
 
-export function appendDecision(dir, record = {}, { protectPaths = [], cap = shadowMaxBytes() } = {}) {
-  let sharedKey;
+// The third argument remains accepted for callers that passed rotation protection.
+export function appendDecision(dir, record = {}, _options = {}) {
+  if (!existsSync(dir)) return false;
   try {
-    if (!existsSync(dir)) return false;
-    const body = `${JSON.stringify({
-      v: 1,
-      ts: new Date().toISOString(),
-      ...record,
-    })}\n`;
-    const file = join(dir, DECISIONS_NAME);
-    return withShadowRoot(dir, () => {
-      const path = scopedFile(file, rotationScope.root);
-      if (!path) throw coordinationError(new Error("shadow decision outside root scope"));
-      const rotationKey = rotationScope.root;
-      const now = Date.now();
-      const lastRotation = decisionRotationAt.get(rotationKey) || 0;
-      const incomingBytes = Buffer.byteLength(body, "utf8");
-      let knownUsage = decisionUsageBytes.get(rotationKey);
-      let rootMtime = null;
-      try { rootMtime = statSync(rotationKey).mtimeMs; } catch {}
-      const knownMtime = decisionUsageMtime.get(rotationKey);
-      const fastPath = rotationScope.exclusive && shadowUsage?.root === rotationKey &&
-        shadowUsage?.identity === rotationScope.identity && shadowUsage?.cap === cap &&
-        now - lastRotation < DECISION_ROTATION_INTERVAL_MS &&
-        Number.isSafeInteger(knownUsage) && rootMtime !== null && knownMtime === rootMtime;
-      // A configured cap smaller than the allowance retains exact admission.
-      const shared = !rotationScope.exclusive && cap >= SHARED_DECISION_SLACK_BYTES && rotationScope.identity;
-      const tick = shared ? performance.now() : 0;
-      const window = shared ? sharedDecisionWindows.get(rotationKey) : undefined;
-      const skipSharedScan = window?.identity === shared && window.cap === cap &&
-        tick >= window.at && tick - window.at < SHARED_DECISION_INTERVAL_MS &&
-        incomingBytes <= cap && window.bytes + incomingBytes < SHARED_DECISION_SLACK_BYTES;
-      let scannedAt;
-      if (shared) sharedKey = rotationKey;
-      // A failed scan or append invalidates the window. Raw backup transactions
-      // still perform their own reconciliation under the same root lock.
-      sharedDecisionWindows.delete(rotationKey);
-      if (!fastPath && !skipSharedScan) {
-        const rotation = rotateShadowLocked({
-          incomingBytes,
-          protectPath: path,
-          protectPaths,
-          sessionKey: record.sid || record.sessionId || "default",
-          cap,
-        });
-        if (!rotation.ok || rotation.oversize) return false;
-        if (shared) scannedAt = performance.now();
-        decisionRotationAt.set(rotationKey, now);
-        knownUsage = rotation.used;
-        decisionUsageBytes.set(rotationKey, knownUsage);
-        try { decisionUsageMtime.set(rotationKey, statSync(rotationKey).mtimeMs); } catch {}
-      } else if (fastPath && Number.isSafeInteger(knownUsage) && knownUsage + incomingBytes > cap) {
-        return false;
-      }
-      if (existsSync(path)) {
-        const beforeOpen = lstatSync(path, { bigint: true });
-        if (!beforeOpen.isFile() || beforeOpen.nlink !== 1n) {
-          throw coordinationError(new Error("shadow decision is not a single-link regular file"));
-        }
-        const noFollow = fsConstants.O_NOFOLLOW;
-        const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_APPEND | (noFollow ?? 0));
-        try {
-          const opened = fstatSync(fd, { bigint: true });
-          const named = lstatSync(path, { bigint: true });
-          if (!opened.isFile() || opened.nlink !== 1n || !named.isFile() || named.nlink !== 1n ||
-              opened.dev !== named.dev || opened.ino !== named.ino) {
-            throw coordinationError(new Error("shadow decision identity changed"));
-          }
-          writeFileSync(fd, body);
-          fsyncSync(fd);
-        } finally {
-          closeSync(fd);
-        }
-        if (shadowUsage && isPluginShadowName(basename(path))) {
-          shadowUsage.bytes += Buffer.byteLength(body, "utf8");
-        }
-        decisionUsageBytes.set(rotationKey, (knownUsage ?? 0) + incomingBytes);
-        if (rootMtime !== null) decisionUsageMtime.set(rotationKey, rootMtime);
-      } else {
-        writeShadowFileLocked(path, body, {}, {
-          exclusive: false,
-          write: writeFileSync,
-          unlink: unlinkSync,
-          accessPath: file,
-        });
-        decisionUsageBytes.set(rotationKey, (knownUsage ?? 0) + incomingBytes);
-        if (rootMtime !== null) decisionUsageMtime.set(rotationKey, rootMtime);
-      }
-      if (shared) {
-        sharedDecisionWindows.set(rotationKey, {
-          identity: shared, cap,
-          at: skipSharedScan ? window.at : scannedAt,
-          bytes: (skipSharedScan ? window.bytes : 0) + incomingBytes,
-        });
-      }
-      return true;
+    const root = directoryIdentity(dir);
+    tightenShadow(dir, "dir");
+    const written = withCutStatsLock(dir, () => {
+      if (!root || directoryIdentity(dir) !== root) return false;
+      const line = JSON.stringify({ v: 1, ts: new Date().toISOString(), ...record, decisionWriteFailures });
+      return appendBoundedLog(join(dir, DECISIONS_NAME), `${line}\n`, DECISIONS_LOG_MAX_BYTES, true);
     });
-  } catch {
-    if (sharedKey) sharedDecisionWindows.delete(sharedKey);
-    return false;
-  }
+    if (written === true) return true;
+  } catch {}
+  decisionWriteFailures++;
+  return false;
 }
 
 export function readCutStats(dir) {
@@ -995,11 +908,12 @@ function verifyLogFile(file, observed) {
   }
 }
 
-function replaceLog(file, observed, retained, incoming) {
+function replaceLog(file, observed, retained, incoming, privateFile) {
   const tmp = `${file}.${process.pid}-${randomBytes(8).toString("hex")}.tmp`;
   const fd = openSync(tmp, "wx", 0o600);
   try {
     try {
+      if (privateFile) tightenCreatedShadow(tmp, fd);
       writeFileSync(fd, Buffer.concat([retained, incoming]));
       fsyncSync(fd);
     } finally {
@@ -1009,10 +923,11 @@ function replaceLog(file, observed, retained, incoming) {
     renameSync(tmp, file);
   } finally {
     try { unlinkSync(tmp); } catch {}
+    if (privateFile) releaseLockedFile(tmp);
   }
 }
 
-function appendBoundedLog(file, body, maxBytes) {
+function appendBoundedLog(file, body, maxBytes, privateFile = false) {
   const bytes = Buffer.from(body);
   const incoming = bytes.length <= maxBytes
     ? bytes
@@ -1022,8 +937,22 @@ function appendBoundedLog(file, body, maxBytes) {
     before = lstatSync(file, { bigint: true });
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
-    if (incoming.length) writeFileSync(file, incoming, { flag: "wx", mode: 0o600 });
-    return;
+    if (!incoming.length) return false;
+    if (!privateFile) writeFileSync(file, incoming, { flag: "wx", mode: 0o600 });
+    else {
+      const fd = openSync(file, "wx", 0o600);
+      try {
+        tightenCreatedShadow(file, fd);
+        writeFileSync(fd, incoming);
+        fsyncSync(fd);
+      } catch (error) {
+        if (shadowFileIdentity(file, fd)) try { unlinkSync(file); } catch {}
+        throw error;
+      } finally {
+        closeSync(fd);
+      }
+    }
+    return true;
   }
   if (!before.isFile() || before.nlink !== 1n) throw new Error("spine: unsupported log target");
   const fd = openSync(file, fsConstants.O_RDWR | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0));
@@ -1033,19 +962,30 @@ function appendBoundedLog(file, body, maxBytes) {
     observed = fstatSync(fd, { bigint: true });
     verifyLogFile(file, before);
     verifyLogFile(file, observed);
+    if (privateFile) {
+      const windows = process.platform === "win32";
+      if (windows) tightenShadow(file, "file");
+      tightenCreatedShadow(file, fd, {}, { skipRunner: windows });
+      observed = fstatSync(fd, { bigint: true });
+      verifyLogFile(file, observed);
+    }
     const size = Number(observed.size);
     if (!Number.isSafeInteger(size)) throw new Error("spine: invalid log size");
     const last = Buffer.alloc(1);
     const complete = size === 0 || (readSync(fd, last, 0, 1, size - 1) === 1 && last[0] === 0x0a);
     if (complete && size + incoming.length <= maxBytes) {
-      if (incoming.length) writeFileSync(fd, incoming);
-      return;
+      if (incoming.length) {
+        writeFileSync(fd, incoming);
+        if (privateFile) fsyncSync(fd);
+      }
+      return incoming.length > 0;
     }
     retained = logSuffix(fd, size, maxBytes - incoming.length);
   } finally {
     closeSync(fd);
   }
-  replaceLog(file, observed, retained, incoming);
+  replaceLog(file, observed, retained, incoming, privateFile);
+  return incoming.length > 0;
 }
 
 export function appendMaintenanceStatus(dir, record) {
@@ -1054,7 +994,7 @@ export function appendMaintenanceStatus(dir, record) {
     const root = ensureShadowDirIdentity(dir);
     return withCutStatsLock(dir, () => {
       if (!root || directoryIdentity(dir) !== root) return false;
-      const line = JSON.stringify({ v: 1, ts: new Date().toISOString(), ...record });
+      const line = JSON.stringify({ v: 1, ts: new Date().toISOString(), ...record, decisionWriteFailures });
       appendBoundedLog(join(dir, MAINTENANCE_NAME), `${line}\n`, MAINTENANCE_LOG_MAX_BYTES);
       return true;
     }) === true;
@@ -1526,11 +1466,6 @@ function writeShadowFileLocked(file, body, access, { exclusive, write, unlink, a
     // staging 临时名一次性且永不复用：发布后其锁表条目已成死重，随 rename 同步
     // 释放，避免每次保存向 lockedFiles 残留一个永不复用的条目。
     releaseLockedFile(target);
-    if (basename(file) !== DECISIONS_NAME) {
-      decisionRotationAt.delete(rotationScope.root);
-      decisionUsageBytes.delete(rotationScope.root);
-      decisionUsageMtime.delete(rotationScope.root);
-    }
 
     // Keep the caller's spelling for the permission cache/runner. The opened
     // descriptor and the final path now refer to the same published object.
@@ -1772,6 +1707,10 @@ function rotateShadowLocked({
   let complete = true;
   rotationScanCount++;
   const files = listShadowEntries(root, alive, { readdir, stat, onError() { complete = false; } });
+  const protect = new Set([protectPath, ...protectPaths].filter(Boolean).map((path) => {
+    try { return join(realDirectory(dirname(path)), basename(path)); } catch { return resolve(path); }
+  }));
+  const current = sanitizeSessionKey(sessionKey);
   let used = files.reduce((sum, file) => sum + file.size, 0);
   const validBytes = [used, incomingBytes, cap].every(Number.isSafeInteger) && used >= 0 && incomingBytes >= 0 && cap > 0;
   // Missing entries make used a lower bound, never evidence of free space.
@@ -1793,11 +1732,6 @@ function rotateShadowLocked({
     publishUsage();
     return { ok: true, deleted: 0, freed: 0, used, cap, oversize: false, failed: false };
   }
-  const paths = typeof protectPaths === "function" ? protectPaths() : protectPaths;
-  const protect = new Set([protectPath, ...paths].filter(Boolean).map((path) => {
-    try { return join(realDirectory(dirname(path)), basename(path)); } catch { return resolve(path); }
-  }));
-  const current = sanitizeSessionKey(sessionKey);
   const legacy = [];
   const dead = [];
   const mine = [];

@@ -16,7 +16,7 @@
 
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { resolve } from "node:path";
-import { DECISIONS_NAME, listPluginShadows, sessionDir } from "./shadow.js";
+import { listPluginShadows, sessionDir } from "./shadow.js";
 
 /** 单文件默认上限：超过就跳过，避免一次把几百 MB 读进内存。 */
 const DEFAULT_MAX_FILE_BYTES = 8 * 1024 * 1024;
@@ -75,7 +75,6 @@ export function searchShadow(options = {}) {
     if (directoryStat.isDirectory()) files = listPluginShadows(directory, { stat: lstatSync });
   } catch {}
   for (const file of files) {
-    if (file.name === DECISIONS_NAME) continue;
     let fd;
     let text;
     try {

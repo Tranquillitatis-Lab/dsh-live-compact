@@ -1542,31 +1542,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   recordDecision(state, record = {}) {
-    const key = state?.key || DEFAULT_KEY;
-    return appendDecision(shadowDirectory(), { sid: key, ...record }, {
-      cap: shadowMaxBytes(process.env, configuredShadowMaxMb(this.liveConfig)),
-      protectPaths: () => {
-        const prefix = `${key}\0`;
-        const session = liveAgentOf(state)?.session;
-        this.reconcileCardRawPaths(state, session);
-        const protectPaths = [];
-        if (state?.lastCardPath) protectPaths.push(state.lastCardPath);
-        for (const rawPath of state?.cardRawPaths || []) {
-          if (rawPath) protectPaths.push(rawPath, `${rawPath}.meta.json`);
-        }
-        const liveIds = new Set();
-        for (const seq of session?.surface?.nodes || []) {
-          const event = session.eventAt?.(seq);
-          const id = event?.type === "tool/result" ? event.data?.message?.toolCallId : "";
-          if (id) liveIds.add(id);
-        }
-        for (const [rawKey, raw] of this.rawSeen || []) {
-          if (!rawKey.startsWith(prefix) || !raw?.path || !liveIds.has(rawKey.slice(prefix.length))) continue;
-          protectPaths.push(raw.path, `${raw.path}.meta.json`);
-        }
-        return protectPaths;
-      },
-    });
+    return appendDecision(shadowDirectory(), { sid: state?.key || DEFAULT_KEY, ...record });
   }
 
   reconcileCardRawPaths(state, session) {
@@ -3523,7 +3499,12 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (decision.kind === "local") {
       const card = input?.liveCompact?.card;
       if (card?.needsBackup && !card.shadowFile) throw new Error("spine: omit refused; backup path missing");
-      const protectRawPaths = [...new Set([...(state.cardRawPaths || []), ...(card?.rawPaths || [])])];
+      this.reconcileCardRawPaths?.(state, agent?.session);
+      const protectPaths = [];
+      for (const rawPath of state?.cardRawPaths || []) {
+        if (rawPath) protectPaths.push(rawPath, `${rawPath}.meta.json`);
+      }
+      const protectRawPaths = [...new Set([...protectPaths, ...(card?.rawPaths || [])])];
       let claimOk;
       if (process.env.SPINE_RESTORE_FUSED === "0") {
         const restored = this.restoreRawMessages(input.messages, state.key);

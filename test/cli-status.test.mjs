@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { CUTS_NAME, DECISIONS_NAME, MAINTENANCE_NAME, STATS_NAME } from "../shadow.js";
+import { appendDecision, appendMaintenanceStatus, CUTS_NAME, DECISIONS_NAME, getDecisionWriteFailureCount, MAINTENANCE_NAME, STATS_NAME } from "../shadow.js";
 
 const cli = fileURLToPath(new URL("../bin/dsh-live-compact.js", import.meta.url));
 const timestamp = "2026-11-28T00:00:00.000Z";
@@ -33,7 +33,7 @@ function fixture(t, { result, cuts = 0, reason, mode = 0o700 } = {}) {
   const env = { ...process.env, DSH_HOME: home };
   delete env.SPINE_SHADOW_DIR;
   return {
-    privateTool, privateFields,
+    dir, privateTool, privateFields,
     run: (...args) => {
       const result = spawnSync(process.execPath, [cli, ...args], { env, encoding: "utf8" });
       assert.equal(result.status, 0, result.stderr);
@@ -79,4 +79,16 @@ test("report exports only redacted diagnostics and no raw backup text", (t) => {
   assert.equal(report.maintenance[0].session, report.decisions[0].session);
   for (const key of ["provider", "model", "detail"]) assert.match(report.decisions[0][key], /^sha256:[a-f0-9]{16}$/);
   for (const secret of [f.privateTool, session, operation, ...f.privateFields]) assert.ok(!out.includes(secret), secret);
+});
+
+test("status reads the writer's failure count after contention for the stats lock", (t) => {
+  const f = fixture(t);
+  const lock = join(f.dir, "spine-stats.lock");
+  const before = getDecisionWriteFailureCount();
+  writeFileSync(lock, String(process.pid));
+  assert.equal(appendDecision(f.dir, { phase: "busy" }), false);
+  assert.equal(getDecisionWriteFailureCount(), before + 1);
+  rmSync(lock);
+  assert.equal(appendMaintenanceStatus(f.dir, { sid: session, operation, result: "completed", cuts: 0 }), true);
+  assert.match(f.run("status"), new RegExp(`^decisionWriteFailures ${before + 1}$`, "m"));
 });

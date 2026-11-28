@@ -233,7 +233,7 @@ dsh-live-compact search 'build failed' --ignore-case --limit 10 --session sessio
 dsh-live-compact search '^ERROR' --regex
 ```
 
-`status` 显示最近一轮维护、已提交刀数、延期/取消/跳过原因、引擎与 catalog 状态，以及在诊断日志窗口内记录到的 `ESHADOWACCESS` 数。`report --redact` 输出脱敏的近期日志与统计，散列会话标识、provider、model 和诊断详情。复测请附 `dsh-live-compact report --redact` 输出。
+`status` 显示最近一轮维护、已提交刀数、延期/取消/跳过原因、引擎与 catalog 状态，以及在诊断日志窗口内记录到的 `ESHADOWACCESS` 数。决策写入失败数来自最近一次成功写入决策或维护日志的进程快照。`report --redact` 输出脱敏的近期日志与统计，散列会话标识、provider、model 和诊断详情。复测请附 `dsh-live-compact report --redact` 输出。
 
 `search` 输出含文件、会话键、行号和截断原文的 JSON 行。省略 `--session` 时检查根及其直接子目录。搜索输出可能含私有原文，公开反馈请使用 `report --redact`。
 
@@ -255,7 +255,7 @@ rm -f ~/.dsh/compaction-spine/shadow/*/*.txt ~/.dsh/compaction-spine/shadow/*.tx
 
 设了 `DSH_HOME` 或 `SPINE_SHADOW_DIR` 时，目录在那边。删不掉旧文件时，这一刀不切，同一次会话只警告一次。
 
-默认目录（包括 `DSH_HOME` 下的目录）和未声明独占的目录，备份轮换继续执行完整扫描。决策日志可在成功扫描后的 30 秒内，每进程累计追加少于 256 KiB，并在根身份或容量改变时重新扫描。上限低于 256 KiB 时逐次核对容量。仅设置 `SPINE_SHADOW_DIR` 不开启正文估算。需要减少正文扫描时，可将它指向一个**专用本地目录**，并另设 `SPINE_SHADOW_SINGLE_PROCESS=1`；即使显式指定默认目录，也不会开启。这个声明要求整个目录只由本进程的这一份插件使用，不能与旧版、不遵守协调协议的 writer、外部修改目录树或正文的程序共用。自定义代码调用底层备份函数时，必须传入同一 `root`，不能把会话子目录当根。无法满足契约时保持默认设置。
+默认目录（包括 `DSH_HOME` 下的目录）和未声明独占的目录，备份轮换继续执行完整扫描。决策日志与正文配额独立，在统计锁下保留最近 1 MiB 的完整记录。仅设置 `SPINE_SHADOW_DIR` 不开启正文估算。需要减少正文扫描时，可将它指向一个**专用本地目录**，并另设 `SPINE_SHADOW_SINGLE_PROCESS=1`；即使显式指定默认目录，也不会开启。这个声明要求整个目录只由本进程的这一份插件使用，不能与旧版、不遵守协调协议的 writer、外部修改目录树或正文的程序共用。自定义代码调用底层备份函数时，必须传入同一 `root`，不能把会话子目录当根。无法满足契约时保持默认设置。
 
 专用根首次完整扫描后，只有目录身份、容量和所有权不变、预计用量严格低于 80%，且完整校准还不到 60 秒时，才省去正文遍历。60 秒到期后，在下一次轮转时重新扫描；没有后台定时清理。快返回和写入都不会延长有效期。时钟异常或回退也改走全扫。扫描不完整或计量不合法时拒绝本次需要容量准入的备份，保留原内容，不用漏算后的数字放行。
 

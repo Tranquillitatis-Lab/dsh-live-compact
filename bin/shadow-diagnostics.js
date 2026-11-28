@@ -14,7 +14,8 @@ const REASONS = new Set(["below-min-tokens", "above-big-gate", "official-checkpo
 const ENGINES = new Set(["cloud", "local"]);
 const SOURCES = new Set(["config", "env", "address", "provider", "invalid-address", "unknown"]);
 const NUMBERS = ["cut", "cuts", "before", "after", "saved", "rewrite", "tokens", "totalTokens",
-  "prefix", "total", "rewriteTokens", "savedTokens", "drains", "elapsedMs", "timeoutMs", "turn", "turnEndSeq"];
+  "prefix", "total", "rewriteTokens", "savedTokens", "drains", "elapsedMs", "timeoutMs", "turn", "turnEndSeq",
+  "decisionWriteFailures"];
 
 function directoryInfo(dir) {
   try {
@@ -107,6 +108,10 @@ function summarize(maintenance, decisions, mode) {
     current(event) && (event.phase === "cut-skip" || event.phase === "maintenance-skip" || event.result === "failed"))?.reason;
   const decisionCuts = decisions.filter((event) => current(event) && event.phase === "cut" && event.result === "committed").length;
   const access = [...maintenance, ...decisions].filter((event) => event.code === "ESHADOWACCESS" || event.reason === "ESHADOWACCESS");
+  const decisionCounter = [...maintenance, ...decisions].reduce((latest, event) => {
+    if (!Number.isSafeInteger(event.decisionWriteFailures) || event.decisionWriteFailures < 0 || typeof event.ts !== "string") return latest;
+    return !latest || event.ts >= latest.ts ? event : latest;
+  }, undefined);
   return {
     maintenance: last?.result === "started" ? "running" : safeValue(last?.result, OUTCOMES) ?? "unknown",
     session: hash(last?.sid),
@@ -117,6 +122,7 @@ function summarize(maintenance, decisions, mode) {
     catalogReady: typeof last?.catalogReady === "boolean" ? last.catalogReady
       : typeof engine?.catalogReady === "boolean" ? engine.catalogReady : null,
     ESHADOWACCESS: new Set(access.map((event) => event.operation || event)).size,
+    decisionWriteFailures: decisionCounter?.decisionWriteFailures ?? "unknown",
     ...(mode != null && mode !== 0o700 && { shadowMode: mode.toString(8).padStart(4, "0") }),
   };
 }
