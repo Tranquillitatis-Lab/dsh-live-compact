@@ -46,6 +46,11 @@ try {
   if (!loadError) loadError = error instanceof Error ? error : new Error(String(error));
 }
 
+if (loadError) {
+  const code = typeof loadError.code === "string" ? `${loadError.code} ` : "";
+  console.error(`spine: 引擎模块加载失败。${code}${reasonText(loadError)}`);
+}
+
 // 官方设置界面按这份 schema 自动生成表单。拿不到 schemastery 就退回 stock 的 schema。
 try {
   const schema = await loadSchema();

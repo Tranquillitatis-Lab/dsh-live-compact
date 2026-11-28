@@ -4,6 +4,11 @@
  * Every upstream DSH dependency belongs in this file, including future ones.
  */
 
+import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { pathToFileURL } from "node:url";
+
 export const STOCK_ENGINE = "@deepseek-ai/dsh-compaction-basic";
 
 const ROOT = Symbol.for("cordis.root");
@@ -23,11 +28,36 @@ export function entryOf(fiber, ctx = contextProperty(fiber, "ctx")) {
     contextProperty(contextProperty(fiber, "parent"), ENTRY);
 }
 
-export const loadBase = () => import("@deepseek-ai/dsh-compaction-basic");
+function loadFromDesktop(name, error) {
+  const resources = process.versions.electron && process.resourcesPath;
+  if (typeof resources !== "string" || !isAbsolute(resources) || error?.code !== "ERR_MODULE_NOT_FOUND" ||
+      !String(error.message).startsWith(`Cannot find package '${name}' imported from `)) throw error;
 
-export const loadCompaction = () => import("@deepseek-ai/dsh-compaction");
+  // Desktop loads user plugins from disk, while its own DSH packages live
+  // inside the app. Use the host's copy when the profile has no peer.
+  const runtime = join(resources, "app.asar", "dsh");
+  let entry;
+  let modules;
+  try {
+    modules = realpathSync(join(runtime, "node_modules"));
+    entry = createRequire(join(runtime, "package.json")).resolve(name);
+  } catch {
+    throw error;
+  }
+  const path = relative(modules, entry);
+  if (!path || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) throw error;
+  return import(pathToFileURL(entry).href);
+}
 
-export const loadLlm = () => import("@deepseek-ai/dsh-llm");
+export const loadBase = () => import("@deepseek-ai/dsh-compaction-basic")
+  .catch((error) => loadFromDesktop(STOCK_ENGINE, error));
+
+export const loadCompaction = () => import("@deepseek-ai/dsh-compaction")
+  .catch((error) => loadFromDesktop("@deepseek-ai/dsh-compaction", error));
+
+export const loadLlm = () => import("@deepseek-ai/dsh-llm")
+  .catch((error) => loadFromDesktop("@deepseek-ai/dsh-llm", error));
 
 // 官方设置界面读的是 schemastery schema，构造器同样从这里取。
-export const loadSchema = () => import("@deepseek-ai/schemastery");
+export const loadSchema = () => import("@deepseek-ai/schemastery")
+  .catch((error) => loadFromDesktop("@deepseek-ai/schemastery", error));
