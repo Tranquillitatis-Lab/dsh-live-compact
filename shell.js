@@ -292,9 +292,27 @@ export default class LiveCompactEntry {
         if (!isCurrent()) { rollback(); return; }
         if (deferred) engine.activateAfterInit(resolvedConfig.auto ?? true);
         const commitGate = installPresetGate(ctx, config, { deferCommit: true });
-        if (rootStockReplacement) restoreStockOnUnload(ctx, rootStockReplacement);
-        rootStockReplacement?.commit?.();
-        commitGate?.();
+        if (!rootStockReplacement) { commitGate?.(); return; }
+
+        const installed = compactionRecord(ctx);
+        const fiber = contextProperty(ctx, "fiber");
+        const installedFiber = contextProperty(installed, "fiber") ?? contextProperty(contextProperty(installed, "ctx"), "fiber");
+        if (!installed || installedFiber !== fiber) throw new Error("spine: replacement compaction was not registered");
+        const { store, key } = rootStockReplacement;
+        restoreStockOnUnload(ctx, rootStockReplacement);
+        rootStockReplacement.commit();
+        const finishTakeover = () => {
+          if (!isCurrent()) return;
+          // Older Cordis deletes the shared slot when the retired provider's
+          // asynchronous disposer runs. Its replacement still owns its record.
+          if (store[key] === undefined && contextProperty(ctx, ISOLATE)?.compaction === key) {
+            store[key] = installed;
+            const reflect = contextProperty(ctx, "reflect");
+            if (contextProperty(fiber, "state") === 2) contextProperty(reflect, "notify")?.call(reflect, ["compaction"]);
+          }
+          if (compactionRecord(ctx) === installed) commitGate?.();
+        };
+        return rootStockReplacement.retirement.then(finishTakeover, finishTakeover);
       };
       try {
         rootStockReplacement = releaseRootStockCompaction(ctx, { deferDispose: true });
@@ -303,11 +321,11 @@ export default class LiveCompactEntry {
         const deferActivation = Boolean(rootStockReplacement && typeof Engine.prototype[CORDIS_INIT] === "function");
         const engine = new Engine(ctx, config, resolvedConfig, { strictActivation: true, deferActivation });
         const initialize = engine[CORDIS_INIT];
-        if (typeof initialize === "function") {
+        if (typeof initialize === "function" || rootStockReplacement) {
           engine[CORDIS_INIT] = async () => {
             try {
-              const dispose = await initialize.call(engine);
-              commit(engine, deferActivation);
+              const dispose = typeof initialize === "function" ? await initialize.call(engine) : undefined;
+              await commit(engine, deferActivation);
               return dispose;
             } catch (error) {
               rollback();

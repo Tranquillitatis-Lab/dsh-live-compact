@@ -53,6 +53,30 @@ async function host(t, { importLive, importStock, projections, throwOn } = {}) {
   };
 }
 
+test("stock retirement cannot erase the new compaction service on older Cordis", async (t) => {
+  class LegacyStock extends BasicCompactionEngine {
+    constructor(ctx, config) {
+      super(ctx, config);
+      const key = ctx[Symbol.for("cordis.isolate")].compaction;
+      ctx.effect(() => async () => {
+        await setImmediate();
+        delete ctx.reflect.store[key];
+      });
+    }
+  }
+  const h = await host(t, { importStock: async () => LegacyStock });
+  await h.ctx.loader.root.update([stockRow()]);
+  await h.ctx.loader.await();
+  assert.ok(h.owner() instanceof LegacyStock);
+  await h.ctx.loader.root.create(structuredClone(liveRow));
+  await h.ctx.loader.await();
+  assert.ok(h.owner() instanceof Spine);
+  const live = h.ctx.loader.store["compaction-spine"];
+  await live.update({ disabled: true }, false, true);
+  await h.ctx.loader.await();
+  assert.ok(h.owner() instanceof LegacyStock);
+});
+
 test("failed hot reload leaves stock enabled with its existing configuration", async (t) => {
   const h = await host(t);
   const previous = process.env.SPINE_ENGINE_FAIL;
