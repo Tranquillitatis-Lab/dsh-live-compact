@@ -25,7 +25,8 @@ function fixture(t, { result, cuts = 0, reason, mode = 0o700 } = {}) {
   const privateFields = ["provider-secret", "private-model", "private-detail"];
   log(DECISIONS_NAME, [{ ts: timestamp, sid: session, operation, phase: "engine", engine: "cloud",
     source: "config", catalogReady: false, provider: privateFields[0], model: privateFields[1],
-    detail: privateFields[2], body: privateTool }, { phase: "shadow-access", code: "ESHADOWACCESS" }]);
+    detail: privateFields[2], body: privateTool }, { phase: "shadow-access", code: "ESHADOWACCESS" },
+    { phase: "cut-skip", reason: "no-legal-span", detail: "reaches-floor-card" }]);
   log(CUTS_NAME, [{ sid: session, saved: 41, rewrite: 72, content: privateTool }]);
   writeFileSync(join(dir, STATS_NAME), JSON.stringify({ cuts, savedTokens: 41, rewriteTokens: 72 }));
   writeFileSync(join(dir, "raw-0000000000000001.txt"), privateTool);
@@ -78,6 +79,7 @@ test("report exports only redacted diagnostics and no raw backup text", (t) => {
   assert.match(report.maintenance[0].session, /^sha256:[a-f0-9]{16}$/);
   assert.equal(report.maintenance[0].session, report.decisions[0].session);
   for (const key of ["provider", "model", "detail"]) assert.match(report.decisions[0][key], /^sha256:[a-f0-9]{16}$/);
+  assert.equal(report.decisions[2].detail, "reaches-floor-card");
   for (const secret of [f.privateTool, session, operation, ...f.privateFields]) assert.ok(!out.includes(secret), secret);
 });
 

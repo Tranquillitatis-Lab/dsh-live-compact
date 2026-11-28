@@ -1504,8 +1504,7 @@ export function writeShadowOwner(dir, access = {}, root) {
   );
 }
 
-export function shadowMaxBytes(env = process.env, configuredMb) {
-  if (configuredMb !== undefined) return Math.floor(configuredMb * 1024 * 1024);
+export function shadowMaxBytes(env = process.env) {
   const bytes = Number(env.SPINE_SHADOW_MAX_BYTES);
   if (Number.isFinite(bytes) && bytes > 0) return Math.floor(bytes);
   const mb = Number(env.SPINE_SHADOW_MAX_MB);

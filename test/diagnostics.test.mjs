@@ -4,7 +4,8 @@ import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
-import { DECISIONS_NAME } from "../shadow.js";
+import Spine from "../index.js";
+import { DECISIONS_NAME, MAINTENANCE_NAME } from "../shadow.js";
 import { fixture, runtime } from "./helpers/runtime.mjs";
 
 const rows = (root) => readFileSync(join(root, DECISIONS_NAME), "utf8").trim().split("\n").map(JSON.parse);
@@ -83,4 +84,50 @@ test("unavailable catalog is logged once, with timed and per-session retry limit
   assert.ok(engine.catalogPromise);
   await engine.catalogPromise;
   assert.equal(rows(h.root).filter((row) => row.phase === "catalog-load-failed").length, 1);
+});
+
+test("a successful catalog retry is awaited before choosing the engine in that turn", async (t) => {
+  const h = runtime(t);
+  let available = false;
+  const moduleSource = 'export function builtinProviders() { return [{ id: "fixture-catalog", baseURL: "https://catalog.example.com" }]; }';
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === "@earendil-works/pi-ai/providers/all") {
+        if (available) return { url: `data:text/javascript,${encodeURIComponent(moduleSource)}`, shortCircuit: true };
+        throw Object.assign(new Error("fixture unavailable"), { code: "ERR_MODULE_NOT_FOUND" });
+      }
+      return next(specifier, context);
+    },
+  });
+  t.after(() => hook.deregister());
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const { engine } = h.engine();
+  const f = h.use(fixture());
+  f.session.requestHeader = () => ({ config: { provider: "fixture-catalog", model: "fixture-model" } });
+  f.add("turn/end", { turn: 1, reason: { kind: "completed" } }, 0, {});
+  const agent = f.agent();
+  const observed = [];
+  engine.listedProviders = () => [];
+  engine.providerLayers = () => [];
+  engine.profilePatchText = () => "";
+  engine.engineFor = (agent, state) => {
+    assert.equal(engine.catalogPromise, null);
+    const resolved = Spine.prototype.engineFor.call(engine, agent, state);
+    observed.push(resolved);
+    return resolved;
+  };
+  await engine.catalogPromise;
+  assert.equal(engine.catalogFailures, 1);
+  await engine.finishTurn(agent, undefined, { skipCapture: true });
+  assert.ok(observed.length > 0);
+  for (const resolved of observed.splice(0)) assert.deepEqual(resolved, { engine: "local", source: "unknown" });
+  available = true;
+  now += 60_000;
+  await engine.finishTurn(agent, undefined, { skipCapture: true });
+  assert.ok(observed.length > 0);
+  for (const resolved of observed) assert.deepEqual(resolved, { engine: "cloud", source: "address" });
+  const maintenance = readFileSync(join(h.root, MAINTENANCE_NAME), "utf8").trim().split("\n").map(JSON.parse);
+  assert.equal(maintenance.at(-1).catalogReady, true);
+  assert.equal(maintenance.at(-1).engine, "cloud");
 });

@@ -3,9 +3,12 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { Session } from "@deepseek-ai/dsh-session";
+import { selectNewestChunk } from "../index.js";
 import { DEFAULTS } from "../settings.js";
-import { cutCrossesNewerCheckpoint, cutLongReadRound, keptToolRounds, selectCutIndexes } from "../plan.js";
-import { drainRewrite } from "../shadow.js";
+import { cutCrossesNewerCheckpoint, cutLongReadRound, indexToolCalls, keptToolRounds, selectCutIndexes } from "../plan.js";
+import { DECISIONS_NAME, drainRewrite } from "../shadow.js";
+import { fixture, runtime } from "./helpers/runtime.mjs";
 
 const indexSource = readFileSync(new URL("../index.js", import.meta.url), "utf8");
 const user = (tokens = 100) => ({ type: "user", tokens, checkpoint: false, balancedAfter: true, balancedBefore: true });
@@ -127,6 +130,63 @@ test("issue 19 drain does not cut left of a newer checkpoint", () => {
   assert.equal(cut.start > 2, true);
   assert.equal(cutCrossesNewerCheckpoint(items, cut.end), false);
   assert.equal(selectCutIndexes(items, { engine: "cloud", drain: true, totalTokens: 240000, maxEnd: 1 }), null);
+});
+
+function selection(f, options = {}, measurement = f.measure()) {
+  const rejected = [];
+  const chunk = selectNewestChunk(f.session, measurement, f.session.id, {
+    engine: "local", totalTokens: measurement.totalTokens, calls: indexToolCalls(f.session.snapshotEvents()),
+    ...options, onReject: (code) => rejected.push(code),
+  });
+  return { chunk, rejected };
+}
+
+test("#19 a checkpoint defers a long read until the retained rounds move right", () => {
+  const f = fixture({ long: { name: "shell", tokens: 30 } });
+  const checkpoint = f.user("Spine extract. Prior card.", { kind: "spine-checkpoint", compactionId: "prior-card" });
+  f.round("early-normal", { tokens: 30 });
+  const [call, result] = f.round("deferred-read", { name: "read", tokens: 3500, text: "INFO file rows\n".repeat(200) });
+  f.round("normal-1", { tokens: 30 });
+  assert.deepEqual(selection(f), { chunk: null, rejected: ["reaches-floor-card"] });
+
+  f.round("normal-2", { tokens: 30 });
+  f.round("normal-3", { tokens: 30 });
+  const { chunk, rejected } = selection(f);
+  assert.ok(chunk && chunk.start > checkpoint && chunk.start <= call && chunk.end >= result);
+  assert.deepEqual(rejected, []);
+});
+
+test("selection diagnostics identify mismatch, token budget, eligibility and rejected candidates", () => {
+  const ordinary = fixture({ long: { name: "shell", tokens: 3000 } });
+  const short = fixture({ long: { name: "shell", tokens: 250 } });
+  const failed = fixture({ long: { name: "shell", tokens: 40000, isError: true } });
+  assert.deepEqual(selection(ordinary, {}, { nodes: [] }), { chunk: null, rejected: ["empty-or-mismatch"] });
+  assert.deepEqual(selection(short), { chunk: null, rejected: ["below-chunk-min"] });
+  assert.deepEqual(selection(ordinary, { engine: "cloud" }), { chunk: null, rejected: ["no-eligible-span"] });
+  assert.deepEqual(selection(failed), { chunk: null, rejected: ["candidate-rejected"] });
+});
+
+test("selection reports that the kept rounds leave no reserved cut end", () => {
+  const source = fixture({ long: { name: "shell", tokens: 30 } });
+  const session = Session.create("fixture-no-reserved-end");
+  const nodes = source.rounds[0].map((seq) => {
+    const event = source.session.eventAt(seq);
+    return { seq: session.append(event.type, event.data, { surfaceOp: "append" }).seq, tokens: source.prices.get(seq) };
+  });
+  assert.deepEqual(selection({ session, measure: () => ({ nodes, totalTokens: 50 }) }),
+    { chunk: null, rejected: ["no-reserved-end"] });
+});
+
+test("maintenance adds the selection subreason to its single existing cut-skip decision", async (t) => {
+  const h = runtime(t);
+  const { engine } = h.engine();
+  const f = h.use(fixture({ totalTokens: 31000, long: { name: "shell", tokens: 250 } }));
+  assert.equal(await engine.finishTurn(f.agent()), true);
+  const skip = readFileSync(join(h.root, DECISIONS_NAME), "utf8").trim().split("\n").map(JSON.parse)
+    .filter((row) => row.phase === "cut-skip");
+  assert.equal(skip.length, 1);
+  assert.equal(skip[0].reason, "no-legal-span");
+  assert.equal(skip[0].detail, "below-chunk-min");
 });
 
 test("issue 19 four drain cuts charge rewrite once, not four tails", () => {

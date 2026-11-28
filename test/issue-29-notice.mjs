@@ -108,6 +108,21 @@ function setup(t, { engineKind = "local", mode = "ordinary", notice = {}, notice
 }
 
 for (const engineKind of ["local", "cloud"]) {
+  test(`${engineKind}: skill-catalog reprojection admits only the host's optional incomplete flag`, async (t) => {
+    for (const [extras, reprojected] of [
+      [{}, true], [{ incomplete: true }, true], [{ update: true, incomplete: true }, true],
+      [{ incomplete: "true" }, false], [{ incomplete: false }, false], [{ incomplete: true, extra: true }, false],
+    ]) await t.test(JSON.stringify(extras), async (t) => {
+      const source = { kind: "skill-catalog", form: "catalog", entries: [{ name: "fixture", description: reminder }], ...extras };
+      const x = setup(t, { engineKind, noticeKinds: [source] });
+      await x.engine.finishTurn(x.agent);
+      assert.equal(x.f.summaries().length, 1, x.h.warnings.join("\n"));
+      assert.deepEqual(x.f.summaries()[0].data.shadowedSeqs, x.target);
+      assert.equal(summaryText(x.f).includes("notice-only-7391"), !reprojected);
+      assertUnchanged(x);
+    });
+  });
+
   for (const kind of hostNoticeKinds) {
     test(`${engineKind}: #69 ${kind} is crossed and its body follows the native contract`, async (t) => {
       const reprojected = {

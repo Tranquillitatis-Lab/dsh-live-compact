@@ -13,6 +13,8 @@ const REASONS = new Set(["below-min-tokens", "above-big-gate", "official-checkpo
   "cut-failed", "no-reduction", "invalid-pressure-config", "activation-failed", "ESHADOWACCESS"]);
 const ENGINES = new Set(["cloud", "local"]);
 const SOURCES = new Set(["config", "env", "address", "provider", "invalid-address", "unknown"]);
+const CUT_REJECTIONS = new Set(["empty-or-mismatch", "reaches-floor-card", "no-reserved-end",
+  "below-chunk-min", "no-eligible-span", "candidate-rejected"]);
 const NUMBERS = ["cut", "cuts", "before", "after", "saved", "rewrite", "tokens", "totalTokens",
   "prefix", "total", "rewriteTokens", "savedTokens", "drains", "elapsedMs", "timeoutMs", "turn", "turnEndSeq",
   "decisionWriteFailures"];
@@ -89,7 +91,9 @@ function redact(record) {
   ]) row[key] = safeValue(record[key], values);
   row.session = hash(record.sid ?? record.sessionId);
   row.operation = hash(record.operation);
-  for (const key of ["provider", "model", "detail"]) row[key] = hash(record[key]);
+  for (const key of ["provider", "model"]) row[key] = hash(record[key]);
+  row.detail = record.phase === "cut-skip" && record.reason === "no-legal-span"
+    ? safeValue(record.detail, CUT_REJECTIONS) : hash(record.detail);
   if (record.code === "ESHADOWACCESS") row.code = "ESHADOWACCESS";
   if (Array.isArray(record.codes)) row.codes = record.codes.map(hash).filter(Boolean);
   return row;

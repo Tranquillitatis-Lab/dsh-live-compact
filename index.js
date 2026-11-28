@@ -96,6 +96,11 @@ function estimateCheckpoint(tokenMeter, message) {
     : Math.ceil(JSON.stringify(message.content || []).length / 4) + 8;
 }
 
+function shadowCapacity(config) {
+  const mb = configuredShadowMaxMb(config);
+  return mb === undefined ? shadowMaxBytes() : Math.floor(mb * 1024 * 1024);
+}
+
 // DSH emits these user/message records as host bookkeeping. They are carried in
 // the same event channel as user input, but must not fragment a compactable span.
 // Keep unknown kinds conservative because source metadata is not authentication.
@@ -154,6 +159,7 @@ function isReprojectedHostContext(source) {
   }
   if (source.kind !== "skill-catalog" || source.form !== "catalog") return false;
   const keys = source.update === true ? ["kind", "form", "entries", "update"] : ["kind", "form", "entries"];
+  if (source.incomplete === true) keys.push("incomplete");
   return exactKeys(source, keys) && Array.isArray(source.entries)
     && source.entries.every((entry) => entry && typeof entry === "object"
       && exactKeys(entry, ["name", "description"])
@@ -973,7 +979,7 @@ function saveShadowBodyImpl(
 ) {
   const shadow = shadowDirectory();
   const file = shadowFilePath(shadowFile, warnKey);
-  const cap = shadowMaxBytes(process.env, configuredShadowMaxMb(this.liveConfig));
+  const cap = shadowCapacity(this.liveConfig);
   const result = saveShadowTransaction({
     shadow,
     file,
@@ -1016,12 +1022,16 @@ export { saveShadowImpl as saveShadow };
 // Tool pairs stay balanced. The newest settings.keepRounds finished rounds stay verbatim.
 // Under settings.chunkMin, return null.
 export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, context = {}) {
+  const reject = (code) => {
+    context.onReject?.(code);
+    return null;
+  };
   const settings = context.settings ?? readSettings();
   const decision = jobCutDecision(context.jobs || []);
   if (!decision.cut) return null;
   const nodes = session.surface.nodes;
   const priced = measurement.nodes;
-  if (nodes.length === 0 || nodes.length !== priced.length) return null;
+  if (nodes.length === 0 || nodes.length !== priced.length) return reject("empty-or-mismatch");
   const classifications = nodes.map((seq) => classifyUserEvent(session, seq));
   const first = session.eventAt(nodes[0])?.type === "system/message" ? 1 : 0;
   let end = priced.length - 1;
@@ -1030,13 +1040,13 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     if (isCheckpoint(session, nodes[index])) floorCard = index;
   }
   while (end >= first) {
-    if (floorCard >= 0 && end <= floorCard) return null;
+    if (floorCard >= 0 && end <= floorCard) return reject("reaches-floor-card");
     const event = session.eventAt(nodes[end]);
     const shortTail = event?.type === "assistant/message" || (event?.type === "user/message" && priced[end].tokens < 400);
     if (!shortTail) break;
     end -= 1;
   }
-  if (floorCard >= 0 && end <= floorCard) return null;
+  if (floorCard >= 0 && end <= floorCard) return reject("reaches-floor-card");
   while (end >= first && !cutOk(toolPairingBalancedAfter, session, nodes[end])) end -= 1;
   const visible = [];
   for (let index = first; index <= end; index += 1) {
@@ -1059,22 +1069,25 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
   const newestLong = [...finishedToolRounds(visible)].reverse().find((round) => roundHasLongRead(visible, round));
   const span = rounds.length ? { start: rounds[0].start, end: rounds.at(-1).end } : null;
   const cutEnd = span ? reservedCutEnd(visible[span.start].index, first) : null;
-  if (span && cutEnd === null) return null;
+  if (span && cutEnd === null) return reject("no-reserved-end");
   if (cutEnd !== null) {
     end = cutEnd;
     while (end >= first && classifications[end].isGenuineUserBoundary && !(floorCard >= 0 && end - 1 <= floorCard)) end -= 1;
-    if (floorCard >= 0 && end <= floorCard) return null;
-    if (isCheckpoint(session, nodes[end])) return null;
+    // #19: a reserved cut end at the card defers this pass, including the
+    // long-read candidate. Ordinary selection can reach it as the keep window advances.
+    if (floorCard >= 0 && end <= floorCard) return reject("reaches-floor-card");
+    if (isCheckpoint(session, nodes[end])) return reject("reaches-floor-card");
     while (end >= first && !cutOk(toolPairingBalancedAfter, session, nodes[end])) {
-      if (floorCard >= 0 && end - 1 <= floorCard) return null;
+      if (floorCard >= 0 && end - 1 <= floorCard) return reject("reaches-floor-card");
       end -= 1;
     }
-    if (floorCard >= 0 && end <= floorCard) return null;
+    if (floorCard >= 0 && end <= floorCard) return reject("reaches-floor-card");
   }
   const longSpan = !context.disableLongRead && newestLong && visible[newestLong.start].index > floorCard
     ? { start: visible[newestLong.start].index, end: visible[newestLong.end].index }
     : null;
-  if (!longSpan && (end < first || isCheckpoint(session, nodes[end]))) return null;
+  if (!longSpan && end < first) return reject("empty-or-mismatch");
+  if (!longSpan && isCheckpoint(session, nodes[end])) return reject("reaches-floor-card");
   const spanPieces = (spanStart, spanEnd) => {
     const pieces = [];
     let pendingCommand = "";
@@ -1183,7 +1196,19 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     addCandidate(ordinaryPicked, false);
     addCandidate(longPicked, true);
   }
-  if (!candidates.length) return null;
+  if (!candidates.length) {
+    if (context.onReject) {
+      // A gross upper bound avoids attributing every failed selection to the
+      // gain threshold. Other constraints can reject a span with enough tokens.
+      let tokens = 0;
+      const limit = Math.max(end, longSpan?.end ?? end);
+      for (let index = Math.max(first, floorCard + 1); index <= limit && tokens < settings.chunkMin; index++) {
+        tokens += priced[index].tokens || 0;
+      }
+      if (tokens < settings.chunkMin) return reject("below-chunk-min");
+    }
+    return reject("no-eligible-span");
+  }
 
   const evaluateCandidate = ({ candidate, usedLongCut }) => {
     const picked = { ...candidate };
@@ -1277,7 +1302,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     const result = evaluateCandidate(candidate);
     if (result) return result;
   }
-  return null;
+  return reject("candidate-rejected");
 }
 
 export const BIG_GATE = DEFAULTS.bigGate;
@@ -2337,6 +2362,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           for (let pass = 0; pass < 8; pass += 1) {
             const measured = measurement;
             if (drain && measured.totalTokens <= settings.keepRoundTokens) break;
+            let rejection;
             const chunk = selectNewestChunk(agent.session, measured, state.key, {
               settings,
               engine: resolved.engine,
@@ -2345,18 +2371,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               rawLookup: (id) => this.rawSeen.get(`${state.key}\0${id}`),
               totalTokens: measured.totalTokens,
               drain,
+              onReject: (code) => { rejection = code; },
             });
             if (chunk === null) {
+              recordDecision({
+                phase: "cut-skip", reason: "no-legal-span", detail: rejection,
+                totalTokens: measured.totalTokens, drain,
+              });
               if (drain && measured.totalTokens > settings.keepRoundTokens) {
-                recordDecision({
-                  phase: "cut-skip",
-                  reason: "no-legal-span",
-                  totalTokens: measured.totalTokens,
-                  drain: true,
-                });
                 this.ctx.logger?.warn?.(`spine drain stopped at ${measured.totalTokens}; no legal span`);
               } else {
-                recordDecision({ phase: "cut-skip", reason: "no-legal-span", totalTokens: measured.totalTokens, drain: false });
                 this.ctx.logger?.debug?.("spine cut skipped");
               }
               break;
@@ -3458,7 +3482,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
     const shadow = shadowDirectory();
     const file = shadowFilePath(shadowFile, warnKey);
-    const cap = shadowMaxBytes(process.env, configuredShadowMaxMb(this.liveConfig));
+    const cap = shadowCapacity(this.liveConfig);
     const result = await runShadowWorker({
       shadow,
       file,
