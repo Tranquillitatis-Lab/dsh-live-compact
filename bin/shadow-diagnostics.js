@@ -76,6 +76,18 @@ function safeValue(value, allowed) {
   return allowed.has(value) ? value : hash(value);
 }
 
+const CATALOG_SOURCES = new Set(["esm", "esm-resolve", "anchor", "package-manifest", "package-entry", "require"]);
+const CATALOG_CODES = new Set(["ERR_MODULE_NOT_FOUND", "ERR_PACKAGE_PATH_NOT_EXPORTED", "MODULE_NOT_FOUND",
+  "ERR_REQUIRE_ESM", "ERR_INVALID_PACKAGE_CONFIG", "ENOENT", "EACCES", "EPERM", "EMPTY_CATALOG", "LOAD_FAILED"]);
+
+function redactCatalogCode(value) {
+  if (typeof value === "string") {
+    const [source, code] = value.split(":");
+    if (CATALOG_SOURCES.has(source) && CATALOG_CODES.has(code) && value === source + ":" + code) return value;
+  }
+  return hash(value);
+}
+
 function redact(record) {
   const row = {};
   for (const key of NUMBERS) {
@@ -95,7 +107,7 @@ function redact(record) {
   row.detail = record.phase === "cut-skip" && record.reason === "no-legal-span"
     ? safeValue(record.detail, CUT_REJECTIONS) : hash(record.detail);
   if (record.code === "ESHADOWACCESS") row.code = "ESHADOWACCESS";
-  if (Array.isArray(record.codes)) row.codes = record.codes.map(hash).filter(Boolean);
+  if (Array.isArray(record.codes)) row.codes = record.codes.map(redactCatalogCode).filter(Boolean);
   return row;
 }
 

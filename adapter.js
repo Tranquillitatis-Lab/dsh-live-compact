@@ -6,7 +6,7 @@
 
 import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const STOCK_ENGINE = "@deepseek-ai/dsh-compaction-basic";
@@ -28,19 +28,22 @@ export function entryOf(fiber, ctx = contextProperty(fiber, "ctx")) {
     contextProperty(contextProperty(fiber, "parent"), ENTRY);
 }
 
-function loadFromDesktop(name, error) {
+export function desktopRuntimeManifest() {
   const resources = process.versions.electron && process.resourcesPath;
-  if (typeof resources !== "string" || !isAbsolute(resources) || error?.code !== "ERR_MODULE_NOT_FOUND" ||
-      !String(error.message).startsWith(`Cannot find package '${name}' imported from `)) throw error;
+  return typeof resources === "string" && isAbsolute(resources)
+    ? join(resources, "app.asar", "dsh", "package.json") : undefined;
+}
 
-  // Desktop loads user plugins from disk, while its own DSH packages live
-  // inside the app. Use the host's copy when the profile has no peer.
-  const runtime = join(resources, "app.asar", "dsh");
+function loadFromDesktop(name, error) {
+  const manifest = desktopRuntimeManifest();
+  if (!manifest || error?.code !== "ERR_MODULE_NOT_FOUND" ||
+      !String(error.message).startsWith(`Cannot find package '${name}' imported from `)) throw error;
+  // Keep plugins on the same DSH service identities as the Desktop runtime.
   let entry;
   let modules;
   try {
-    modules = realpathSync(join(runtime, "node_modules"));
-    entry = createRequire(join(runtime, "package.json")).resolve(name);
+    modules = realpathSync(join(dirname(manifest), "node_modules"));
+    entry = createRequire(manifest).resolve(name);
   } catch {
     throw error;
   }

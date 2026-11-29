@@ -608,3 +608,70 @@ test("a throwing pruner is contained and host maintenance can subsequently succe
   await engine.finishTurn(f.agent());
   assert.equal(f.summaries().length, 1);
 });
+
+for (const firstToLeave of ["older", "newer"]) {
+  test(`shared pruner restores surviving engine and stock after ${firstToLeave} leaves`, async (t) => {
+    let stockCalls = 0;
+    const pruner = { pruneSession() { assert.equal(this, pruner); stockCalls++; return "stock"; } };
+    const h = runtime(t, { toolResultPruner: pruner });
+    const stock = pruner.pruneSession;
+    const older = h.engine().engine;
+    const newer = h.engine().engine;
+    const captures = [];
+    for (const engine of [older, newer]) {
+      engine.captureSession = () => captures.push(engine);
+      engine.surfaceToolIds = () => [];
+      engine.rawVerifiedSet = () => new Set();
+      engine.ensurePruneGuard();
+    }
+    const [leaving, surviving] = firstToLeave === "older" ? [older, newer] : [newer, older];
+    leaving.restorePruneGuard();
+    leaving.restorePruneGuard();
+    pruner.pruneSession({});
+    assert.equal(stockCalls, 1);
+    assert.equal(captures.length, 1);
+    assert.ok(captures[0] === surviving, "the remaining engine must guard the host pruner");
+    surviving.restorePruneGuard();
+    assert.ok(pruner.pruneSession === stock, "the host must recover its exact original method");
+    assert.equal(pruner.pruneSession(), "stock");
+  });
+}
+
+test("disposing an old guard preserves a newer host pruner method", (t) => {
+  const h = runtime(t);
+  const { ctx, engine } = h.engine();
+  engine.ensurePruneGuard();
+  const replacement = () => "replacement";
+  ctx.toolResultPruner.pruneSession = replacement;
+  engine.restorePruneGuard();
+  assert.equal(ctx.toolResultPruner.pruneSession, replacement);
+});
+
+test("Billion taking over during an automatic summary preserves the original surface", { timeout: 5000 }, async (t) => {
+  const h = runtime(t);
+  const f = h.use(fixture({ totalTokens: 60000 }));
+  const { engine, ctx } = h.engine({ auto: true, retainTokens: 100, compactionRetries: 0 }, "cloud");
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  t.mock.method(BasicCompactionEngine.prototype, "summarize", async () => {
+    started.resolve();
+    await finish.promise;
+    return { summary: [{ type: "text", text: "valid delayed summary" }], provider: "fixture", model: "fixture" };
+  });
+  f.session.append("turn/start", { turn: 2 });
+  const before = [...f.session.surface.nodes];
+  t.mock.method(f.session, "requestHeader", () => ({ config: { provider: "fixture", model: "fixture" } }));
+  const job = engine.compactIfNeeded(f.agent(), "context-overflow", new AbortController().signal);
+  const settled = job.catch((error) => error);
+  await Promise.race([started.promise, job.then(() => { throw new Error("host never requested a summary"); })]);
+  try {
+    const peer = ctx.plugin({ name: "bili-native", apply() {} });
+    await peer.await();
+    assert.equal(engine.standDown(), true);
+  } finally {
+    finish.resolve();
+  }
+  await settled;
+  assert.deepEqual([...f.session.surface.nodes], before);
+  assert.equal(checkpoints(f, "compact-checkpoint").length, 0);
+});

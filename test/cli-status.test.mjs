@@ -26,7 +26,8 @@ function fixture(t, { result, cuts = 0, reason, mode = 0o700 } = {}) {
   log(DECISIONS_NAME, [{ ts: timestamp, sid: session, operation, phase: "engine", engine: "cloud",
     source: "config", catalogReady: false, provider: privateFields[0], model: privateFields[1],
     detail: privateFields[2], body: privateTool }, { phase: "shadow-access", code: "ESHADOWACCESS" },
-    { phase: "cut-skip", reason: "no-legal-span", detail: "reaches-floor-card" }]);
+    { phase: "cut-skip", reason: "no-legal-span", detail: "reaches-floor-card" },
+    { phase: "catalog-load-failed", codes: ["esm:ERR_MODULE_NOT_FOUND", "package-entry:EMPTY_CATALOG", privateFields[2]] }]);
   log(CUTS_NAME, [{ sid: session, saved: 41, rewrite: 72, content: privateTool }]);
   writeFileSync(join(dir, STATS_NAME), JSON.stringify({ cuts, savedTokens: 41, rewriteTokens: 72 }));
   writeFileSync(join(dir, "raw-0000000000000001.txt"), privateTool);
@@ -80,6 +81,8 @@ test("report exports only redacted diagnostics and no raw backup text", (t) => {
   assert.equal(report.maintenance[0].session, report.decisions[0].session);
   for (const key of ["provider", "model", "detail"]) assert.match(report.decisions[0][key], /^sha256:[a-f0-9]{16}$/);
   assert.equal(report.decisions[2].detail, "reaches-floor-card");
+  assert.deepEqual(report.decisions[3].codes.slice(0, 2), ["esm:ERR_MODULE_NOT_FOUND", "package-entry:EMPTY_CATALOG"]);
+  assert.match(report.decisions[3].codes[2], /^sha256:[a-f0-9]{16}$/);
   for (const secret of [f.privateTool, session, operation, ...f.privateFields]) assert.ok(!out.includes(secret), secret);
 });
 
