@@ -1620,12 +1620,13 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
   }
 
-  ownedSignal(signal) {
+  ownedSignal(signal, blocked = () => this.standDown?.()) {
     const controller = new AbortController();
-    const dispose = this.ctx.on("internal/status", () => {
-      if (this.standDown?.()) controller.abort();
+    // The owning fiber may begin unloading while this operation is still draining.
+    const dispose = rootContext(this.ctx).on("internal/status", () => {
+      if (blocked()) controller.abort();
     }, { global: true });
-    if (this.standDown?.()) controller.abort();
+    if (blocked()) controller.abort();
     return {
       signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       dispose,
@@ -3349,13 +3350,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
     if (!pruner?.pruneSession) return;
     const current = pruner.pruneSession;
-    // Older releases own their wrapper until they detach. Retry on the next
-    // maintenance pass so a hot upgrade never takes ownership of that closure.
-    if (current.__spineGuarded) return;
+    // 1.1.14 stores the native method on its owning engine. Adopt that
+    // method directly so neither unload order exposes an unguarded pruner.
+    const legacy = current.__spineGuarded ? pruner.__spineEngine : null;
+    if (current.__spineGuarded && typeof legacy?.__originalPruneSession !== "function") return;
     let guarded = current;
     let shared = guarded[PRUNE_GUARD];
     if (!shared) {
-      shared = { original: current, owners: [] };
+      shared = { original: legacy?.__originalPruneSession ?? current, owners: [], legacy, legacyWrapper: legacy && current };
       guarded = function (session) {
         const engine = shared.owners.at(-1);
         if (!engine) return shared.original.call(this, session);
@@ -3375,7 +3377,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     this.releasePruneGuard = () => {
       const index = shared.owners.indexOf(this);
       if (index >= 0) shared.owners.splice(index, 1);
-      if (!shared.owners.length && pruner.pruneSession === guarded) pruner.pruneSession = shared.original;
+      if (shared.owners.length || pruner.pruneSession !== guarded) return;
+      const legacyOwner = shared.legacy;
+      if (legacyOwner && pruner.__spineEngine === legacyOwner && legacyOwner.__originalPruneSession === shared.original) {
+        pruner.pruneSession = shared.legacyWrapper;
+      } else {
+        pruner.pruneSession = shared.original;
+        if (legacyOwner && pruner.__spineEngine === legacyOwner) delete pruner.__spineEngine;
+      }
     };
     this.pruneGuarded = true;
   }
@@ -3559,6 +3568,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   async summarize(input, agent, signal) {
+    if (!input?.liveCompact && this.standDown?.()) return this.summarizeOfficial(input, agent, signal);
     const decision = takeLocalCut(input?.liveCompact);
     const state = this.stateFor(agent);
     state.approvedCard = null;
@@ -3633,27 +3643,35 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   async summarizeOfficial(input, agent, signal) {
-    const checkOwner = () => {
-      signal?.throwIfAborted();
-      if (this.standDown?.()) throw new DOMException("spine: compaction owner changed", "AbortError");
+    // Manual stand-down disables Live maintenance. A host-requested stock
+    // summary is still valid until a real compressor takes ownership.
+    const blocked = () => this.disposed || activeCompactionPeers(this.ctx, { includeManual: false }).length > 0;
+    const owned = this.ownedSignal(signal, blocked);
+    const record = (result) => {
+      if (!this.standDown?.()) this.recordDecision(this.stateFor(agent), { phase: "official-summary", result });
     };
-    checkOwner();
-    this.recordDecision(this.stateFor(agent), { phase: "official-summary", result: "started" });
-    const result = await super.summarize(input, agent, signal);
-    checkOwner();
-    const blocks = Array.isArray(result?.summary) ? result.summary : [];
-    const usable = blocks.some((block) => {
-      if (typeof block === "string") return block.trim().length > 0;
-      if (!block || typeof block !== "object") return false;
-      if (typeof block.text === "string" && block.text.trim()) return true;
-      return Array.isArray(block.content) && block.content.some((part) => typeof part?.text === "string" && part.text.trim());
-    });
-    if (!usable) {
-      this.recordDecision(this.stateFor(agent), { phase: "official-summary", result: "empty" });
-      this.ctx.logger?.warn?.("spine: official summarizer returned no usable summary; leaving the span untouched");
-      throw new Error("spine: official summarizer returned no usable summary");
+    try {
+      owned.signal.throwIfAborted();
+      record("started");
+      const result = await super.summarize(input, agent, owned.signal);
+      owned.signal.throwIfAborted();
+      if (blocked()) throw new DOMException("spine: compaction owner changed", "AbortError");
+      const blocks = Array.isArray(result?.summary) ? result.summary : [];
+      const usable = blocks.some((block) => {
+        if (typeof block === "string") return block.trim().length > 0;
+        if (!block || typeof block !== "object") return false;
+        if (typeof block.text === "string" && block.text.trim()) return true;
+        return Array.isArray(block.content) && block.content.some((part) => typeof part?.text === "string" && part.text.trim());
+      });
+      if (!usable) {
+        record("empty");
+        this.ctx.logger?.warn?.("spine: official summarizer returned no usable summary; leaving the span untouched");
+        throw new Error("spine: official summarizer returned no usable summary");
+      }
+      record("usable");
+      return result;
+    } finally {
+      owned.dispose?.();
     }
-    this.recordDecision(this.stateFor(agent), { phase: "official-summary", result: "usable" });
-    return result;
   }
 }

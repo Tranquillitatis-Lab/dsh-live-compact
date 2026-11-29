@@ -16,9 +16,9 @@ export const PRESET_ENGINE_CONFIG = Object.freeze(engineConfig());
  * exposes every live fiber through `ctx.registry.values()`; a package on disk
  * or a failed/unloading fiber is not an active compressor.
  */
-export function activeCompactionPeers(ctx) {
+export function activeCompactionPeers(ctx, { includeManual = true } = {}) {
   const peers = [];
-  if (process.env.SPINE_STAND_DOWN === "1") peers.push("SPINE_STAND_DOWN");
+  if (includeManual && process.env.SPINE_STAND_DOWN === "1") peers.push("SPINE_STAND_DOWN");
   const registry = contextProperty(ctx, "registry");
   if (!registry || typeof registry.values !== "function") return peers;
   try {

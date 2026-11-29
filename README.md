@@ -214,7 +214,9 @@ npm install -g --force "https://download.merkyorlynn.com/downloads/plugins/dsh-l
 dsh-live-compact --version
 ```
 
-支持 DSH 0.2.x 正式版和 npm 严格匹配的预发布版，从 0.2.0-rc.2、0.2.2-rc.1、0.2.3-alpha.2 起，范围以 `package.json` 为准。装上后跑长任务，日志里的 `spine cut …ms` 表示已提交小切。 [插件页面](https://download.merkyorlynn.com/live-compact.html)
+支持 DSH 0.2.x 正式版和 npm 严格匹配的预发布版，包括已实测的 Desktop 0.2.1-rc.3，以及从 0.2.0-rc.2、0.2.2-rc.1、0.2.3-alpha.2 起的对应预发布系列，范围以 `package.json` 为准。装上后跑长任务，日志里的 `spine cut …ms` 表示已提交小切。 [插件页面](https://download.merkyorlynn.com/live-compact.html)
+
+开发者可在源码根目录使用受支持的 Node 和 npm，分别运行 `npm run test:compat41`、`npm run test:compat-rc12` 和 `npm run test:compat42`。每条命令都在独立临时目录按 `test/compat` 下的锁文件安装宿主测试依赖，版本不符会退出失败。4.1 和社区 rc.12 共用 DSH 0.2.2-rc.1 的依赖集合，4.2 使用 DSH 0.2.3-alpha.2。
 
 DSH-TUI 先不要装。TUI 已在 v0.20.0 支持显示 `spine-checkpoint` 局部卡片，但本包目前只接管网页和 Desktop 预设里的压缩，TUI 预设仍走原版压缩；接管和联合验收完成后再开放支持。
 
