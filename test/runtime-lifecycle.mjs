@@ -675,3 +675,27 @@ test("Billion taking over during an automatic summary preserves the original sur
   assert.deepEqual([...f.session.surface.nodes], before);
   assert.equal(checkpoints(f, "compact-checkpoint").length, 0);
 });
+
+for (const fused of ["0", "1"]) {
+  test(`revoked backup keeps the original surface and card metadata (fused=${fused})`, async (t) => {
+    const h = runtime(t);
+    const f = h.use(fixture({ long: { tokens: 33000 } }));
+    const { engine } = h.engine();
+    h.capture(engine, f);
+    const previous = process.env.SPINE_RESTORE_FUSED;
+    process.env.SPINE_RESTORE_FUSED = fused;
+    t.after(() => {
+      if (previous === undefined) delete process.env.SPINE_RESTORE_FUSED;
+      else process.env.SPINE_RESTORE_FUSED = previous;
+    });
+    const before = [...f.session.surface.nodes];
+    const state = engine.stateFor(f.agent());
+    const oldPath = state.lastCardPath;
+    const save = t.mock.method(engine, "saveShadowBodyAsync", async () => ({ ok: false, reason: "stand-down" }));
+    await engine.finishTurn(f.agent());
+    assert.ok(save.mock.callCount() > 0);
+    assert.deepEqual(f.session.surface.nodes, before);
+    assert.equal(f.summaries().length, 0);
+    assert.equal(state.lastCardPath, oldPath);
+  });
+}

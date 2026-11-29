@@ -911,6 +911,10 @@ function sessionKey(agent) {
   return typeof id === "string" && id.length > 0 ? id : DEFAULT_KEY;
 }
 
+function checkBackupReceipt(result) {
+  if (result?.reason === "stand-down") throw new DOMException("spine: compaction owner changed", "AbortError");
+}
+
 function shadowBody(messages) {
   return (messages || []).map((message) => shadowSections(message)).join("\n\n");
 }
@@ -1478,12 +1482,21 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   registerLifecycle(ctx, strictActivation) {
     try {
+      let stopWatching;
       ctx.effect(() => async () => {
-        await Promise.allSettled([...this.pendingCuts, ...this.pendingCaptures, ...this.pendingCatchupJobs]);
-        this.restorePruneGuard();
-        await retireAllShadowWorkers();
-        this.clearSessionTables();
+        try {
+          await Promise.allSettled([...this.pendingCuts, ...this.pendingCaptures, ...this.pendingCatchupJobs]);
+          this.restorePruneGuard();
+          await retireAllShadowWorkers();
+          this.clearSessionTables();
+        } finally {
+          stopWatching?.();
+        }
       });
+      // A disposing fiber stops listening before its in-flight cuts finish.
+      stopWatching = rootContext(ctx).on("internal/status", () => {
+        if (this.shadowWriteEpoch) this.standDown();
+      }, { global: true });
       ctx.on("session/event", (session, event) => {
         try {
           if (this.standDown?.()) return;
@@ -1563,9 +1576,20 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
   }
 
+  currentShadowWriteEpoch() {
+    return this.shadowWriteEpoch ??= new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  }
+
   standDown() {
+    if (this.disposed) return true;
     const peers = activeCompactionPeers(this.ctx);
-    if (peers.length) warnCompactionStandDown(this.ctx);
+    if (peers.length) {
+      if (this.shadowWriteEpoch) {
+        Atomics.store(this.shadowWriteEpoch, 0, 1);
+        this.shadowWriteEpoch = null;
+      }
+      warnCompactionStandDown(this.ctx);
+    }
     return peers.length > 0;
   }
 
@@ -2606,15 +2630,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         toolCallId: event?.data?.message?.toolCallId || "",
       });
     }
+    const writeEpoch = this.currentShadowWriteEpoch?.();
     const summarized = await this.summarize({ messages, liveCompact: { card: chunk.card } }, agent, signal);
-    if (typeof this.stateFor === "function") {
-      const state = this.stateFor(agent);
-      state.lastCardPath = chunk.card?.shadowFile || "";
-      state.cardRawPaths = [...new Set([...(state.cardRawPaths || []), ...(chunk.card?.rawPaths || [])])];
-      state.cardRawPathsStructured = true;
-    }
     signal?.throwIfAborted();
-    if (this.standDown?.()) return false;
+    if (this.standDown?.() || (writeEpoch && Atomics.load(writeEpoch, 0))) return false;
     assertCurrentSpan(shadowedSeqs);
     const compactionId = CompactionId(randomUUID());
     const checkpointMessage = buildCheckpointMessage(summarized.summary, spineCheckpointSource(compactionId, chunk.card?.rawPaths || []));
@@ -2652,6 +2671,12 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         sourceEventSeqs: [startEvent.seq, summaryEvent.seq, ...shadowedSeqs],
       });
       replaced = true;
+      if (typeof this.stateFor === "function") {
+        const state = this.stateFor(agent);
+        state.lastCardPath = chunk.card?.shadowFile || "";
+        state.cardRawPaths = [...new Set([...(state.cardRawPaths || []), ...(chunk.card?.rawPaths || [])])];
+        state.cardRawPathsStructured = true;
+      }
       session.append("compaction/end", lifecycle);
       ended = true;
       await this.ctx.sessions.flush(session);
@@ -3407,7 +3432,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   async saveFusedRestoreAsync(messages, key, required, shadowFile, protectPaths, access = {}, rotationIO = {}) {
     const { body, claimOk } = this.restoreShadowBody(messages, key);
-    await this.saveShadowBodyAsync(shadowFileBody(key, body), required, shadowFile, key, protectPaths, access, rotationIO);
+    const receipt = await this.saveShadowBodyAsync(shadowFileBody(key, body), required, shadowFile, key, protectPaths, access, rotationIO);
+    checkBackupReceipt(receipt);
     return claimOk;
   }
 
@@ -3497,7 +3523,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const shadow = shadowDirectory();
     const file = shadowFilePath(shadowFile, warnKey);
     const cap = shadowCapacity(this.liveConfig);
+    // The worker can outlive a complete peer enable/disable cycle.
+    const writeEpoch = this.currentShadowWriteEpoch?.();
     const result = await runShadowWorker({
+      writeEpoch,
       shadow,
       file,
       body,
@@ -3546,7 +3575,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       let claimOk;
       if (process.env.SPINE_RESTORE_FUSED === "0") {
         const restored = this.restoreRawMessages(input.messages, state.key);
-        await this.saveShadowAsync(restored, true, card?.shadowFile, state.key, protectRawPaths);
+        checkBackupReceipt(await this.saveShadowAsync(restored, true, card?.shadowFile, state.key, protectRawPaths));
         claimOk = backupClaimOk(restored);
       } else {
         claimOk = await this.saveFusedRestoreAsync(input.messages, state.key, true, card?.shadowFile, protectRawPaths);
@@ -3559,18 +3588,19 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     try {
       const officialShadowFile = freshShadowFile("official", state.key);
       if (process.env.SPINE_RESTORE_FUSED === "0") {
-        await this.saveShadowAsync(
+        checkBackupReceipt(await this.saveShadowAsync(
           this.restoreRawMessages(input.messages, state.key),
           false,
           officialShadowFile,
           state.key,
           state.cardRawPaths || [],
-        );
+        ));
       } else {
         await this.saveFusedRestoreAsync(input.messages, state.key, false, officialShadowFile, state.cardRawPaths || []);
       }
-      state.lastCardPath = officialShadowFile;
+      if (existsSync(officialShadowFile)) state.lastCardPath = officialShadowFile;
     } catch (error) {
+      if (error?.name === "AbortError") throw error;
       if (
         error?.code === "ESHADOWACCESS" ||
         error?.code === "ESHADOWCLEANUP"
