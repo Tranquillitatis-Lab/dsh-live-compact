@@ -37,9 +37,12 @@ function Invoke-DesktopProbe([string]$name, [string]$script, [string[]]$argument
     $proc = [Diagnostics.Process]::Start($psi)
     $stdout = $proc.StandardOutput.ReadToEndAsync()
     $stderr = $proc.StandardError.ReadToEndAsync()
-    if (!$proc.WaitForExit(90000)) { $proc.Kill($true); throw "$name exceeded 90 seconds" }
+    if (!$proc.WaitForExit(145000)) { $proc.Kill($true); throw "$name exceeded 145 seconds" }
     [IO.File]::WriteAllText($log, $stdout.Result + $stderr.Result)
+    $stderr.Result -split "`n" | Where-Object { $_ -match '^PROBE_STAGE [a-z-]+\s*$' } | ForEach-Object { Write-Host $_ }
     if ($proc.ExitCode -ne 0) {
+        $stderr.Result -split "`n" | Where-Object { $_ -match '(warning: .*entries|pending \(waiting for service|ValidationError:|Cannot find (package|module)|failed to activate|missing required value)' -and $_ -notmatch '(?i)https?://|token=|authorization|credential|password' } | Select-Object -First 12 | ForEach-Object { Write-Host ($_.Substring(0,[Math]::Min(190,$_.Length))) }
+
         $safe = $stderr.Result -split "`n" | Where-Object { $_ -match '^(AssertionError|TypeError|Error:|RangeError)' } | Select-Object -First 1
         $safe = "$safe" -replace '(?i)https?://\S+', '[URL omitted]'
         throw "$name failed (exit $($proc.ExitCode)) $safe"

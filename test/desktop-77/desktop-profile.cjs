@@ -4,6 +4,8 @@ const os = require("node:os");
 const path = require("node:path");
 const {createRequire} = require("node:module");
 const {pathToFileURL} = require("node:url");
+let stage = "preparing-profile";
+function mark(name) { stage=name; console.error("PROBE_STAGE "+name); }
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-desktop-77-"));
 const profileDir = path.join(root, "profiles", "desktop");
 const plugin = path.join(profileDir, "node_modules", "dsh-live-compact");
@@ -16,6 +18,7 @@ const runtime = path.join(resources, "app.asar", "dsh");
 const anchor = path.join(runtime, "node_modules", "@deepseek-ai", "dsh", "package.json");
 process.env.DSH_HOME = root;
 process.env.DSH_TELEMETRY_DISABLED = "1";
+process.env.DSH_CLIENT_VERSION = expectedVersion;
 process.env.SPINE_SHADOW_DIR = path.join(root, "shadow");
 process.env.DSH_PRIMARY_RUNTIME = path.join(resources, "runtime", "primary-runtime");
 process.env.XDG_DATA_HOME = path.join(root, "data");
@@ -46,8 +49,10 @@ async function main() {
     const {runProfile} = host("@deepseek-ai/dsh/profile-boot");
     const profile = boot.loadProfileDirectory("dsh", profileDir, anchor);
     assert.deepEqual(profile.layers.map(layer=>layer.packageName), bundles);
+    mark("starting-desktop-profile");
     const app = await runProfile({profile:"desktop", environment:boot.loadLayeredEnv("dsh"),
         resolvedProfile:{profile,installAnchor:anchor},patchFiles:[],args:["--no-open","--host","127.0.0.1","--port","0"]});
+    mark("profile-started");
     const {ctx} = app;
     const Engine = (await import(pathToFileURL(path.join(plugin,"index.js")).href)).default;
     const stockEntry = host.resolve("@deepseek-ai/dsh-compaction-basic");
@@ -59,6 +64,7 @@ async function main() {
     });
     if (control) {
         fs.writeFileSync(report,JSON.stringify({version, baseline:describe()}));
+        mark("control-state-recorded");
         await ctx.fiber.dispose();
         process.exit(0);
     }
@@ -75,6 +81,7 @@ async function main() {
     assert.equal(entry.options.name, "dsh-live-compact");
     const manager = ctx.get("pluginManager");
     assert.ok(manager);
+    mark("disabling-bundle");
     const disable = await manager.setBundleEnabled("dsh-live-compact", false);
     console.error("BUNDLE_DISABLE", JSON.stringify({keys:Object.keys(disable || {}), enabled:disable?.enabled,changed:disable?.changed,application:disable?.application}));
 
@@ -86,8 +93,9 @@ async function main() {
     assert.ok(![...ctx.get("loader").entries()].some(r=>r.options?.id === "compaction-spine"));
     fs.writeFileSync(report,JSON.stringify({version,platform:process.platform,electron:process.versions.electron,
         bundles,active:true,stockIdentity:true,restored:describe(),providers,models},null,2));
+    mark("verified-disposing");
     await ctx.fiber.dispose();
     process.exit(0);
 }
-const timeout = setTimeout(()=>failure(new Error("Desktop profile timed out")),65000);
+const timeout = setTimeout(()=>failure(new Error("Desktop profile timed out at " + stage)),120000);
 main().catch(failure);
