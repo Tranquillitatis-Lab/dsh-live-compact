@@ -1,0 +1,18 @@
+name: Desktop issue 77 packaged Windows host
+on:
+  push:
+    branches: [verify/desktop-issue-77-eb8221c]
+permissions:
+  contents: read
+jobs:
+  windows-desktop:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare release and candidate in the published Desktop backend
+        shell: pwsh
+        run: ./test/desktop-77/probe.ps1

@@ -1,0 +1,59 @@
+$ErrorActionPreference = "Stop"
+$base = Join-Path $env:RUNNER_TEMP "issue-77-pinned"
+New-Item $base -ItemType Directory | Out-Null
+$setup = Join-Path $base installer.exe
+$url = "https://download.deepseek.com/dsh-desk/bin/win-x64/stable/deepseek-harness-0.2.2-rc.5-win-x64.exe"
+curl.exe --fail --location --retry 2 --connect-timeout 20 --max-time 360 --silent --show-error --output $setup $url
+if ($LASTEXITCODE -ne 0 -or (Get-Item $setup).Length -ne 299594368) { throw "Official Desktop download incomplete" }
+$expected = [Convert]::ToHexString([Convert]::FromBase64String("fuoQRNZstCSpgmXpmrUrEtx4+dQ0VJg0zkBtMBFqP8E772upeG6Wx3aR+3D2mD57QGCqa+S7u8h5l1x1l6SxIg=="))
+if ((Get-FileHash $setup -Algorithm SHA512).Hash -ne $expected) { throw "Official Desktop SHA512 mismatch" }
+$seven = (Get-Command 7z.exe).Source
+$outer = Join-Path $base outer
+$inner = Join-Path $base app
+& $seven x -y "-o$outer" $setup | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "NSIS extraction failed" }
+$archive = @(Get-ChildItem $outer -File -Recurse | Where-Object { $_.Length -gt 100MB })
+if ($archive.Count -ne 1) { throw "Expected a single embedded application payload" }
+& $seven x -y "-o$inner" $archive[0].FullName | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Application payload extraction failed" }
+$executables = @(Get-ChildItem $inner -File -Recurse -Filter "DeepSeek Harness.exe")
+if ($executables.Count -ne 1) { throw "Packaged Electron executable missing" }
+$electron = $executables[0].FullName
+$env:ELECTRON_RUN_AS_NODE = "1"
+$legacy = Join-Path $base old
+$candidate = Join-Path $base candidate
+git worktree add --detach $legacy 055f78dc0416cfc6a44fea159e28828fad02d687
+if ($LASTEXITCODE -ne 0) { throw "Old source unavailable" }
+git worktree add --detach $candidate eb8221c2d8ca5c15e20d588fe8557d00a2b9f266
+if ($LASTEXITCODE -ne 0) { throw "Candidate source unavailable" }
+function Invoke-DesktopProbe([string]$name, [string]$script, [string[]]$arguments) {
+    $log = Join-Path $base "$name.log"
+    $argv = @("--expose-internals", (Join-Path $PSScriptRoot $script)) + $arguments
+    $psi = [Diagnostics.ProcessStartInfo]::new($electron)
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    foreach ($argValue in $argv) { [void]$psi.ArgumentList.Add($argValue) }
+    $proc = [Diagnostics.Process]::Start($psi)
+    $stdout = $proc.StandardOutput.ReadToEndAsync()
+    $stderr = $proc.StandardError.ReadToEndAsync()
+    if (!$proc.WaitForExit(90000)) { $proc.Kill($true); throw "$name exceeded 90 seconds" }
+    [IO.File]::WriteAllText($log, $stdout.Result + $stderr.Result)
+    if ($proc.ExitCode -ne 0) {
+        $safe = $stderr.Result -split "`n" | Where-Object { $_ -match '^(AssertionError|TypeError|Error:|RangeError)' } | Select-Object -First 1
+        $safe = "$safe" -replace '(?i)https?://\S+', '[URL omitted]'
+        throw "$name failed (exit $($proc.ExitCode)) $safe"
+    }
+    if ($script -eq "desktop-native.cjs") {
+        $observed = $stdout.Result | ConvertFrom-Json
+        Write-Host "$name bare=$($observed.bare) error=$($observed.error) sameIdentity=$($observed.sameIdentity) providers=$($observed.providers) models=$($observed.models)"
+    }
+}
+Invoke-DesktopProbe old desktop-native.cjs @($legacy, "old")
+Invoke-DesktopProbe candidate desktop-native.cjs @($candidate, "candidate")
+$control = Join-Path $base control.json
+$result = Join-Path $base result.json
+Invoke-DesktopProbe control desktop-profile.cjs @($candidate, $control, "0.2.2-rc.5", "control")
+Invoke-DesktopProbe profile desktop-profile.cjs @($candidate, $result, "0.2.2-rc.5", $control)
+Get-Content -Raw $control
+Get-Content -Raw $result
