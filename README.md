@@ -4,6 +4,10 @@
 
 **默认安装 [1.1.14](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.14)**，npm 的 `latest` 指向这个版本。需要 Billion Context 接管新压缩并按需只读恢复旧卡的用户，可显式安装 [1.1.15](#按需安装-1115)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
+## 1.1.16 候选
+
+1.1.16 从 1.1.14 的运行时开发，优化轮末续跑和决策日志。候选在同题 GLM 实测与代码审查达标后切换 npm 默认版本。
+
 ## GLM-5.3 Flash 测评
 
 同一套 GLM‑5.3 Flash 固定 20 题、每版各两轮，Live Compact 单独运行时两版均通过 31/40 道整题、769/782 个评分项。1.1.15 两轮缓存命中率都更低，任务墙钟合计多 32.7%，累计切掉的 token 少 37.0%。实测效率未达到默认升级要求。 [逐轮测评报告](docs/benchmark-dsh-1.1.15.md) · [结构化数据](docs/benchmark-dsh-1.1.15.json)

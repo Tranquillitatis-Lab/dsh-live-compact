@@ -207,6 +207,9 @@ test("queued output recovery keeps the capped turn intact and resumes maintenanc
   });
 
   await ctx.serial("agent/turn-stopping", { agent, signal, turn: 2 });
+  const cappedKey = engine.stateFor(agent).key;
+  for (let n = 0; n < 65; ++n) engine.stateFor({ session: { id: "unrelated-" + n } });
+  assert.equal(engine.sessionState.has(cappedKey), false, "ordinary session state was evicted");
   await ctx.serial("agent/turn-stopping", { agent, signal, turn: 2 });
   assert.equal(queued.length, 1);
   assert.deepEqual(maintenance, []);

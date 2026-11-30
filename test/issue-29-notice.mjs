@@ -108,51 +108,6 @@ function setup(t, { engineKind = "local", mode = "ordinary", notice = {}, notice
 }
 
 for (const engineKind of ["local", "cloud"]) {
-  test(`${engineKind}: skill-catalog reprojection admits only the host's optional incomplete flag`, async (t) => {
-    for (const [extras, reprojected] of [
-      [{}, true], [{ incomplete: true }, true], [{ update: true, incomplete: true }, true],
-      [{ incomplete: "true" }, false], [{ incomplete: false }, false], [{ incomplete: true, extra: true }, false],
-    ]) await t.test(JSON.stringify(extras), async (t) => {
-      const source = { kind: "skill-catalog", form: "catalog", entries: [{ name: "fixture", description: reminder }], ...extras };
-      const x = setup(t, { engineKind, noticeKinds: [source] });
-      await x.engine.finishTurn(x.agent);
-      assert.equal(x.f.summaries().length, 1, x.h.warnings.join("\n"));
-      assert.deepEqual(x.f.summaries()[0].data.shadowedSeqs, x.target);
-      assert.equal(summaryText(x.f).includes("notice-only-7391"), !reprojected);
-      assertUnchanged(x);
-    });
-  });
-
-  for (const kind of hostNoticeKinds) {
-    test(`${engineKind}: #69 ${kind} is crossed and its body follows the native contract`, async (t) => {
-      const reprojected = {
-        "runtime-context": { kind, form: "snapshot", sections: [{ name: "runtime", text: reminder }] },
-        "skill-catalog": { kind, form: "catalog", entries: [{ name: "skill", description: reminder }] },
-      }[kind];
-      const x = setup(t, { engineKind, noticeKinds: [reprojected ?? kind] });
-      await x.engine.finishTurn(x.agent);
-      assert.equal(x.f.summaries().length, 1, x.h.warnings.join("\n"));
-      assert.deepEqual(x.f.summaries()[0].data.shadowedSeqs, x.target);
-      assert.ok(!x.f.session.surface.nodes.includes(x.notices[0]));
-      assert.equal(summaryText(x.f).includes("notice-only-7391"), !reprojected);
-      assertUnchanged(x);
-    });
-  }
-
-  test(`${engineKind}: #69 direct known kind accepts extra keys, plugin envelope requires exact shape`, async (t) => {
-    for (const [source, cuts] of [
-      [{ kind: "goal", extra: true }, 1],
-      [{ kind: "plugin", plugin: "goal", form: "notice", summary: "fixture", extra: true }, 0],
-      [{ kind: "user" }, 0],
-      [{ kind: "unknown-source" }, 0],
-    ]) await t.test(source.kind, async (t) => {
-      const x = setup(t, { engineKind, noticeKinds: [source] });
-      await x.engine.finishTurn(x.agent);
-      assert.equal(x.f.summaries().length, cuts, x.h.warnings.join("\n"));
-      assertUnchanged(x);
-    });
-  });
-
   test(`${engineKind}: dense host bookkeeping messages do not fragment a cut`, async (t) => {
     const x = setup(t, { engineKind, noticeKinds: [...hostNoticeKinds, ...hostPluginNoticeSources] });
     await x.engine.finishTurn(x.agent);

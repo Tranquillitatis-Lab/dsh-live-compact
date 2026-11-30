@@ -58,15 +58,34 @@ test("long-read fallback actually disables long-span selection", () => {
   assert.match(source, /const longSpan = !context\.disableLongRead && newestLong/);
 });
 
-test("committed cards retain raw paths for later decision-log rotation", () => {
-  const source = readFileSync(new URL("../index.js", import.meta.url), "utf8");
-  assert.match(source, /state\.cardRawPaths = \[\.\.\.new Set\(\[/);
-  assert.match(source, /for \(const rawPath of state\?\.cardRawPaths \|\| \[\]\)/);
-  assert.match(source, /protectPaths\.push\(rawPath, `\$\{rawPath\}\.meta\.json`\)/);
-  assert.match(source, /const protectRawPaths = \[\.\.\.new Set\(/);
-  assert.match(source, /state\.cardRawPaths \|\| \[\],/);
-  assert.match(source, /rawNames/);
-  assert.match(source, /reconcileCardRawPaths/);
+test("decision recording retains the raw references of a committed card", () => {
+  const root = mkdtempSync(join(tmpdir(), "spine-commit-retains-raw-"));
+  const previous = process.env.SPINE_SHADOW_DIR;
+  process.env.SPINE_SHADOW_DIR = root;
+  try {
+    const engine = Object.create(Spine.prototype);
+    const key = "kept-session";
+    const rawName = "raw-0123456789abcdef.txt";
+    const session = {
+      surface: { nodes: [4] },
+      eventAt: () => ({ type: "user/message", data: { source: { kind: "spine-checkpoint", rawNames: [rawName] } } }),
+    };
+    const state = { key, liveAgent: new WeakRef({ session }), cardRawPaths: [] };
+    engine.reconcileCardRawPaths(state, session);
+    const expected = join(root, key, rawName);
+    assert.deepEqual(state.cardRawPaths, [expected]);
+    mkdirSync(join(root, key));
+    writeFileSync(expected, "archived tool result");
+    writeFileSync(expected + ".meta.json", "{}");
+    assert.equal(engine.recordDecision(state, { phase: "test" }), true);
+    assert.deepEqual(state.cardRawPaths, [expected]);
+    assert.equal(readFileSync(expected, "utf8"), "archived tool result");
+    assert.equal(readFileSync(expected + ".meta.json", "utf8"), "{}");
+  } finally {
+    if (previous === undefined) delete process.env.SPINE_SHADOW_DIR;
+    else process.env.SPINE_SHADOW_DIR = previous;
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("#60 rejected ordinary candidate falls back to the already prepared long-read candidate", () => {
