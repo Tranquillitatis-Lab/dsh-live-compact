@@ -20,6 +20,8 @@ $executables = @(Get-ChildItem $inner -File -Recurse -Filter "DeepSeek Harness.e
 if ($executables.Count -ne 1) { throw "Packaged Electron executable missing" }
 $electron = $executables[0].FullName
 $env:ELECTRON_RUN_AS_NODE = "1"
+& $electron (Join-Path $PSScriptRoot route.cjs)
+if ($LASTEXITCODE -ne 0) { throw "Packaged log route probe failed" }
 $legacy = Join-Path $base old
 $candidate = Join-Path $base candidate
 git worktree add --detach $legacy 055f78dc0416cfc6a44fea159e28828fad02d687
