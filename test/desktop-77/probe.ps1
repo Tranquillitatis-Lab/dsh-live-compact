@@ -64,3 +64,24 @@ Invoke-DesktopProbe control desktop-profile.cjs @($candidate, $control, "0.2.2-r
 Invoke-DesktopProbe profile desktop-profile.cjs @($candidate, $result, "0.2.2-rc.5", $control)
 Get-Content -Raw $control
 Get-Content -Raw $result
+
+$probeDir = Join-Path $base "field probe with spaces"
+$zipPath = Join-Path $PSScriptRoot windows-77-probe-76d80cc.zip
+if ((Get-FileHash $zipPath -Algorithm SHA256).Hash -ne '15f7b5e41f858c7af6ff0dfb46f6ca7b79a3ee1ea8957eabaa8dbc6ee60ebc1b') { throw "Field attachment digest mismatch" }
+Expand-Archive -LiteralPath $zipPath -DestinationPath $probeDir
+$field = Join-Path $base "candidate installation"
+node (Join-Path $PSScriptRoot field-package.cjs) $field
+if ($LASTEXITCODE -ne 0) { throw "Candidate field payload differs from checked tarball" }
+function Test-Field([string]$label, [string]$installed) {
+    $receipt = & node (Join-Path $probeDir verify-windows.cjs) $electron $installed
+    $exitCode = $LASTEXITCODE
+    $r = $receipt | ConvertFrom-Json
+    if ($label -eq 'old') {
+        if ($exitCode -ne 1 -or $r.phase -ne 'plugin' -or $r.outcome -ne 'FAIL') { throw "Old plugin field control did not fail in plugin phase: $receipt" }
+    } else {
+        if ($exitCode -ne 0 -or $r.pluginVersion -ne '1.1.15-rc.76d80cc' -or $r.outcome -ne 'PASS' -or !$r.active -or !$r.restored -or !$r.stockIdentity) { throw "Candidate field pilot failed: $receipt" }
+    }
+    Write-Host "FIELD_RECEIPT $label $receipt"
+}
+Test-Field old $legacy
+Test-Field candidate $field
