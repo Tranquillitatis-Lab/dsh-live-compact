@@ -3,6 +3,7 @@ import fs, { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
 import Spine from "../index.js";
 import { DECISIONS_NAME, MAINTENANCE_NAME } from "../shadow.js";
@@ -67,11 +68,34 @@ test("a linked headless launcher can use its installed host catalog", async (t) 
     fs.symlinkSync(entry, join(bin, "dsh"));
     process.argv[1] = join(bin, "dsh");
   }
+  const catalogSpecifier = "@earendil-works/pi-ai/providers/all";
+  const linkedModule = pathToFileURL(fs.realpathSync(join(catalog, "all.js"))).href;
+  const installedModule = "data:text/javascript," + encodeURIComponent(
+    'export function builtinProviders() { return [{ id: "already-installed", baseURL: "https://installed.invalid" }]; }');
+  let installed = false;
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === catalogSpecifier) {
+        if (installed) return { url: installedModule, shortCircuit: true };
+        throw Object.assign(new Error("fixture catalog unavailable"), { code: "ERR_MODULE_NOT_FOUND" });
+      }
+      // Isolate absolute fallback imports as well as the bare specifier.
+      if (specifier.startsWith("file:") && specifier.includes("/node_modules/@earendil-works/pi-ai/") && specifier !== linkedModule) {
+        throw Object.assign(new Error("outside fixture catalog"), { code: "ERR_MODULE_NOT_FOUND" });
+      }
+      return next(specifier, context);
+    },
+  });
+  t.after(() => hook.deregister());
   const { engine } = h.engine();
   await engine.catalogPromise;
   assert.deepEqual(engine.catalogCache, [{
     id: "linked-host", baseURL: "", models: [{ id: "linked-model", baseURL: "https://fixture.invalid" }],
   }]);
+  installed = true;
+  const preferred = h.engine().engine;
+  await preferred.catalogPromise;
+  assert.deepEqual(preferred.catalogCache, [{ id: "already-installed", baseURL: "https://installed.invalid", models: [] }]);
 });
 
 test("unavailable catalog is logged once, with timed and per-session retry limits", async (t) => {
