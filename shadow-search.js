@@ -14,7 +14,7 @@
 //     由插件自己维护（本模块不另立一套过滤规则）
 //   · 返回值是纯数据，不含句柄、不读环境变量、不碰全局状态
 
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { resolve } from "node:path";
 import { listPluginShadows, sessionDir } from "./shadow.js";
 
@@ -68,17 +68,36 @@ export function searchShadow(options = {}) {
 
   // 只列这一层：listPluginShadows 内部就是一次 readdir + 只收符合命名的普通文件，
   // 因此天然不会递归进别的会话目录。
-  for (const file of listPluginShadows(directory)) {
-    if (file.size > maxFileBytes) {
-      skipped += 1;
-      continue;
-    }
+  let directoryStat;
+  let files = [];
+  try {
+    directoryStat = lstatSync(directory);
+    if (directoryStat.isDirectory()) files = listPluginShadows(directory, { stat: lstatSync });
+  } catch {}
+  for (const file of files) {
+    let fd;
     let text;
     try {
-      text = readFileSync(file.path, "utf8");
+      fd = openSync(file.path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+      const opened = fstatSync(fd);
+      const named = lstatSync(file.path);
+      const parent = lstatSync(directory);
+      if (!opened.isFile() || !named.isFile() || opened.dev !== named.dev || opened.ino !== named.ino ||
+          opened.size > maxFileBytes || !parent.isDirectory() || parent.dev !== directoryStat.dev ||
+          parent.ino !== directoryStat.ino) throw new Error("unsupported search file");
+      const data = Buffer.alloc(opened.size);
+      let end = 0;
+      while (end < data.length) {
+        const bytes = readSync(fd, data, end, data.length - end, end);
+        if (!bytes) break;
+        end += bytes;
+      }
+      text = data.toString("utf8", 0, end);
     } catch {
       skipped += 1;
       continue;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
     scanned += 1;
     let hitThisFile = false;

@@ -4,6 +4,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
+import { Context } from "@deepseek-ai/cordis";
+import { activeCompactionPeers } from "../gate.js";
 
 const cloneFailure = process.argv.includes("--clone-failure");
 if (!cloneFailure) {
@@ -70,6 +73,55 @@ try {
   assert.equal(reused.ok, true, "idle worker can be recreated and reused");
   assert.equal(existsSync(reusedFile), true);
   assert.match(readFileSync(reusedFile, "utf8"), /pooled worker regression/);
+  for (const [session, unloading, handoff] of [
+    ["hot-reload", false, true], ["dispose-handoff", true, true], ["ordinary-disposal", true, false],
+  ]) {
+    const ctx = new Context();
+    ctx.logger = { info() {}, warn() {}, debug() {} };
+    let engine;
+    const owner = ctx.plugin({
+      name: "shadow-test-owner",
+      apply(scope) { engine = new SpineCompactionEngine(scope.isolate("compaction"), { auto: false }); },
+    });
+    await owner.await();
+    const dir = join(root, session);
+    const file = join(dir, "cut-paused-aaaaaaaa.txt");
+    const post = Worker.prototype.postMessage;
+    let deliver;
+    try {
+      Worker.prototype.postMessage = function (message, ...rest) {
+        if (message.payload?.file !== file) return post.call(this, message, ...rest);
+        deliver = () => post.call(this, message, ...rest);
+      };
+      const pending = engine.saveShadowAsync(messages, true, file, session);
+      engine.pendingCuts.add(pending);
+      assert.equal(typeof deliver, "function");
+      const disposal = unloading ? owner.dispose() : null;
+      if (unloading) await new Promise(resolve => setImmediate(resolve));
+      if (handoff) {
+        const peer = ctx.plugin({ name: "bili-native", apply() {} });
+        await peer.await();
+        assert.ok(activeCompactionPeers(ctx).includes("bili-native"));
+        await peer.dispose();
+        assert.deepEqual(activeCompactionPeers(ctx), []);
+      }
+      Worker.prototype.postMessage = post;
+      deliver();
+      deliver = undefined;
+      const receipt = await pending;
+      await disposal;
+      assert.equal(receipt.ok, !handoff);
+      assert.equal(existsSync(dir), !handoff);
+      if (handoff) assert.equal(receipt.reason, "stand-down");
+      else assert.match(readFileSync(file, "utf8"), /pooled worker regression/);
+      if (!unloading) assert.equal((await engine.saveShadowAsync(messages, true, file, session)).ok, true);
+      assert.match(readFileSync(reusedFile, "utf8"), /pooled worker regression/);
+    } finally {
+      Worker.prototype.postMessage = post;
+      deliver?.();
+      await ctx.fiber.dispose();
+    }
+  }
   console.log(`pass shadow worker pool concurrent=${files.length} idle-reuse=true`);
   }
 } finally {

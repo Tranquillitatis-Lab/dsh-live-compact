@@ -58,10 +58,16 @@ const lockedFiles = new Map();
 const MAX_LOCK_ENTRIES = 4096;
 let shadowFuseState = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 const shadowWarnings = new Set();
-const DECISION_ROTATION_INTERVAL_MS = 1000;
-const decisionRotationAt = new Map();
-const decisionUsageBytes = new Map();
-const decisionUsageMtime = new Map();
+let rotationScanCount = 0;
+let decisionWriteFailures = 0;
+
+export function getRotationScanCount() {
+  return rotationScanCount;
+}
+
+export function getDecisionWriteFailureCount() {
+  return decisionWriteFailures;
+}
 
 // No shared byte ledger. A positively dead holder leaves an immutable fence:
 // recovery enables the original shared scans, never ownership or an estimate.
@@ -681,6 +687,9 @@ export function noteShadowWarning(logger, error) {
   const key = separateReason ? `${code}:${step}` : code;
   if (shadowWarnings.has(key)) return;
   shadowWarnings.add(key);
+  if (error?.code === "ESHADOWACCESS") {
+    appendMaintenanceStatus(shadowDirectory(), { phase: "shadow-access", code: "ESHADOWACCESS" });
+  }
   const status = error?.cause?.status ?? error?.status;
   const where = step ? ` ${step}` : "";
   const exit = status == null ? "" : ` exit ${status}`;
@@ -689,7 +698,7 @@ export function noteShadowWarning(logger, error) {
 const SESSION_MARK = /^# spine-session (\S+)/;
 
 export function isPluginShadowName(name) {
-  return name === "spine-decisions.jsonl" || PLUGIN_NAME.test(name);
+  return PLUGIN_NAME.test(name);
 }
 
 export function sanitizeSessionKey(key) {
@@ -730,88 +739,24 @@ export const CUTS_NAME = "spine-cuts.jsonl";
 export const DECISIONS_NAME = "spine-decisions.jsonl";
 export const MAINTENANCE_NAME = "spine-maintenance.jsonl";
 const CUTS_LOG_MAX_BYTES = 1024 * 1024;
+const DECISIONS_LOG_MAX_BYTES = 1024 * 1024;
 const MAINTENANCE_LOG_MAX_BYTES = 256 * 1024;
 
-export function appendDecision(dir, record = {}, { protectPaths = [] } = {}) {
+// The third argument remains accepted for callers that passed rotation protection.
+export function appendDecision(dir, record = {}, _options = {}) {
+  if (!existsSync(dir)) return false;
   try {
-    if (!existsSync(dir)) return false;
-    const body = `${JSON.stringify({
-      v: 1,
-      ts: new Date().toISOString(),
-      ...record,
-    })}\n`;
-    const file = join(dir, DECISIONS_NAME);
-    return withShadowRoot(dir, () => {
-      const path = scopedFile(file, rotationScope.root);
-      if (!path) throw coordinationError(new Error("shadow decision outside root scope"));
-      const rotationKey = rotationScope.root;
-      const now = Date.now();
-      const lastRotation = decisionRotationAt.get(rotationKey) || 0;
-      const incomingBytes = Buffer.byteLength(body, "utf8");
-      const cap = shadowMaxBytes();
-      let knownUsage = decisionUsageBytes.get(rotationKey);
-      let rootMtime = null;
-      try { rootMtime = statSync(rotationKey).mtimeMs; } catch {}
-      const knownMtime = decisionUsageMtime.get(rotationKey);
-      const fastPath = rotationScope.exclusive && shadowUsage?.root === rotationKey &&
-        shadowUsage?.identity === rotationScope.identity &&
-        now - lastRotation < DECISION_ROTATION_INTERVAL_MS &&
-        Number.isSafeInteger(knownUsage) && rootMtime !== null && knownMtime === rootMtime;
-      if (!fastPath) {
-        const rotation = rotateShadowLocked({
-          incomingBytes,
-          protectPath: path,
-          protectPaths,
-          sessionKey: record.sid || record.sessionId || "default",
-          cap,
-        });
-        if (!rotation.ok || rotation.oversize) return false;
-        decisionRotationAt.set(rotationKey, now);
-        knownUsage = rotation.used;
-        decisionUsageBytes.set(rotationKey, knownUsage);
-        try { decisionUsageMtime.set(rotationKey, statSync(rotationKey).mtimeMs); } catch {}
-      } else if (Number.isSafeInteger(knownUsage) && knownUsage + incomingBytes > cap) {
-        return false;
-      }
-      if (existsSync(path)) {
-        const beforeOpen = lstatSync(path, { bigint: true });
-        if (!beforeOpen.isFile() || beforeOpen.nlink !== 1n) {
-          throw coordinationError(new Error("shadow decision is not a single-link regular file"));
-        }
-        const noFollow = fsConstants.O_NOFOLLOW;
-        const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_APPEND | (noFollow ?? 0));
-        try {
-          const opened = fstatSync(fd, { bigint: true });
-          const named = lstatSync(path, { bigint: true });
-          if (!opened.isFile() || opened.nlink !== 1n || !named.isFile() || named.nlink !== 1n ||
-              opened.dev !== named.dev || opened.ino !== named.ino) {
-            throw coordinationError(new Error("shadow decision identity changed"));
-          }
-          writeFileSync(fd, body);
-          fsyncSync(fd);
-        } finally {
-          closeSync(fd);
-        }
-        if (shadowUsage && isPluginShadowName(basename(path))) {
-          shadowUsage.bytes += Buffer.byteLength(body, "utf8");
-        }
-        decisionUsageBytes.set(rotationKey, (knownUsage ?? 0) + incomingBytes);
-        if (rootMtime !== null) decisionUsageMtime.set(rotationKey, rootMtime);
-      } else {
-        writeShadowFileLocked(path, body, {}, {
-          exclusive: false,
-          write: writeFileSync,
-          unlink: unlinkSync,
-          accessPath: file,
-        });
-        decisionUsageBytes.set(rotationKey, (knownUsage ?? 0) + incomingBytes);
-        if (rootMtime !== null) decisionUsageMtime.set(rotationKey, rootMtime);
-      }
-      return true;
+    const root = directoryIdentity(dir);
+    tightenShadow(dir, "dir");
+    const written = withCutStatsLock(dir, () => {
+      if (!root || directoryIdentity(dir) !== root) return false;
+      const line = JSON.stringify({ v: 1, ts: new Date().toISOString(), ...record, decisionWriteFailures });
+      return appendBoundedLog(join(dir, DECISIONS_NAME), `${line}\n`, DECISIONS_LOG_MAX_BYTES, true);
     });
-  } catch {
-    return false;
-  }
+    if (written === true) return true;
+  } catch {}
+  decisionWriteFailures++;
+  return false;
 }
 
 export function readCutStats(dir) {
@@ -963,11 +908,12 @@ function verifyLogFile(file, observed) {
   }
 }
 
-function replaceLog(file, observed, retained, incoming) {
+function replaceLog(file, observed, retained, incoming, privateFile) {
   const tmp = `${file}.${process.pid}-${randomBytes(8).toString("hex")}.tmp`;
   const fd = openSync(tmp, "wx", 0o600);
   try {
     try {
+      if (privateFile) tightenCreatedShadow(tmp, fd);
       writeFileSync(fd, Buffer.concat([retained, incoming]));
       fsyncSync(fd);
     } finally {
@@ -977,10 +923,11 @@ function replaceLog(file, observed, retained, incoming) {
     renameSync(tmp, file);
   } finally {
     try { unlinkSync(tmp); } catch {}
+    if (privateFile) releaseLockedFile(tmp);
   }
 }
 
-function appendBoundedLog(file, body, maxBytes) {
+function appendBoundedLog(file, body, maxBytes, privateFile = false) {
   const bytes = Buffer.from(body);
   const incoming = bytes.length <= maxBytes
     ? bytes
@@ -990,8 +937,22 @@ function appendBoundedLog(file, body, maxBytes) {
     before = lstatSync(file, { bigint: true });
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
-    if (incoming.length) writeFileSync(file, incoming, { flag: "wx", mode: 0o600 });
-    return;
+    if (!incoming.length) return false;
+    if (!privateFile) writeFileSync(file, incoming, { flag: "wx", mode: 0o600 });
+    else {
+      const fd = openSync(file, "wx", 0o600);
+      try {
+        tightenCreatedShadow(file, fd);
+        writeFileSync(fd, incoming);
+        fsyncSync(fd);
+      } catch (error) {
+        if (shadowFileIdentity(file, fd)) try { unlinkSync(file); } catch {}
+        throw error;
+      } finally {
+        closeSync(fd);
+      }
+    }
+    return true;
   }
   if (!before.isFile() || before.nlink !== 1n) throw new Error("spine: unsupported log target");
   const fd = openSync(file, fsConstants.O_RDWR | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0));
@@ -1001,19 +962,30 @@ function appendBoundedLog(file, body, maxBytes) {
     observed = fstatSync(fd, { bigint: true });
     verifyLogFile(file, before);
     verifyLogFile(file, observed);
+    if (privateFile) {
+      const windows = process.platform === "win32";
+      if (windows) tightenShadow(file, "file");
+      tightenCreatedShadow(file, fd, {}, { skipRunner: windows });
+      observed = fstatSync(fd, { bigint: true });
+      verifyLogFile(file, observed);
+    }
     const size = Number(observed.size);
     if (!Number.isSafeInteger(size)) throw new Error("spine: invalid log size");
     const last = Buffer.alloc(1);
     const complete = size === 0 || (readSync(fd, last, 0, 1, size - 1) === 1 && last[0] === 0x0a);
     if (complete && size + incoming.length <= maxBytes) {
-      if (incoming.length) writeFileSync(fd, incoming);
-      return;
+      if (incoming.length) {
+        writeFileSync(fd, incoming);
+        if (privateFile) fsyncSync(fd);
+      }
+      return incoming.length > 0;
     }
     retained = logSuffix(fd, size, maxBytes - incoming.length);
   } finally {
     closeSync(fd);
   }
-  replaceLog(file, observed, retained, incoming);
+  replaceLog(file, observed, retained, incoming, privateFile);
+  return incoming.length > 0;
 }
 
 export function appendMaintenanceStatus(dir, record) {
@@ -1022,7 +994,7 @@ export function appendMaintenanceStatus(dir, record) {
     const root = ensureShadowDirIdentity(dir);
     return withCutStatsLock(dir, () => {
       if (!root || directoryIdentity(dir) !== root) return false;
-      const line = JSON.stringify({ v: 1, ts: new Date().toISOString(), ...record });
+      const line = JSON.stringify({ v: 1, ts: new Date().toISOString(), ...record, decisionWriteFailures });
       appendBoundedLog(join(dir, MAINTENANCE_NAME), `${line}\n`, MAINTENANCE_LOG_MAX_BYTES);
       return true;
     }) === true;
@@ -1430,23 +1402,32 @@ export function discardShadowFiles(files, cause, unlink = unlinkSync) {
   }
 }
 
+class ShadowWriteRevoked extends Error {}
+
+function checkShadowWrite(writeEpoch) {
+  if (writeEpoch && Atomics.load(writeEpoch, 0) !== 0) {
+    throw new ShadowWriteRevoked("spine: shadow write revoked");
+  }
+}
+
 export function writeShadowFile(
   file,
   body,
   access = {},
-  { exclusive = false, root, write = writeFileSync, unlink = unlinkSync } = {},
+  { exclusive = false, root, write = writeFileSync, unlink = unlinkSync, writeEpoch } = {},
 ) {
   const dir = dirname(file);
   ensureShadowDir(dir, access);
   return withShadowRoot(root ?? shadowRootForDir(dir), () => {
     const path = scopedFile(file, rotationScope.root);
     if (!path) throw coordinationError(new Error("shadow file outside root scope"));
-    writeShadowFileLocked(path, body, access, { exclusive, write, unlink, accessPath: file });
+    writeShadowFileLocked(path, body, access, { exclusive, write, unlink, accessPath: file, writeEpoch });
     return file;
   });
 }
 
-function writeShadowFileLocked(file, body, access, { exclusive, write, unlink, accessPath }) {
+function writeShadowFileLocked(file, body, access, { exclusive, write, unlink, accessPath, writeEpoch }) {
+  checkShadowWrite(writeEpoch);
   const dir = dirname(file);
   const parentIdentity = rememberShadowParent(dir);
 
@@ -1489,16 +1470,12 @@ function writeShadowFileLocked(file, body, access, { exclusive, write, unlink, a
       error.code = "EEXIST";
       throw error;
     }
+    checkShadowWrite(writeEpoch);
     renameSync(target, file);
     protectedPath = file;
     // staging 临时名一次性且永不复用：发布后其锁表条目已成死重，随 rename 同步
     // 释放，避免每次保存向 lockedFiles 残留一个永不复用的条目。
     releaseLockedFile(target);
-    if (basename(file) !== DECISIONS_NAME) {
-      decisionRotationAt.delete(rotationScope.root);
-      decisionUsageBytes.delete(rotationScope.root);
-      decisionUsageMtime.delete(rotationScope.root);
-    }
 
     // Keep the caller's spelling for the permission cache/runner. The opened
     // descriptor and the final path now refer to the same published object.
@@ -1528,12 +1505,12 @@ function writeShadowFileLocked(file, body, access, { exclusive, write, unlink, a
   }
 }
 
-export function writeShadowOwner(dir, access = {}, root) {
+export function writeShadowOwner(dir, access = {}, root, writeEpoch) {
   return writeShadowFile(
     join(dir, "owner"),
     String(process.pid),
     access,
-    { root },
+    { root, writeEpoch },
   );
 }
 
@@ -1664,20 +1641,26 @@ export function saveShadowTransaction({
   cap,
   access = {},
   rotationIO = {},
+  writeEpoch,
 } = {}) {
+  const revoked = () => writeEpoch && Atomics.load(writeEpoch, 0) !== 0;
+  const skipped = { ok: false, skipped: true, reason: "stand-down" };
+  if (revoked()) return skipped;
   ensureShadowDir(shadow, access);
   const dir = sessionDir(shadow, sessionKey);
-  ensureShadowDir(dir, access);
   return withShadowRoot(shadow, () => {
+    if (revoked()) return skipped;
+    ensureShadowDir(dir, access);
     const owner = join(dir, "owner");
     const ownerExisted = existsSync(owner);
     let ownerWritten = false;
     try {
-      writeShadowOwner(dir, access, shadow);
+      writeShadowOwner(dir, access, shadow, writeEpoch);
       ownerWritten = true;
       const incoming = Buffer.byteLength(body);
       const rotation = rotateShadow({
         ...rotationIO,
+        writeEpoch,
         dir: shadow,
         incomingBytes: incoming,
         protectPath: file,
@@ -1685,6 +1668,7 @@ export function saveShadowTransaction({
         sessionKey,
         cap,
       });
+      checkShadowWrite(writeEpoch);
       if (!rotation.ok) {
         if (rotation.reason) {
           const incomplete = rotation.reason === "scan-incomplete";
@@ -1699,11 +1683,15 @@ export function saveShadowTransaction({
         if (required) throw new Error("spine: shadow backup is full; leaving the span");
         return { ok: false, skipped: true, reason: "full", rotation };
       }
-      writeShadowFile(file, body, access, { root: shadow });
+      writeShadowFile(file, body, access, { root: shadow, writeEpoch });
       if (!existsSync(file)) throw new Error("spine: shadow backup was not written");
       return { ok: true, file, rotation };
     } catch (error) {
       if (ownerWritten && !ownerExisted) discardShadowFiles([owner], error);
+      if (error instanceof ShadowWriteRevoked) {
+        shadowUsage = null;
+        return skipped;
+      }
       throw error;
     }
   });
@@ -1721,7 +1709,7 @@ function rotationTime(now) {
 function rotateShadowLocked({
   incomingBytes, protectPath, protectPaths = [], sessionKey, cap,
   unlink = unlinkSync, alive = processAlive, readdir = readdirSync, stat = statSync,
-  now = () => performance.now(),
+  now = () => performance.now(), writeEpoch,
 }) {
   const { root, identity, exclusive } = rotationScope;
   const low = Math.floor(cap * 0.8);
@@ -1737,6 +1725,7 @@ function rotateShadowLocked({
   }
   shadowUsage = null;
   let complete = true;
+  rotationScanCount++;
   const files = listShadowEntries(root, alive, { readdir, stat, onError() { complete = false; } });
   const protect = new Set([protectPath, ...protectPaths].filter(Boolean).map((path) => {
     try { return join(realDirectory(dirname(path)), basename(path)); } catch { return resolve(path); }
@@ -1781,6 +1770,7 @@ function rotateShadowLocked({
   let failed = false;
   for (const file of [...legacy, ...dead, ...mine]) {
     if (!oversize && used + incomingBytes <= low) break;
+    checkShadowWrite(writeEpoch);
     try {
       unlink(file.path);
     } catch (error) {

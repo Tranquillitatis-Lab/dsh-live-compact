@@ -13,10 +13,11 @@ import Spine from "../index.js";
 import { STOCK_ENGINE } from "../adapter.js";
 import Gate, { rewritePresetConfig } from "../gate.js";
 import { DEFAULTS, ENV, engineConfig, readSettings } from "../settings.js";
+import { resolveEngine } from "../plan.js";
 
 // Only these plugin test variables are read or changed. Never use a real profile.
 const envKeys = [...Object.values(ENV), "SPINE_THRESHOLD_RATIO", "SPINE_HEADROOM_TOKENS", "SPINE_RETAIN_TOKENS",
-  "SPINE_ENGINE_FAIL", "SPINE_STOCK_FAIL", "SPINE_SHADOW_DIR", "SPINE_THUNDER"];
+  "SPINE_ENGINE_FAIL", "SPINE_STOCK_FAIL", "SPINE_SHADOW_DIR", "SPINE_SHADOW_MAX_BYTES", "SPINE_THUNDER"];
 const savedEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
 for (const key of envKeys) delete process.env[key];
 const shadow = mkdtempSync(join(tmpdir(), "spine-settings-"));
@@ -137,6 +138,22 @@ test("blank and nonnumeric env values fall back safely through actual schema", (
     assert.deepEqual(readSettings(Entry.Config({}), env), { ...DEFAULTS, pointerTokens: 32000 });
     assert.equal(engineConfig(Entry.Config({}), { SPINE_THRESHOLD_RATIO: value }).thresholdRatio, 0.8);
   }
+});
+
+test("engine and shadow cap honor volatile config, then the existing environment", () => {
+  const env = { SPINE_ENGINE: "cloud", SPINE_SHADOW_MAX_BYTES: "2097152", SPINE_SHADOW_MAX_MB: "4" };
+  const absent = Entry.Config({});
+  const explicit = Entry.Config({ engine: "local", shadowMaxMb: 1.5, minGainRatio: 0.25 });
+  assert.equal(readSettings(absent, env).engine, "cloud");
+  assert.equal(readSettings(absent, env).shadowMaxMb, 2);
+  assert.equal(readSettings(explicit, env).shadowMaxMb, 1.5);
+  assert.equal(readSettings(explicit, env).minGainRatio, 0.25);
+  assert.deepEqual(resolveEngine({ config: explicit, env }), { engine: "local", source: "config" });
+  assert.deepEqual(resolveEngine({ config: Entry.Config({ engine: "auto" }), env, baseURL: "http://127.0.0.1" }),
+    { engine: "local", source: "address" });
+  for (const key of ["engine", "shadowMaxMb", "minGainRatio"]) assert.equal(Object.hasOwn(engineConfig(explicit, env), key), false);
+  assert.throws(() => Entry.Config({ engine: "unsupported" }), /engine/);
+  assert.throws(() => Entry.Config({ shadowMaxMb: 0 }), /shadowMaxMb/);
 });
 
 test("keepRounds schema rejects zero/fractions and legacy invalid values default to three", () => {
