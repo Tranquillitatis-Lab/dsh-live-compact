@@ -1595,6 +1595,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       lastMaintenanceTurnEndSeq: -1,
       lastStoppingTurnEndSeq: -1,
       lastStoppingTurnStartSeq: -1,
+      recoveryDeferredTurnStartSeq: -1,
       rawCutRetryAttempts: 0,
       lastCardPath: "",
       cardRawPaths: [],
@@ -1629,7 +1630,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       state.lastStoppingTurnStartSeq = -1;
       state.lastStoppingTurnEndSeq = -1;
     }
-    if (sameStoppingTurn) {
+    const deferredRecovery = Number.isInteger(activeStartSeq) && state.recoveryDeferredTurnStartSeq === activeStartSeq;
+    if (sameStoppingTurn || deferredRecovery) {
       state.lastMaintenanceTurnEndSeq = state.turnEndSeq;
       state.lastStoppingTurnStartSeq = -1;
       state.lastStoppingTurnEndSeq = -1;
@@ -1692,7 +1694,18 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const stoppingEnd = stoppingStartSeq === undefined || previousEnd?.seq > stoppingStartSeq
           ? previousEnd : null;
         const stoppingSeq = stoppingEnd?.seq;
+        const stoppingTurn = agent.status === "running" && signal && Number.isSafeInteger(turn)
+          ? turn : undefined;
+        if (Number.isInteger(stoppingStartSeq) && state.recoveryDeferredTurnStartSeq === stoppingStartSeq) return;
         observation = startMaintenanceStatus(state, turn ?? stoppingEnd?.data?.turn, stoppingSeq);
+        if (Number.isInteger(stoppingStartSeq) && stoppingTurn !== undefined &&
+            this.queueOutputRecovery(agent, signal, stoppingTurn, events)) {
+          // Keep the original input until this request's continuation completes.
+          state.recoveryDeferredTurnStartSeq = stoppingStartSeq;
+          observation.reason = "output-recovery";
+          outcome = null;
+          return;
+        }
         if (Number.isInteger(stoppingSeq)) {
           state.turnEndSeq = Number.isInteger(state.turnEndSeq) ? Math.max(state.turnEndSeq, stoppingSeq) : stoppingSeq;
           state.turnEndEvent = stoppingEnd;
@@ -1708,8 +1721,6 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (maintenanceAbort.signal.aborted) return false;
         await this.flushPendingCaptures(agent.session);
         if (maintenanceAbort.signal.aborted) return false;
-        const stoppingTurn = agent.status === "running" && signal && Number.isSafeInteger(turn)
-          ? turn : undefined;
         outcome = await this.finishTurn(agent, events, {
           maintenanceRetry: true,
           skipCapture: true,
@@ -1720,7 +1731,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           state.lastStoppingTurnEndSeq = stoppingSeq ?? -1;
           state.lastStoppingTurnStartSeq = stoppingStartSeq ?? -1;
         }
-        if (stoppingTurn !== undefined) this.queueOutputRecovery(agent, signal, stoppingTurn, events);
+        if (!Number.isInteger(stoppingStartSeq) && stoppingTurn !== undefined) {
+          this.queueOutputRecovery(agent, signal, stoppingTurn, events);
+        }
       } finally {
         endMaintenanceStatus(observation, outcome, maintenanceAbort.signal);
         this.unpinLiveAgent(state);
@@ -1803,6 +1816,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         source: { kind: sourceKind },
         content: [{ type: "text", text: instructions }],
       }));
+      return true;
     } catch (error) {
       this.ctx.logger?.warn?.(`spine: unable to continue after output limit: ${error?.message ?? String(error)}`);
     }
