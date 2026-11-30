@@ -4,27 +4,9 @@
 
 当前稳定版 [v1.1.15](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.15)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-## 测评实证
+## GLM-5.3 Flash 测评
 
 GLM-5.3 Flash 固定 20 题共 391 个评分项。Live 单用时，1.1.14 两轮分别取得 387、382 项，1.1.15 两轮分别取得 385、384 项。两版平均都通过 15.5 道整题，取得 384.5 项。1.1.15 的两轮有效任务时间均较长。逐轮缓存和耗时见[1.1.15 测评报告](docs/benchmark-dsh-1.1.15.md)，上下文与 token 原始计数见[结构化数据](docs/benchmark-dsh-1.1.15.json)。
-
-![1.1.15 GLM 固定 20 题，Live、Billion、两者共用的质量、缓存、耗时、上下文和实际压缩](docs/benchmark-dsh-three-way-glm53-1.1.15.png)
-
-此图使用同一轮三方案实测。Billion 单用组未触发压缩，共用组由 Billion 成功压缩两次，Live 切片为零。两种加载顺序另经宿主压缩、解压和旧卡恢复测试。
-
-
-完整数据、原始口径和限制见 [docs/benchmarks.md](docs/benchmarks.md)，结构化数字见 [docs/benchmark-results.json](docs/benchmark-results.json)。
-
-- **1.0.5 失忆对比**：同一真实 DeepSeek 会话，15 道回忆题两边都是 15/15；Live Compact 的日志中段细节两次都是 3/3，原版一次 1/3、一次 3/3。
-- **历史 DSH 长链路**：早期 150 道短题和 20 道 WebUniverse 连续任务都保留了原版／Live Compact 对照表；它们是历史实测，不是 1.1.12 的新验收。
-- **OpenCode 移植参考**：独立项目 [opencode-live-compact](https://github.com/Haoming9527/opencode-live-compact) 把插件移植到 OpenCode，和 OpenCode 自带的 autocompact 做了对照：在 OpenCode 2.2.6 + GPT-6 Luna 上跑 Aider 150 和 Web-Bench React 20，任务分别 150/150、20/20 且最终浏览器测试 59/59；估算费用分别低 14.3% 和 42.1%。这是 OpenCode 项目的结果，用来说明移植后的可复核测评方法，不冒充 DSH 运行结果。
-
-![早期 DSH 两场实测](docs/slide-results.jpg)
-
-![OpenCode Aider / Web-Bench 对照](docs/benchmarks-opencode-2026-11-09.png)
-
-![1.1.12 GLM-5.3 Flash：DSH 原版、DSH Billion 与 Live Compact 三方对照](docs/benchmark-dsh-three-way-glm53-1.1.12-2026-11-17.png)
-
 
 ## 云端和本地怎么用
 
