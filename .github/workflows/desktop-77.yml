@@ -1,7 +1,7 @@
 name: Desktop issue 77 packaged Windows host
 on:
   push:
-    branches: [verify/desktop-77-log-route-76d80cc]
+    branches: [verify/desktop-77-field-probe-v3-76d80cc]
 permissions:
   contents: read
 jobs:
