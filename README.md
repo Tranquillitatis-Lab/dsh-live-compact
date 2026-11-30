@@ -2,22 +2,15 @@
 
 一段对话做久了，读过的日志、跑过的命令和工具输出会越积越多。Live Compact 会在每轮结束时检查，能安全收短的长输出就整理一下。这一步在本机做，无需再请求模型。只替换选中的一段，切点前面的内容保持原样。整理前会备份原文，备份失败就保留原来的内容。
 
-当前稳定版 [v1.1.14](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.14)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+**默认安装 [1.1.14](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.14)**，npm 的 `latest` 指向这个版本。需要 Billion Context 接管新压缩并按需只读恢复旧卡的用户，可显式安装 [1.1.15](#按需安装-1115)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-## 测评实证
+## 1.1.16 候选
 
-完整数据、原始口径和限制见 [docs/benchmarks.md](docs/benchmarks.md)，结构化数字见 [docs/benchmark-results.json](docs/benchmark-results.json)。
+1.1.16 从 1.1.14 的运行时开发，优化轮末续跑和决策日志。候选在同题 GLM 实测与代码审查达标后切换 npm 默认版本。
 
-- **1.0.5 失忆对比**：同一真实 DeepSeek 会话，15 道回忆题两边都是 15/15；Live Compact 的日志中段细节两次都是 3/3，原版一次 1/3、一次 3/3。
-- **历史 DSH 长链路**：早期 150 道短题和 20 道 WebUniverse 连续任务都保留了原版／Live Compact 对照表；它们是历史实测，不是 1.1.12 的新验收。
-- **OpenCode 移植参考**：独立项目 [opencode-live-compact](https://github.com/Haoming9527/opencode-live-compact) 把插件移植到 OpenCode，和 OpenCode 自带的 autocompact 做了对照：在 OpenCode 2.2.6 + GPT-6 Luna 上跑 Aider 150 和 Web-Bench React 20，任务分别 150/150、20/20 且最终浏览器测试 59/59；估算费用分别低 14.3% 和 42.1%。这是 OpenCode 项目的结果，用来说明移植后的可复核测评方法，不冒充 DSH 运行结果。
+## GLM-5.3 Flash 测评
 
-![早期 DSH 两场实测](docs/slide-results.jpg)
-
-![OpenCode Aider / Web-Bench 对照](docs/benchmarks-opencode-2026-11-09.png)
-
-![1.1.12 GLM-5.3 Flash：DSH 原版、DSH Billion 与 Live Compact 三方对照](docs/benchmark-dsh-three-way-glm53-1.1.12-2026-11-17.png)
-
+同一套 GLM‑5.3 Flash 固定 20 题、每版各两轮，Live Compact 单独运行时两版均通过 31/40 道整题、769/782 个评分项。1.1.15 两轮缓存命中率都更低，任务墙钟合计多 32.7%，累计切掉的 token 少 37.0%。实测效率未达到默认升级要求。 [逐轮测评报告](docs/benchmark-dsh-1.1.15.md) · [结构化数据](docs/benchmark-dsh-1.1.15.json)
 
 ## 云端和本地怎么用
 
@@ -45,7 +38,7 @@ dsh plugin --profile web add dsh-live-compact@1.1.14
 想先装到本机看版本：
 
 ```sh
-npm install -g dsh-live-compact
+npm install -g dsh-live-compact@1.1.14
 dsh-live-compact --version
 ```
 
@@ -155,9 +148,10 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 | `SPINE_COOLDOWN_MS` | 0 | 官方压缩后的额外时间窗口；仅正数开启，未设置、空串、非数字、0 或负数均关闭。 |
 | `SPINE_SHADOW_DIR` | `~/.dsh/compaction-spine/shadow` | 备份目录；设了 `DSH_HOME` 时以它替代 `~/.dsh`。 |
 | `SPINE_SHADOW_SINGLE_PROCESS` | 关闭 | 仅 `1` 开启专用目录契约；必须另设专用 `SPINE_SHADOW_DIR`，详见下文。 |
-| `SPINE_SHADOW_MAX_BYTES` | 268435456 | 正数直接作为备份字节上限，优先于 `SPINE_SHADOW_MAX_MB`。 |
-| `SPINE_SHADOW_MAX_MB` | 256 | 未设置正数字节上限时，按 MB 设置备份上限。 |
-| `SPINE_ENGINE` | 自动识别 | 设为 `cloud` 或 `local` 可强制切法，其他值忽略。 |
+| `SPINE_SHADOW_MAX_BYTES` | 268435456 | 未配置 `shadowMaxMb` 时，正数优先于 `SPINE_SHADOW_MAX_MB`。 |
+| `SPINE_SHADOW_MAX_MB` | 256 | 配置和正数字节上限均缺省时，按 MiB 设置备份上限。 |
+| `SPINE_ENGINE` | 自动识别 | 未配置 `engine` 时可用 `cloud` 或 `local` 强制切法。 |
+| `SPINE_MIN_GAIN_RATIO` | 0 | 可启用首刀预计节省量除以预计重写量的门槛；48000 token 起沿用紧急线。 |
 | `SPINE_THUNDER` | 关闭 | 设为 `1` 才走雷霆。端侧不要开。 |
 | `SPINE_THUNDER_MODEL` | `flash` | 设为 `27b` 且前缀超过 8 万时，每次官方压缩都少发。端侧不要设。 |
 | `SPINE_ENGINE_FAIL` | 无 | **仅供测试**：用 `import`、`construct`、`after-super` 注入引擎故障。 |
@@ -166,6 +160,8 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 设置界面中的数值留空或重置会清除显式覆盖。优先级是：**显式配置 > 有效环境变量 > 默认值**；空串、纯空白和非数字环境变量视为未配置，显式 `0` 仍对允许零值的字段有效。未配置字段可显示为空，旁边的说明列出默认值。
 
 插件小切参数在每次轮后维护开始时取得本引擎的一致快照，保存后下一次维护生效，多个引擎互不覆盖。官方大压缩参数沿用宿主的构造时快照，保存后需要重建引擎或会话。宿主支持的 `retainRatio`、`maxTokens`、摘要模型路由、`modelPolicies`、溢出重试等配置继续由宿主校验并保留；`retainRatio` 与 `retainTokens` 互斥。
+
+`engine` 可选 `auto`、`local`、`cloud`，显式 `auto` 按 provider 和地址判定。`shadowMaxMb` 以 MiB 配置备份容量。`minGainRatio` 为 0 时关闭，启用后只判断一次收尾的第一刀。到达 48000 token 时照常切。
 
 接管开关只影响未来加载的预设及 `compaction` 隔离组；直接注册预设和 Include 加载的组也按原位换包。新预设按 **预设引擎显式配置 > 根插件显式配置 > 有效环境变量 > 默认值** 取值；已有预设保留加载时的数值，根设置后续修改需要重新加载预设。原生客户端 slot、资源声明和安装方式沿用现有接口。
 
@@ -198,30 +194,56 @@ dsh plugin --profile web add dsh-live-compact@1.1.14
 想先装到本机看版本：
 
 ```sh
-npm install -g dsh-live-compact
+npm install -g dsh-live-compact@1.1.14
 dsh-live-compact --version
 ```
 
-以下是 1.1.12 的历史镜像。
+也可从[国内镜像](https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.14.tgz)安装 1.1.14。
 
 ```sh
-dsh plugin --profile headless add https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.12.tgz
-dsh plugin --profile web add https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.12.tgz
-npm install -g --force "https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.12.tgz"
+dsh plugin --profile headless add https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.14.tgz
+dsh plugin --profile web add https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.14.tgz
+npm install -g --force "https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.14.tgz"
 dsh-live-compact --version
 ```
 
-需要 DSH `>=0.2.0-rc.2 <0.3.0`。装上后跑长任务，日志里出现 `spine cut …ms` 才算这刀生效。页面：https://download.merkyorlynn.com/live-compact.html
+### 按需安装 1.1.15
 
-DSH-TUI 先不要装。本包已补预设压缩隔离组的接管；TUI 仍需适配 `spine-checkpoint` 的局部卡片显示，两仓联合验收后再开放支持。
+Billion Context 接管新压缩后，1.1.15 支持按需只读恢复 Live Compact 旧卡。 [1.1.15 发布说明](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.15)
+
+```sh
+dsh plugin --profile headless add dsh-live-compact@1.1.15
+dsh plugin --profile web add dsh-live-compact@1.1.15
+```
+
+当前源码兼容 DSH 0.2.x 正式版和 npm 严格匹配的预发布版，包括已实测的 Desktop 0.2.1-rc.3，以及从 0.2.0-rc.2、0.2.2-rc.1、0.2.3-alpha.2 起的对应预发布系列，范围以 `package.json` 为准。装上后跑长任务，日志里的 `spine cut …ms` 表示已提交小切。 [插件页面](https://download.merkyorlynn.com/live-compact.html)
+
+开发者可在源码根目录使用受支持的 Node 和 npm，分别运行 `npm run test:compat41`、`npm run test:compat-rc12` 和 `npm run test:compat42`。每条命令都在独立临时目录按 `test/compat` 下的锁文件安装宿主测试依赖，版本不符会退出失败。4.1 和社区 rc.12 共用 DSH 0.2.2-rc.1 的依赖集合，4.2 使用 DSH 0.2.3-alpha.2。
+
+DSH-TUI 先不要装。TUI 已在 v0.20.0 支持显示 `spine-checkpoint` 局部卡片，但本包目前只接管网页和 Desktop 预设里的压缩，TUI 预设仍走原版压缩；接管和联合验收完成后再开放支持。
 
 被切掉的原文会写到 `~/.dsh/compaction-spine/shadow`。Unix 权限为目录 0700 / 文件 0600；Windows 新建/修正后的备份允许当前用户、SYSTEM、Administrators，历史文件及缓存限制见上面的 ACL 说明。上限 256MB。快满时删最老的备份。卡片里的序号是会话日志的事件号。要在当前会话的备份里找一行，用 `import { searchShadow } from "dsh-live-compact/shadow-search"`。插件自己不会去搜。
 
 `spine-maintenance.jsonl` 在已有 shadow 目录记录轮末维护状态。同一个 `operation` 对应一次尝试，`deferred` 表示补抓未结束，`completed` 的 `cuts` 是该次提交的小切数。宿主拒绝模型压力预算时，配置原因会写入 `spine-decisions.jsonl`。
 
+### 命令行诊断
+
+`stats`、`status`、`report` 和 `search` 都从 `SPINE_SHADOW_DIR` 或 `$DSH_HOME/compaction-spine/shadow` 读取。
+
+```sh
+dsh-live-compact status
+dsh-live-compact report --redact
+dsh-live-compact search 'build failed' --ignore-case --limit 10 --session session-key
+dsh-live-compact search '^ERROR' --regex
+```
+
+`status` 显示最近一轮维护、已提交刀数、延期/取消/跳过原因、引擎与 catalog 状态，以及在诊断日志窗口内记录到的 `ESHADOWACCESS` 数。决策写入失败数来自最近一次成功写入决策或维护日志的进程快照。`report --redact` 输出脱敏的近期日志与统计，散列会话标识、provider、model 和诊断详情。复测请附 `dsh-live-compact report --redact` 输出。
+
+`search` 输出含文件、会话键、行号和截断原文的 JSON 行。省略 `--session` 时检查根及其直接子目录。搜索输出可能含私有原文，公开反馈请使用 `report --redact`。
+
 `dsh-live-compact stats` 的 `saved` 是切完当下少掉的 token，`rewrite` 是同一次收尾实际要重写的尾巴，只记一次。同一步连切不会按刀数把尾巴乘上去。这两个数口径不同，比值不是盈亏。桌面端没有终端，`rg "spine cut"` 只在终端输出里找得到。每个 shadow 根的 `spine-cuts.jsonl` 最多保留 1 MiB 最近的完整逐刀明细，累计计数记录在 `spine-stats.json`。
 
-POSIX 备份目录所在的文件系统须实际强制 0700/0600 权限。插件会读回目录及文件的权限，并在写正文前拒绝权限不符的备份。
+POSIX 备份目录所在的文件系统须支持 0700/0600 权限位并能读回。如果挂载始终返回 0777，插件会以 `ESHADOWACCESS` 拒绝备份，依赖这次备份的小切保留原文。用 `status` 可查看已记录的拒绝和当前目录权限。
 
 改上限：
 
@@ -237,7 +259,7 @@ rm -f ~/.dsh/compaction-spine/shadow/*/*.txt ~/.dsh/compaction-spine/shadow/*.tx
 
 设了 `DSH_HOME` 或 `SPINE_SHADOW_DIR` 时，目录在那边。删不掉旧文件时，这一刀不切，同一次会话只警告一次。
 
-默认目录（包括 `DSH_HOME` 下的目录）和未声明独占的目录，每次仍执行完整轮换扫描，可继续与旧版 writer 共用。仅设置 `SPINE_SHADOW_DIR` 不开启估算。需要减少扫描时，可将它指向一个**专用本地目录**，并另设 `SPINE_SHADOW_SINGLE_PROCESS=1`；即使显式指定默认目录，也不会开启。这个声明要求整个目录只由本进程的这一份插件使用，不能与旧版、不遵守协调协议的 writer、外部修改目录树或正文的程序共用。自定义代码调用底层备份函数时，必须传入同一 `root`，不能把会话子目录当根。无法满足契约时保持默认设置。
+默认目录（包括 `DSH_HOME` 下的目录）和未声明独占的目录，备份轮换继续执行完整扫描。决策日志与正文配额独立，在统计锁下保留最近 1 MiB 的完整记录。仅设置 `SPINE_SHADOW_DIR` 不开启正文估算。需要减少正文扫描时，可将它指向一个**专用本地目录**，并另设 `SPINE_SHADOW_SINGLE_PROCESS=1`；即使显式指定默认目录，也不会开启。这个声明要求整个目录只由本进程的这一份插件使用，不能与旧版、不遵守协调协议的 writer、外部修改目录树或正文的程序共用。自定义代码调用底层备份函数时，必须传入同一 `root`，不能把会话子目录当根。无法满足契约时保持默认设置。
 
 专用根首次完整扫描后，只有目录身份、容量和所有权不变、预计用量严格低于 80%，且完整校准还不到 60 秒时，才省去正文遍历。60 秒到期后，在下一次轮转时重新扫描；没有后台定时清理。快返回和写入都不会延长有效期。时钟异常或回退也改走全扫。扫描不完整或计量不合法时拒绝本次需要容量准入的备份，保留原内容，不用漏算后的数字放行。
 
