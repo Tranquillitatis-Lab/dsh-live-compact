@@ -1505,27 +1505,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   recordDecision(state, record = {}) {
-    const key = state?.key || DEFAULT_KEY;
-    const prefix = `${key}\0`;
-    const session = liveAgentOf(state)?.session;
-    this.reconcileCardRawPaths(state, session);
-    const protectPaths = [];
-    if (state?.lastCardPath) protectPaths.push(state.lastCardPath);
-    for (const rawPath of state?.cardRawPaths || []) {
-      if (!rawPath) continue;
-      protectPaths.push(rawPath, `${rawPath}.meta.json`);
-    }
-    const liveIds = new Set();
-    for (const seq of session?.surface?.nodes || []) {
-      const event = session.eventAt?.(seq);
-      const id = event?.type === "tool/result" ? event.data?.message?.toolCallId : "";
-      if (id) liveIds.add(id);
-    }
-    for (const [rawKey, raw] of this.rawSeen || []) {
-      if (!rawKey.startsWith(prefix) || !raw?.path || !liveIds.has(rawKey.slice(prefix.length))) continue;
-      protectPaths.push(raw.path, `${raw.path}.meta.json`);
-    }
-    return appendDecision(shadowDirectory(), { sid: key, ...record }, { protectPaths });
+    this.reconcileCardRawPaths(state, liveAgentOf(state)?.session);
+    return appendDecision(shadowDirectory(), { sid: state?.key || DEFAULT_KEY, ...record });
   }
 
   reconcileCardRawPaths(state, session) {
