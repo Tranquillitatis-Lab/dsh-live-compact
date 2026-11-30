@@ -2,9 +2,16 @@
 
 一段对话做久了，读过的日志、跑过的命令和工具输出会越积越多。Live Compact 会在每轮结束时检查，能安全收短的长输出就整理一下。这一步在本机做，无需再请求模型。只替换选中的一段，切点前面的内容保持原样。整理前会备份原文，备份失败就保留原来的内容。
 
-当前稳定版 [v1.1.14](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.14)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前稳定版 [v1.1.15](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.15)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 测评实证
+
+GLM-5.3 Flash 固定 20 题共 391 个评分项。Live 单用时，1.1.14 两轮分别取得 387、382 项，1.1.15 两轮分别取得 385、384 项。两版平均都通过 15.5 道整题，取得 384.5 项。1.1.15 的两轮有效任务时间均较长。逐轮缓存和耗时见[1.1.15 测评报告](docs/benchmark-dsh-1.1.15.md)，上下文与 token 原始计数见[结构化数据](docs/benchmark-dsh-1.1.15.json)。
+
+![1.1.15 GLM 固定 20 题，Live、Billion、两者共用的质量、缓存、耗时、上下文和实际压缩](docs/benchmark-dsh-three-way-glm53-1.1.15.png)
+
+此图使用同一轮三方案实测。Billion 单用组未触发压缩，共用组由 Billion 成功压缩两次，Live 切片为零。两种加载顺序另经宿主压缩、解压和旧卡恢复测试。
+
 
 完整数据、原始口径和限制见 [docs/benchmarks.md](docs/benchmarks.md)，结构化数字见 [docs/benchmark-results.json](docs/benchmark-results.json)。
 
@@ -33,13 +40,13 @@
 headless：
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.1.14
+dsh plugin --profile headless add dsh-live-compact@1.1.15
 ```
 
 网页端：
 
 ```sh
-dsh plugin --profile web add dsh-live-compact@1.1.14
+dsh plugin --profile web add dsh-live-compact@1.1.15
 ```
 
 想先装到本机看版本：
@@ -194,8 +201,8 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 从 npm 装。headless 和网页是两个 profile，要各装一次。桌面端是另一个 profile，普通 `dsh plugin --profile desktop` 会被拒绝。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.1.14
-dsh plugin --profile web add dsh-live-compact@1.1.14
+dsh plugin --profile headless add dsh-live-compact@1.1.15
+dsh plugin --profile web add dsh-live-compact@1.1.15
 ```
 
 想先装到本机看版本：
@@ -205,12 +212,12 @@ npm install -g dsh-live-compact
 dsh-live-compact --version
 ```
 
-也可以从镜像装：
+国内镜像保留了[上一稳定版 1.1.14 安装包](https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.14.tgz)。以下命令直接安装 npm 发布的 1.1.15 压缩包。
 
 ```sh
-dsh plugin --profile headless add https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.14.tgz
-dsh plugin --profile web add https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.14.tgz
-npm install -g --force "https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.14.tgz"
+dsh plugin --profile headless add https://registry.npmjs.org/dsh-live-compact/-/dsh-live-compact-1.1.15.tgz
+dsh plugin --profile web add https://registry.npmjs.org/dsh-live-compact/-/dsh-live-compact-1.1.15.tgz
+npm install -g --force "https://registry.npmjs.org/dsh-live-compact/-/dsh-live-compact-1.1.15.tgz"
 dsh-live-compact --version
 ```
 
