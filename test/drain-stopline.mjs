@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -95,6 +96,59 @@ test("decision append keeps complete UTF-8 records within its own budget", () =>
     const lines = log.trimEnd().split("\n").map(JSON.parse);
     assert.deepEqual(lines.map((row) => row.phase), ["second"]);
     assert.equal(lines[0].detail, detail);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("decision logging requires exclusive ownership of its root transaction", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "spine-decision-exclusive-"));
+  const log = join(dir, DECISIONS_NAME);
+  try {
+    const mock = t.mock.method(fs, "linkSync", () => {
+      throw Object.assign(new Error("fixture without hardlink support"), { code: "ENOTSUP" });
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(appendDecision(dir, { phase: "linkless" }), false);
+      assert.equal(existsSync(log), false);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(appendDecision(dir, { phase: "owned-on-shared-root" }), true);
+    const original = readFileSync(log);
+    const lock = join(dir, ".spine-rotation.lock");
+    const dead = JSON.stringify({ v: 1, pid: 99999999, id: "b".repeat(48) }) + "\n";
+    writeFileSync(lock, dead, { mode: 0o600 });
+    assert.equal(appendDecision(dir, { phase: "dead-holder-fence" }), false);
+    assert.deepEqual(readFileSync(log), original);
+    assert.equal(readFileSync(lock, "utf8"), dead);
+    assert.equal(JSON.parse(original).phase, "owned-on-shared-root");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("rotating a full decision log leaves headroom for subsequent appends", () => {
+  const dir = mkdtempSync(join(tmpdir(), "spine-decision-headroom-"));
+  const log = join(dir, DECISIONS_NAME);
+  try {
+    const entry = JSON.stringify({ phase: "saved", detail: "a".repeat(8192) }) + "\n";
+    const limit = 1024 * 1024;
+    const count = Math.floor(limit / Buffer.byteLength(entry));
+    writeFileSync(log, entry.repeat(count), { mode: 0o600 });
+    const detail = "b".repeat(9000);
+    assert.equal(appendDecision(dir, { phase: "first", detail }), true);
+    const afterRotation = fs.statSync(log);
+    assert.ok(afterRotation.size <= 768 * 1024);
+    for (let n = 0; n < 24; ++n) {
+      assert.equal(appendDecision(dir, { phase: "later", detail, n }), true);
+      assert.equal(fs.statSync(log).ino, afterRotation.ino, "appended without another log replacement");
+    }
+    const rows = readFileSync(log, "utf8").trimEnd().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).n, 23);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

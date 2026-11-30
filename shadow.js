@@ -727,6 +727,7 @@ export const DECISIONS_NAME = "spine-decisions.jsonl";
 export const MAINTENANCE_NAME = "spine-maintenance.jsonl";
 const CUTS_LOG_MAX_BYTES = 1024 * 1024;
 const DECISIONS_LOG_MAX_BYTES = 1024 * 1024;
+const DECISIONS_LOG_RETAIN_BYTES = 768 * 1024;
 const MAINTENANCE_LOG_MAX_BYTES = 256 * 1024;
 
 export function appendDecision(dir, record = {}) {
@@ -738,10 +739,15 @@ export function appendDecision(dir, record = {}) {
     // Keep the shared root lock for profiles running different plugin versions.
     // Decision logs have their own retention and cannot rotate backup files.
     return withShadowRoot(dir, () => {
+      // A recovery fence does not exclude other appenders from the same log.
+      if (!rotationScope.guard.owned) return false;
       const root = rotationScope.root;
       tightenShadow(root, "dir");
       verifyRotationScope();
-      return appendBoundedLog(join(root, DECISIONS_NAME), line, DECISIONS_LOG_MAX_BYTES, true);
+      return appendBoundedLog(join(root, DECISIONS_NAME), line, DECISIONS_LOG_MAX_BYTES, {
+        privateFile: true,
+        retainBytes: DECISIONS_LOG_RETAIN_BYTES,
+      });
     }) === true;
   } catch {
     return false;
@@ -916,7 +922,10 @@ function replaceLog(file, observed, retained, incoming, privateFile) {
   }
 }
 
-function appendBoundedLog(file, body, maxBytes, privateFile = false) {
+function appendBoundedLog(file, body, maxBytes, {
+  privateFile = false,
+  retainBytes = maxBytes,
+} = {}) {
   const bytes = Buffer.from(body);
   const incoming = bytes.length <= maxBytes
     ? bytes
@@ -969,7 +978,7 @@ function appendBoundedLog(file, body, maxBytes, privateFile = false) {
       }
       return incoming.length > 0;
     }
-    retained = logSuffix(fd, size, maxBytes - incoming.length);
+    retained = logSuffix(fd, size, Math.max(0, retainBytes - incoming.length));
   } finally {
     closeSync(fd);
   }

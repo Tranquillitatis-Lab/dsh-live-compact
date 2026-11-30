@@ -1249,6 +1249,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   // Per-session state. One engine instance can serve several agents, so nothing
   // here may live on `this` directly or one agent's card/prefix leaks into another.
   sessionState = new Map();
+  recoveryDeferredTurns = new WeakMap();
   // 会话级派生表桶，随会话状态一起建立与释放，不再常驻类级。
   sessionTables = new Map();
   rawSeenOverride = null;
@@ -1576,7 +1577,6 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       lastMaintenanceTurnEndSeq: -1,
       lastStoppingTurnEndSeq: -1,
       lastStoppingTurnStartSeq: -1,
-      recoveryDeferredTurnStartSeq: -1,
       rawCutRetryAttempts: 0,
       lastCardPath: "",
       cardRawPaths: [],
@@ -1611,7 +1611,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       state.lastStoppingTurnStartSeq = -1;
       state.lastStoppingTurnEndSeq = -1;
     }
-    const deferredRecovery = Number.isInteger(activeStartSeq) && state.recoveryDeferredTurnStartSeq === activeStartSeq;
+    const deferredRecovery = Number.isInteger(activeStartSeq) && this.recoveryDeferredTurns?.get(agent.session) === activeStartSeq;
     if (sameStoppingTurn || deferredRecovery) {
       state.lastMaintenanceTurnEndSeq = state.turnEndSeq;
       state.lastStoppingTurnStartSeq = -1;
@@ -1677,12 +1677,12 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const stoppingSeq = stoppingEnd?.seq;
         const stoppingTurn = agent.status === "running" && signal && Number.isSafeInteger(turn)
           ? turn : undefined;
-        if (Number.isInteger(stoppingStartSeq) && state.recoveryDeferredTurnStartSeq === stoppingStartSeq) return;
+        if (Number.isInteger(stoppingStartSeq) && this.recoveryDeferredTurns?.get(agent.session) === stoppingStartSeq) return;
         observation = startMaintenanceStatus(state, turn ?? stoppingEnd?.data?.turn, stoppingSeq);
         if (Number.isInteger(stoppingStartSeq) && stoppingTurn !== undefined &&
             this.queueOutputRecovery(agent, signal, stoppingTurn, events)) {
           // Keep the original input until this request's continuation completes.
-          state.recoveryDeferredTurnStartSeq = stoppingStartSeq;
+          this.recoveryDeferredTurns.set(agent.session, stoppingStartSeq);
           observation.reason = "output-recovery";
           outcome = null;
           return;
