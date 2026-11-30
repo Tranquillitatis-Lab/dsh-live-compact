@@ -1,0 +1,31 @@
+name: Verify linked Windows headless catalog
+on:
+  push:
+    branches: [verify/headless-catalog-76d80cc]
+permissions:
+  contents: read
+jobs:
+  junction:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 76d80cc36d99f89474edd9398f663bad61e3a23c
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.2
+      - name: Run linked-launcher fallback and catalog-priority test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ((git rev-parse HEAD) -ne "76d80cc36d99f89474edd9398f663bad61e3a23c") { throw "Wrong source" }
+          $deps = Join-Path $env:RUNNER_TEMP "dsh-fixture"
+          New-Item -ItemType Directory $deps | Out-Null
+          Copy-Item test/compat/41/package*.json $deps
+          npm ci --prefix $deps --include=dev --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw "Fixture install failed" }
+          New-Item -ItemType Junction -Path node_modules -Target (Join-Path $deps node_modules) | Out-Null
+          node --test --test-name-pattern="linked headless launcher" test/diagnostics.test.mjs
+          exit $LASTEXITCODE
