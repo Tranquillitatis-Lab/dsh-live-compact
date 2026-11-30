@@ -43,6 +43,37 @@ test("pressure diagnostic recognizes a renamed error and limits failed writes to
   }
 });
 
+test("a linked headless launcher can use its installed host catalog", async (t) => {
+  const h = runtime(t);
+  const host = join(h.root, "installed-host");
+  const bin = join(h.root, "bin");
+  const entry = join(host, "lib", "bin.js");
+  const catalog = join(host, "node_modules", "@earendil-works", "pi-ai");
+  fs.mkdirSync(join(host, "lib"), { recursive: true });
+  fs.mkdirSync(catalog, { recursive: true });
+  fs.mkdirSync(bin);
+  writeFileSync(entry, "");
+  writeFileSync(join(catalog, "package.json"), JSON.stringify({
+    type: "module", exports: { "./providers/*": { import: "./*.js" } },
+  }));
+  writeFileSync(join(catalog, "all.js"),
+    'export function builtinProviders() { return [{ id: "linked-host", models: [{ id: "linked-model", baseUrl: "https://fixture.invalid" }] }]; }');
+  const previous = process.argv[1];
+  t.after(() => { process.argv[1] = previous; });
+  if (process.platform === "win32") {
+    fs.symlinkSync(join(host, "lib"), join(bin, "host-lib"), "junction");
+    process.argv[1] = join(bin, "host-lib", "bin.js");
+  } else {
+    fs.symlinkSync(entry, join(bin, "dsh"));
+    process.argv[1] = join(bin, "dsh");
+  }
+  const { engine } = h.engine();
+  await engine.catalogPromise;
+  assert.deepEqual(engine.catalogCache, [{
+    id: "linked-host", baseURL: "", models: [{ id: "linked-model", baseURL: "https://fixture.invalid" }],
+  }]);
+});
+
 test("unavailable catalog is logged once, with timed and per-session retry limits", async (t) => {
   const h = runtime(t);
   let probes = 0;

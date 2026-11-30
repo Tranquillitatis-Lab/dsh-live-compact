@@ -13,7 +13,7 @@
  * Above 650000, small cuts stop for the host gate.
  */
 import { randomBytes, randomUUID } from "node:crypto";
-import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { setImmediate as scheduleImmediate } from "node:timers";
 import { Worker } from "node:worker_threads";
@@ -254,6 +254,10 @@ async function loadPiAiCatalog() {
   for (const filename of [process.argv[1], process.execPath, desktopRuntimeManifest()]) {
     if (!filename) continue;
     try { anchors.push(pathToFileURL(filename).href); } catch (error) { catalogError(errors, "anchor", error); }
+  }
+  // npm can launch DSH through a bin symlink outside the host's dependency tree.
+  if (process.argv[1]) {
+    try { anchors.push(pathToFileURL(realpathSync(process.argv[1])).href); } catch {}
   }
   for (const anchor of new Set(anchors)) {
     for (const root of catalogPackageRoots(anchor)) {
