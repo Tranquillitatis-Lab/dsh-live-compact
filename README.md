@@ -2,11 +2,11 @@
 
 一段对话做久了，读过的日志、跑过的命令和工具输出会越积越多。Live Compact 会在每轮结束时检查，能安全收短的长输出就整理一下。这一步在本机做，无需再请求模型。只替换选中的一段，切点前面的内容保持原样。整理前会备份原文，备份失败就保留原来的内容。
 
-当前稳定版 [v1.1.15](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.15)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+**默认安装 [1.1.14](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.14)**，npm 的 `latest` 指向这个版本。需要 Billion Context 接管新压缩并按需只读恢复旧卡的用户，可显式安装 [1.1.15](#按需安装-1115)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## GLM-5.3 Flash 测评
 
-GLM-5.3 Flash 固定 20 题共 391 个评分项。Live 单用时，1.1.14 两轮分别取得 387、382 项，1.1.15 两轮分别取得 385、384 项。两版平均都通过 15.5 道整题，取得 384.5 项。1.1.15 的两轮有效任务时间均较长。逐轮缓存和耗时见[1.1.15 测评报告](docs/benchmark-dsh-1.1.15.md)，上下文与 token 原始计数见[结构化数据](docs/benchmark-dsh-1.1.15.json)。
+同一套 GLM‑5.3 Flash 固定 20 题、每版各两轮，Live Compact 单独运行时两版均通过 31/40 道整题、769/782 个评分项。1.1.15 两轮缓存命中率都更低，任务墙钟合计多 32.7%，累计切掉的 token 少 37.0%。实测效率未达到默认升级要求。 [逐轮测评报告](docs/benchmark-dsh-1.1.15.md) · [结构化数据](docs/benchmark-dsh-1.1.15.json)
 
 ## 云端和本地怎么用
 
@@ -22,19 +22,19 @@ GLM-5.3 Flash 固定 20 题共 391 个评分项。Live 单用时，1.1.14 两轮
 headless：
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.1.15
+dsh plugin --profile headless add dsh-live-compact@1.1.14
 ```
 
 网页端：
 
 ```sh
-dsh plugin --profile web add dsh-live-compact@1.1.15
+dsh plugin --profile web add dsh-live-compact@1.1.14
 ```
 
 想先装到本机看版本：
 
 ```sh
-npm install -g dsh-live-compact
+npm install -g dsh-live-compact@1.1.14
 dsh-live-compact --version
 ```
 
@@ -183,27 +183,36 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 从 npm 装。headless 和网页是两个 profile，要各装一次。桌面端是另一个 profile，普通 `dsh plugin --profile desktop` 会被拒绝。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.1.15
-dsh plugin --profile web add dsh-live-compact@1.1.15
+dsh plugin --profile headless add dsh-live-compact@1.1.14
+dsh plugin --profile web add dsh-live-compact@1.1.14
 ```
 
 想先装到本机看版本：
 
 ```sh
-npm install -g dsh-live-compact
+npm install -g dsh-live-compact@1.1.14
 dsh-live-compact --version
 ```
 
-国内镜像保留了[上一稳定版 1.1.14 安装包](https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.14.tgz)。以下命令直接安装 npm 发布的 1.1.15 压缩包。
+也可从[国内镜像](https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.14.tgz)安装 1.1.14。
 
 ```sh
-dsh plugin --profile headless add https://registry.npmjs.org/dsh-live-compact/-/dsh-live-compact-1.1.15.tgz
-dsh plugin --profile web add https://registry.npmjs.org/dsh-live-compact/-/dsh-live-compact-1.1.15.tgz
-npm install -g --force "https://registry.npmjs.org/dsh-live-compact/-/dsh-live-compact-1.1.15.tgz"
+dsh plugin --profile headless add https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.14.tgz
+dsh plugin --profile web add https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.14.tgz
+npm install -g --force "https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.14.tgz"
 dsh-live-compact --version
 ```
 
-支持 DSH 0.2.x 正式版和 npm 严格匹配的预发布版，包括已实测的 Desktop 0.2.1-rc.3，以及从 0.2.0-rc.2、0.2.2-rc.1、0.2.3-alpha.2 起的对应预发布系列，范围以 `package.json` 为准。装上后跑长任务，日志里的 `spine cut …ms` 表示已提交小切。 [插件页面](https://download.merkyorlynn.com/live-compact.html)
+### 按需安装 1.1.15
+
+Billion Context 接管新压缩后，1.1.15 支持按需只读恢复 Live Compact 旧卡。 [1.1.15 发布说明](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.15)
+
+```sh
+dsh plugin --profile headless add dsh-live-compact@1.1.15
+dsh plugin --profile web add dsh-live-compact@1.1.15
+```
+
+当前源码兼容 DSH 0.2.x 正式版和 npm 严格匹配的预发布版，包括已实测的 Desktop 0.2.1-rc.3，以及从 0.2.0-rc.2、0.2.2-rc.1、0.2.3-alpha.2 起的对应预发布系列，范围以 `package.json` 为准。装上后跑长任务，日志里的 `spine cut …ms` 表示已提交小切。 [插件页面](https://download.merkyorlynn.com/live-compact.html)
 
 开发者可在源码根目录使用受支持的 Node 和 npm，分别运行 `npm run test:compat41`、`npm run test:compat-rc12` 和 `npm run test:compat42`。每条命令都在独立临时目录按 `test/compat` 下的锁文件安装宿主测试依赖，版本不符会退出失败。4.1 和社区 rc.12 共用 DSH 0.2.2-rc.1 的依赖集合，4.2 使用 DSH 0.2.3-alpha.2。
 
