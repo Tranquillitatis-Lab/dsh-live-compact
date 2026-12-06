@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { cutCrossesNewerCheckpoint, selectCutIndexes } from "../plan.js";
-import { appendDecision, DECISIONS_NAME, drainRewrite, flushDrainStats, getRotationScanCount, isPluginShadowName, readCutStats } from "../shadow.js";
+import { appendDecision, DECISIONS_NAME, drainRewrite, flushDrainStats, isPluginShadowName, readCutStats } from "../shadow.js";
 
 const user = (tokens = 100) => ({ type: "user", tokens, checkpoint: false, balancedAfter: true, balancedBefore: true });
 const round = (tokens, type = "tool") => ({ type, tokens, checkpoint: false, balancedAfter: true, balancedBefore: true });
@@ -80,72 +80,98 @@ test("maintenance decisions append only inside an existing shadow directory", ()
   }
 });
 
-test("decision log retains only complete recent rows at its independent 1 MiB limit", () => {
+test("decision append refuses to exceed the shadow capacity", () => {
   const dir = mkdtempSync(join(tmpdir(), "spine-decision-cap-"));
   const file = join(dir, DECISIONS_NAME);
-  const detail = "终".repeat(70_000);
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  const original = "x".repeat(180);
   try {
-    for (let i = 0; i < 6; i++) assert.equal(appendDecision(dir, { phase: "cap", i, detail }), true);
-    const info = statSync(file);
-    assert.ok(info.size <= 1024 * 1024);
-    if (process.platform !== "win32") assert.equal(info.mode & 0o777, 0o600);
-    const rows = readFileSync(file, "utf8").trimEnd().split("\n").map(JSON.parse);
-    assert.deepEqual(rows.map((row) => row.i), [2, 3, 4, 5]);
-    assert.ok(rows.every((row) => row.detail === detail));
+    process.env.SPINE_SHADOW_MAX_BYTES = "200";
+    writeFileSync(file, original);
+    assert.equal(appendDecision(dir, { phase: "over-cap" }), false);
+    assert.equal(readFileSync(file, "utf8"), original);
   } finally {
+    if (previous === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previous;
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-for (const [type, filename] of [["raw", "raw-0123456789abcdef.txt"], ["card", "cut-1-12345678.txt"]]) {
-  test(`decision append never deletes ${type} files when the body quota is full`, () => {
-    const dir = mkdtempSync(join(tmpdir(), "spine-decision-body-protect-"));
-    const file = join(dir, filename);
-    const previous = process.env.SPINE_SHADOW_MAX_BYTES;
-    try {
-      process.env.SPINE_SHADOW_MAX_BYTES = "200";
-      const body = "r".repeat(201);
-      writeFileSync(file, body);
-      assert.equal(appendDecision(dir, { phase: `keep-${type}` }), true);
-      assert.equal(existsSync(file), true);
-      assert.equal(readFileSync(file, "utf8"), body);
-    } finally {
-      if (previous === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
-      else process.env.SPINE_SHADOW_MAX_BYTES = previous;
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-}
-
-test("shared decision appends never scan the body capacity", () => {
-  const root = mkdtempSync(join(tmpdir(), "spine-decision-shared-cap-"));
-  const sibling = join(root, "sibling");
+test("decision capacity rotation protects active raw backups", () => {
+  const dir = mkdtempSync(join(tmpdir(), "spine-decision-raw-protect-"));
+  const decision = join(dir, DECISIONS_NAME);
+  const raw = join(dir, "raw-0123456789abcdef.txt");
   const previous = process.env.SPINE_SHADOW_MAX_BYTES;
   try {
-    mkdirSync(sibling);
-    writeFileSync(join(sibling, "owner"), String(process.pid));
-    process.env.SPINE_SHADOW_MAX_BYTES = "256";
-    const scans = getRotationScanCount();
-    assert.equal(appendDecision(root, { sid: "first", phase: "before-sibling" }), true);
-    const body = join(sibling, "raw-0123456789abcdef.txt");
-    writeFileSync(body, "r".repeat(400));
-    assert.equal(appendDecision(root, { sid: "first", phase: "after-sibling" }), true);
-    assert.equal(getRotationScanCount(), scans);
-    assert.equal(readFileSync(body, "utf8"), "r".repeat(400));
+    process.env.SPINE_SHADOW_MAX_BYTES = "200";
+    writeFileSync(decision, "d".repeat(100));
+    writeFileSync(raw, "r".repeat(100));
+    assert.equal(appendDecision(dir, { phase: "protect-raw" }, { protectPaths: [raw] }), false);
+    assert.equal(existsSync(raw), true);
+    assert.equal(readFileSync(raw, "utf8"), "r".repeat(100));
   } finally {
     if (previous === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
     else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("decision capacity rotation protects the committed card backup", () => {
+  const dir = mkdtempSync(join(tmpdir(), "spine-decision-card-protect-"));
+  const decision = join(dir, DECISIONS_NAME);
+  const card = join(dir, "cut-1-12345678.txt");
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  try {
+    process.env.SPINE_SHADOW_MAX_BYTES = "200";
+    writeFileSync(decision, "d".repeat(100));
+    writeFileSync(card, "c".repeat(100));
+    assert.equal(appendDecision(dir, { phase: "protect-card" }, { protectPaths: [card] }), false);
+    assert.equal(existsSync(card), true);
+    assert.equal(readFileSync(card, "utf8"), "c".repeat(100));
+  } finally {
+    if (previous === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("shared decision capacity remeasures a sibling session write", () => {
+  const root = mkdtempSync(join(tmpdir(), "spine-decision-shared-cap-"));
+  const first = join(root, "first");
+  const sibling = join(root, "sibling");
+  const previousDir = process.env.SPINE_SHADOW_DIR;
+  const previousSingle = process.env.SPINE_SHADOW_SINGLE_PROCESS;
+  const previousCap = process.env.SPINE_SHADOW_MAX_BYTES;
+  try {
+    mkdirSync(first, { recursive: true });
+    mkdirSync(sibling, { recursive: true });
+    writeFileSync(join(sibling, "owner"), String(process.pid));
+    process.env.SPINE_SHADOW_DIR = root;
+    delete process.env.SPINE_SHADOW_SINGLE_PROCESS;
+    process.env.SPINE_SHADOW_MAX_BYTES = "256";
+    assert.equal(appendDecision(root, { sid: "first", phase: "before-sibling" }), true);
+    // The sibling directory already exists, so this write does not change the
+    // root mtime. Shared/default roots must still remeasure its bytes.
+    writeFileSync(join(sibling, "raw-0123456789abcdef.txt"), "r".repeat(200));
+    assert.equal(appendDecision(root, { sid: "first", phase: "after-sibling" }), false);
+  } finally {
+    if (previousDir === undefined) delete process.env.SPINE_SHADOW_DIR;
+    else process.env.SPINE_SHADOW_DIR = previousDir;
+    if (previousSingle === undefined) delete process.env.SPINE_SHADOW_SINGLE_PROCESS;
+    else process.env.SPINE_SHADOW_SINGLE_PROCESS = previousSingle;
+    if (previousCap === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previousCap;
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("stats recovers a dead-PID lock and decision logs are outside body quota", () => {
+test("stats recovers a dead-PID lock and decision logs are rotatable plugin entries", () => {
   const dir = mkdtempSync(join(tmpdir(), "spine-stats-lock-"));
   try {
     writeFileSync(join(dir, "spine-stats.lock"), "99999999");
     flushDrainStats(dir, [{ kind: "cut", saved: 4200, afterPrefix: 10000 }], { sid: "s1", drain: true });
     assert.equal(readCutStats(dir).cuts, 1);
-    assert.equal(isPluginShadowName(DECISIONS_NAME), false);
+    assert.equal(isPluginShadowName(DECISIONS_NAME), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -166,15 +192,13 @@ test("stats recovers a stale empty legacy lock", () => {
   }
 });
 
-test("decision append uses the stats lock and verifies the log descriptor", () => {
+test("decision append is coordinated with the shadow root transaction", () => {
   const source = readFileSync(new URL("../shadow.js", import.meta.url), "utf8");
   const body = source.slice(source.indexOf("export function appendDecision"), source.indexOf("export function readCutStats"));
-  const bounded = source.slice(source.indexOf("function appendBoundedLog"), source.indexOf("export function appendMaintenanceStatus"));
-  assert.match(body, /withCutStatsLock\(dir/);
-  assert.match(body, /appendBoundedLog\(/);
-  assert.doesNotMatch(body, /withShadowRoot|rotateShadowLocked/);
-  assert.match(bounded, /O_NOFOLLOW/);
-  assert.match(bounded, /fstatSync\(fd/);
+  assert.match(body, /withShadowRoot\(dir/);
+  assert.match(body, /O_NOFOLLOW/);
+  assert.match(body, /fstatSync\(fd/);
+  assert.match(body, /shadowUsage\.bytes \+=/);
 });
 
 test("decision append rejects symlink and hardlink targets", (t) => {

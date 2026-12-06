@@ -5,9 +5,9 @@
  */
 
 import { realpathSync } from "node:fs";
-import { createRequire } from "node:module";
+import { registerHooks } from "node:module";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const STOCK_ENGINE = "@deepseek-ai/dsh-compaction-basic";
 
@@ -34,33 +34,39 @@ export function desktopRuntimeManifest() {
     ? join(resources, "app.asar", "dsh", "package.json") : undefined;
 }
 
-function loadFromDesktop(name, error) {
-  const manifest = desktopRuntimeManifest();
-  if (!manifest || error?.code !== "ERR_MODULE_NOT_FOUND" ||
-      !String(error.message).startsWith(`Cannot find package '${name}' imported from `)) throw error;
-  // Keep plugins on the same DSH service identities as the Desktop runtime.
-  let entry;
-  let modules;
+function resolveFromDesktop(name, manifest) {
+  const modules = realpathSync(join(dirname(manifest), "node_modules"));
+  const parentURL = pathToFileURL(manifest).href;
+  // Apply the host's ESM export conditions with its runtime as the parent.
+  // The hook is synchronous and scoped to this one resolution.
+  const hook = registerHooks({ resolve(specifier, context, nextResolve) {
+    if (specifier !== name || context.parentURL !== import.meta.url) return nextResolve(specifier, context);
+    return nextResolve(specifier, { ...context, parentURL });
+  } });
+  let resolved;
   try {
-    modules = realpathSync(join(dirname(manifest), "node_modules"));
-    entry = createRequire(manifest).resolve(name);
-  } catch {
-    throw error;
+    resolved = import.meta.resolve(name);
+  } finally {
+    hook.deregister();
   }
+  const entry = realpathSync(fileURLToPath(resolved));
   const path = relative(modules, entry);
-  if (!path || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) throw error;
-  return import(pathToFileURL(entry).href);
+  if (!path || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) {
+    throw new Error(`Desktop dependency resolves outside the bundled DSH runtime: ${name}`);
+  }
+  return resolved;
 }
 
-export const loadBase = () => import("@deepseek-ai/dsh-compaction-basic")
-  .catch((error) => loadFromDesktop(STOCK_ENGINE, error));
+async function loadHostDependency(name, loadProfileDependency) {
+  const manifest = desktopRuntimeManifest();
+  return manifest ? import(resolveFromDesktop(name, manifest)) : loadProfileDependency();
+}
 
-export const loadCompaction = () => import("@deepseek-ai/dsh-compaction")
-  .catch((error) => loadFromDesktop("@deepseek-ai/dsh-compaction", error));
+export const loadBase = () => loadHostDependency(STOCK_ENGINE, () => import("@deepseek-ai/dsh-compaction-basic"));
 
-export const loadLlm = () => import("@deepseek-ai/dsh-llm")
-  .catch((error) => loadFromDesktop("@deepseek-ai/dsh-llm", error));
+export const loadCompaction = () => loadHostDependency("@deepseek-ai/dsh-compaction", () => import("@deepseek-ai/dsh-compaction"));
+
+export const loadLlm = () => loadHostDependency("@deepseek-ai/dsh-llm", () => import("@deepseek-ai/dsh-llm"));
 
 // 官方设置界面读的是 schemastery schema，构造器同样从这里取。
-export const loadSchema = () => import("@deepseek-ai/schemastery")
-  .catch((error) => loadFromDesktop("@deepseek-ai/schemastery", error));
+export const loadSchema = () => loadHostDependency("@deepseek-ai/schemastery", () => import("@deepseek-ai/schemastery"));

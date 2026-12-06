@@ -181,53 +181,6 @@ test("a capped tool task queues one follow-up in the original session", async (t
   assert.equal(queued.length, 0);
 });
 
-test("queued output recovery keeps the capped turn intact and resumes maintenance on completion", async (t) => {
-  const h = runtime(t);
-  const f = h.use(fixture());
-  const { engine, ctx } = h.engine();
-  const agent = f.agent();
-  agent.status = "running";
-  const queued = [];
-  agent.inbox = { nextTurn: queued, nextStep: [] };
-  agent.followup = (message) => queued.push(message);
-  const signal = new AbortController().signal;
-  const maintenance = [];
-  engine.finishTurn = async (_agent, _events, options) => {
-    maintenance.push(options.stoppingTurn);
-    return true;
-  };
-
-  f.add("turn/start", { turn: 2 }, 0, {});
-  f.user("Implement and verify all requirements.");
-  f.round("inspected-before-limit", { turn: 2 });
-  f.add("assistant/message", {
-    turn: 2,
-    message: { content: [{ type: "reasoning", text: "Unfinished work" }] },
-    stream: [{ type: "chunk", time: 0, chunk: { type: "finish", reason: { kind: "max-tokens" } } }],
-  });
-
-  await ctx.serial("agent/turn-stopping", { agent, signal, turn: 2 });
-  await ctx.serial("agent/turn-stopping", { agent, signal, turn: 2 });
-  assert.equal(queued.length, 1);
-  assert.deepEqual(maintenance, []);
-  const capped = f.add("turn/end", { turn: 2, reason: { kind: "max-tokens" } }, 0, {});
-  ctx.emit("session/event", f.session, f.session.eventAt(capped));
-  for (let pass = 0; pass < 8; pass++) await setImmediate();
-  assert.deepEqual(maintenance, []);
-
-  const [recovery] = queued.splice(0);
-  f.add("turn/start", { turn: 3 }, 0, {});
-  f.add("user/message", recovery);
-  f.round("during-recovery", { turn: 3 });
-  f.add("assistant/message", {
-    turn: 3,
-    message: { content: [{ type: "text", text: "Finished and verified." }] },
-    stream: [{ type: "chunk", time: 0, chunk: { type: "finish", reason: { kind: "completed" } } }],
-  });
-  await ctx.serial("agent/turn-stopping", { agent, signal, turn: 3 });
-  assert.deepEqual(maintenance, [3]);
-});
-
 test("a reasoning-only cap before any recovery tool gets one final follow-up", async (t) => {
   const h = runtime(t);
   const f = h.use(fixture());

@@ -16,16 +16,16 @@ export const PRESET_ENGINE_CONFIG = Object.freeze(engineConfig());
  * exposes every live fiber through `ctx.registry.values()`; a package on disk
  * or a failed/unloading fiber is not an active compressor.
  */
-export function activeCompactionPeers(ctx, { includeManual = true } = {}) {
+export function activeCompactionPeers(ctx) {
   const peers = [];
-  if (includeManual && process.env.SPINE_STAND_DOWN === "1") peers.push("SPINE_STAND_DOWN");
+  if (process.env.SPINE_STAND_DOWN === "1") peers.push("SPINE_STAND_DOWN");
   const registry = contextProperty(ctx, "registry");
   if (!registry || typeof registry.values !== "function") return peers;
   try {
     for (const runtime of registry.values()) {
       const name = runtime?.name;
       if (!COMPETING_COMPRESSORS.has(name)) continue;
-      const active = [...(runtime?.fibers || [])].some((fiber) => COMPETING_FIBER_STATES.has(contextProperty(fiber, "state")));
+      const active = [...(runtime?.fibers || [])].some((fiber) => COMPETING_FIBER_STATES.has(fiber?.state));
       if (active && !peers.includes(name)) peers.push(name);
     }
   } catch {
@@ -89,7 +89,7 @@ function takeoverSelected(config, entry, selector) {
     entry?.id,
     entry?.presetId,
     ...(Array.isArray(entry?.presetIds) ? entry.presetIds : []),
-    contextProperty(entry, "options")?.id,
+    entry?.options?.id,
   ].filter((id) => typeof id === "string");
   return ids.some((id) => selector.includes(id));
 }
@@ -101,26 +101,29 @@ function outerPresetIds(fiber) {
   const push = (value) => {
     if (value && (typeof value === "object" || typeof value === "function") && !seen.has(value)) queue.push(value);
   };
-  push(contextProperty(fiber, "parent"));
-  push(contextProperty(contextProperty(fiber, "fiber"), "parent"));
+  try { push(fiber?.parent); } catch {}
+  try { push(fiber?.fiber?.parent); } catch {}
   while (queue.length) {
     const current = queue.shift();
     if (seen.has(current)) continue;
     seen.add(current);
-    const inner = contextProperty(current, "fiber");
-    const parent = contextProperty(current, "parent");
-    const ids = [
-      contextProperty(entryOf(current), "options")?.id,
-      contextProperty(entryOf(inner), "options")?.id,
-      contextProperty(current, "config")?.id,
-      contextProperty(current, "id"),
-    ];
+    let ids = [];
+    try {
+      const entryOptions = contextProperty(contextProperty(current, "entry"), "options");
+      const fiberOptions = contextProperty(entryOf(contextProperty(current, "fiber")), "options");
+      ids = [
+        contextProperty(entryOptions, "id"),
+        contextProperty(fiberOptions, "id"),
+        contextProperty(contextProperty(current, "config"), "id"),
+        contextProperty(current, "id"),
+      ];
+    } catch {}
     const candidate = ids.find((id) => typeof id === "string" && id.length > 0);
     if (candidate && !found.includes(candidate)) found.push(candidate);
-    push(parent);
-    push(inner);
-    push(contextProperty(parent, "fiber"));
-    push(contextProperty(inner, "parent"));
+    try { push(current.parent); } catch {}
+    try { push(current.fiber); } catch {}
+    try { push(current.parent?.fiber); } catch {}
+    try { push(current.fiber?.parent); } catch {}
   }
   return found;
 }
@@ -187,8 +190,7 @@ const installedGates = new WeakMap();
 
 function entryDepth(ctx) {
   let depth = 0;
-  for (let fiber = contextProperty(ctx, "fiber"); contextProperty(fiber, "runtime");
-    fiber = contextProperty(contextProperty(fiber, "parent"), "fiber")) depth++;
+  for (let fiber = contextProperty(ctx, "fiber"); fiber?.runtime; fiber = contextProperty(fiber.parent, "fiber")) depth++;
   return depth;
 }
 
@@ -218,7 +220,7 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
     const selector = enabled();
     if (!selector || (Array.isArray(selector) && selector.length === 0)) return resolved;
     const loadable = packageLoadable();
-    const entry = contextProperty(entryOf(fiber), "options");
+    const entry = entryOf(fiber)?.options;
     const presetIds = outerPresetIds(fiber);
     const selectedEntry = presetIds.length ? { ...entry, presetId: presetIds[0], presetIds } : entry;
     const rewritten = rewritePresetConfig(resolved, loadable, config, selectedEntry, selector);

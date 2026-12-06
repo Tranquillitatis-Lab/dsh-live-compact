@@ -64,7 +64,7 @@ test("committed cards retain raw paths for later decision-log rotation", () => {
   assert.match(source, /for \(const rawPath of state\?\.cardRawPaths \|\| \[\]\)/);
   assert.match(source, /protectPaths\.push\(rawPath, `\$\{rawPath\}\.meta\.json`\)/);
   assert.match(source, /const protectRawPaths = \[\.\.\.new Set\(/);
-  assert.match(source, /state\.cardRawPaths \|\| \[\],/);
+  assert.ok((source.match(/this\.shadowProtection\(state, agent\.session/g) || []).length >= 2);
   assert.match(source, /rawNames/);
   assert.match(source, /reconcileCardRawPaths/);
 });
