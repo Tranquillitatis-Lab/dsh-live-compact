@@ -36,15 +36,16 @@ test("entry lookup returns undefined when no loader entry can be identified", ()
   assert.equal(entryOf(deny({ ctx: deny({}), parent: deny({}) })), undefined);
 });
 
-function writePackage(root, name, source) {
+function writePackage(root, name, source, dual = false) {
   const directory = join(root, "node_modules", "@deepseek-ai", name);
   mkdirSync(directory, { recursive: true });
   writeFileSync(join(directory, "package.json"), JSON.stringify({
     name: `@deepseek-ai/${name}`,
     type: "module",
-    exports: { ".": { default: "./index.js" } },
+    exports: { ".": dual ? { import: "./index.js", require: "./require.cjs" } : { import: "./index.js" } },
   }));
   writeFileSync(join(directory, "index.js"), source);
+  if (dual) writeFileSync(join(directory, "require.cjs"), 'exports.source = "wrong-require-export";');
 }
 
 function desktopFixture(t) {
@@ -57,9 +58,11 @@ function desktopFixture(t) {
   const bundled = join(resources, "app.asar", "dsh");
   mkdirSync(plugin, { recursive: true });
   copyFileSync(new URL("../adapter.js", import.meta.url), adapter);
-  for (const name of ["dsh-compaction-basic", "dsh-compaction", "dsh-llm"]) {
-    writePackage(bundled, name, `export const source = "host:${name}";`);
-  }
+  const names = ["dsh-compaction-basic", "dsh-compaction", "dsh-llm", "schemastery"];
+  for (const name of names) writePackage(bundled, name, `export const source = "host:${name}";`, name !== "dsh-compaction");
+  writeFileSync(join(bundled, "package.json"), "{}");
+  const host = join(bundled, "host.mjs");
+  writeFileSync(host, `export const modules = await Promise.all(${JSON.stringify(names.map(name => "@deepseek-ai/" + name))}.map(name => import(name)));`);
   function probe(source, electron = true) {
     const electronVersion = electron
       ? 'Object.defineProperty(process.versions, "electron", { value: "44.7.0" });'
@@ -68,27 +71,31 @@ function desktopFixture(t) {
       ${electronVersion}
       process.resourcesPath = ${JSON.stringify(resources)};
       const adapter = await import(${JSON.stringify(pathToFileURL(adapter).href)});
+      const host = () => import(${JSON.stringify(pathToFileURL(host).href)});
       process.stdout.write(JSON.stringify(await (async () => { ${source} })()));
     `;
     return JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", script],
       { cwd: root, encoding: "utf8" }));
   }
-  return { profile, probe };
+  return { profile, bundled, probe };
 }
 
 test("Desktop can load the host's ESM packages when the profile has no peers", (t) => {
   const { probe } = desktopFixture(t);
   assert.deepEqual(probe(`
-    const modules = await Promise.all([adapter.loadBase(), adapter.loadCompaction(), adapter.loadLlm()]);
-    return modules.map((module) => module.source);
-  `), ["host:dsh-compaction-basic", "host:dsh-compaction", "host:dsh-llm"]);
+    const modules = await Promise.all([adapter.loadBase(), adapter.loadCompaction(), adapter.loadLlm(), adapter.loadSchema()]);
+    const expected = (await host()).modules;
+    return modules.map((module,index) => module === expected[index] && module.source);
+  `), ["host:dsh-compaction-basic", "host:dsh-compaction", "host:dsh-llm", "host:schemastery"]);
 });
 
-test("Desktop keeps ordinary peer resolution and surfaces missing transitive packages", (t) => {
-  const { profile, probe } = desktopFixture(t);
+test("Desktop retains host identity with profile peers present and surfaces host child errors", (t) => {
+  const { profile, bundled, probe } = desktopFixture(t);
   writePackage(profile, "dsh-llm", 'export const source = "profile";');
-  writePackage(profile, "dsh-compaction", 'import "@deepseek-ai/spine-test-missing-child";');
-  assert.equal(probe("return (await adapter.loadLlm()).source;"), "profile");
+  assert.ok(probe("return (await adapter.loadLlm()) === (await host()).modules[2];"));
+  assert.equal(probe("return (await adapter.loadLlm()).source;", false), "profile");
+  writePackage(profile, "dsh-compaction", 'export const source = "profile";');
+  writePackage(bundled, "dsh-compaction", 'import "@deepseek-ai/spine-test-missing-child";');
   assert.match(probe(`
     try { await adapter.loadCompaction(); } catch (error) { return error.message; }
     return "";

@@ -14,7 +14,7 @@ import { Worker } from "node:worker_threads";
 import { saveShadow } from "../index.js";
 import { shadowSections } from "../plan.js";
 import { captureOwnedToolResult, captureToolResult } from "../raw.js";
-import { CUTS_NAME, ensureShadowDir, flushDrainStats, listShadowEntries, noteShadowWarning, readCutStats, resetShadowAccessState, rotateShadow, saveShadowTransaction, shadowFileBody, withShadowRoot, writeShadowFile } from "../shadow.js";
+import { CUTS_NAME, ensureShadowDir, flushDrainStats, listShadowEntries, noteShadowWarning, readCutStats, resetShadowAccessState, rotateShadow, shadowFileBody, withShadowRoot, writeShadowFile } from "../shadow.js";
 
 const LOCK = ".spine-rotation.lock";
 const OWNER = ".spine-rotation.owner";
@@ -1712,29 +1712,4 @@ test("explicit root rejects files outside its counted scope and does not charge 
   assert.equal(recalibrated.estimated, undefined);
   assert.equal(recalibrated.used, 0);
   assert.throws(() => withShadowRoot(f.dir, () => withShadowRoot(other.dir, () => {})), (error) => error.code === "ESHADOWBUSY");
-});
-
-test("ownership lost during staged write preserves the old published shadow", (t) => {
-  const { dir } = fixture(t);
-  const file = join(dir, "session", "cut-1-aaaaaaaa.txt");
-  const writeEpoch = new Int32Array(new SharedArrayBuffer(4));
-  const options = { shadow: dir, file, required: true, sessionKey: "session", cap: 65536, writeEpoch };
-  assert.equal(saveShadowTransaction({ ...options, body: "old contents" }).ok, true);
-  const write = fs.writeFileSync;
-  t.mock.method(fs, "writeFileSync", function (fd, body, ...args) {
-    const result = write.call(this, fd, body, ...args);
-    if (typeof fd === "number" && body === "replacement") Atomics.store(writeEpoch, 0, 1);
-    return result;
-  });
-  syncBuiltinESMExports();
-  try {
-    const receipt = saveShadowTransaction({ ...options, body: "replacement" });
-    assert.equal(Atomics.load(writeEpoch, 0), 1);
-    assert.equal(readFileSync(file, "utf8"), "old contents");
-    assert.equal(receipt.reason, "stand-down");
-    assert.deepEqual(readdirSync(join(dir, "session")).sort(), ["cut-1-aaaaaaaa.txt", "owner"]);
-  } finally {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  }
 });

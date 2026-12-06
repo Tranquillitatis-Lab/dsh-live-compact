@@ -59,7 +59,7 @@ export function fixture({ totalTokens = 24000, id = `runtime-${++serial}`, sessi
 
 // Real Context + engine + Session; only host I/O, token prices and model transport
 // are fixtures. Provider discovery must never inspect the user's profiles.
-export function runtime(t, { liveSessions = false, modelTransport, toolResultPruner } = {}) {
+export function runtime(t, { liveSessions = false, modelTransport } = {}) {
   const keys = [...Object.values(ENV), "SPINE_SHADOW_DIR", "SPINE_THUNDER", "SPINE_ENGINE_FAIL",
     "SPINE_SHADOW_MAX_BYTES", "SPINE_SHADOW_MAX_MB"];
   const saved = new Map(keys.map((key) => [key, process.env[key]]));
@@ -81,7 +81,7 @@ export function runtime(t, { liveSessions = false, modelTransport, toolResultPru
     ctx.llm = modelTransport
       ? { stream(options) { h.modelCalls++; return modelTransport(options); } }
       : new Proxy({}, { get: () => () => { h.modelCalls++; throw new Error("model calls forbidden"); } });
-    ctx.provide("toolResultPruner", toolResultPruner ?? { pruneSession() { h.pruneCalls++; } });
+    ctx.provide("toolResultPruner", { pruneSession() { h.pruneCalls++; } });
     const engine = new Engine(ctx.isolate("compaction"), { auto: false, ...config });
     engine.engineFor = () => ({ engine: engineKind, source: "fixture" });
     return { engine, ctx };

@@ -1,5 +1,14 @@
 # 版本变更
 
+## 1.1.16
+
+以稳定版 `1.1.14` 运行时为基线，集中修复 **#80**（无 `baseURL` 自有协议 provider 压力排空与恢复加固）和 **#77**（Desktop profile 静默未激活）。
+
+- **#80 无 `baseURL` 路由压力排空与历史闭合轮次收尾**：将紧急 `drain` 与云端/本地引擎分类解耦；达到 `48,000` token 压力线后按默认低水位（`32,000`）或已配置停止线排空，允许在压力下优先选择已闭合且原文完整可恢复的历史工具轮，继续保护当前任务和最近 3 个工具轮；对重复失败的官方压力摘要按实际路由和投影做 `30 s` 退避。
+- **#80 并发备份与恢复安全加固**：全链路保护正在恢复或已引用的可见 raw 备份、sidecar 与旧普通 checkpoint，不被同会话或跨 worker 轮换提前误删；支持 linkless 文件系统的逐写 inode 绑定 `.wxi-*` 标记与共享无锁总线回退、单次描述符只读校验（`O_NOFOLLOW` / `O_NONBLOCK` / `nlink === 1`）、逐段无折叠祖先链快照、worker 退出/强杀自动回收以及引擎销毁时的重试定时器清理。
+- **#77 Desktop profile 静默未激活修复与 Cordis 4.2 兼容**：Electron Desktop 下从内置 `app.asar/dsh/node_modules` 以宿主 ESM 身份解析 `@deepseek-ai/dsh-*` 与 `schemastery`，并补齐 Desktop `pi-ai` provider catalog 解析（支持 `./providers/*` 通配导出）；引擎模块加载失败时立刻向后端日志输出 `spine: 引擎模块加载失败。`；使用 `entryOf` 安全读取 `Symbol.for("cordis.entry")` 兼容 Cordis 4.2，并在旧版 Cordis 异步卸载原版压缩时保留替换后的服务。
+- **验证与实测**：全量 `npm run test:gate` 740/740、真实 worker 池回归 107/107、Cordis 4.1.0 / DSH 0.2.2-rc.1 兼容门禁 740/740、两次真实 DSH CLI loopback 回放、macOS 真实 `DeepSeek Harness.app`（Electron 44.7.0 / DSH 0.2.1-rc.3）Desktop 端到端激活与停用还原均通过；独立只读代码复核 `PASS`（0 P1 / 0 P2）。GLM-5.3 Flash 固定 20 题 / 391 项达到 **16/20** 整题、**387/391** 评分项、**95.53%** 缓存命中、峰值上下文 **84,925**（较 1.1.14 整题 +2、评分项 +3、缓存 +0.37 pp、峰值 -7,928）。
+
 ## 1.1.15
 
 - 单独设置 `SPINE_STAND_DOWN=1` 时继续返回宿主官方摘要。与 Billion Context 同时启用时，Billion 负责新压缩，Live Compact 可以只读恢复既有卡片。

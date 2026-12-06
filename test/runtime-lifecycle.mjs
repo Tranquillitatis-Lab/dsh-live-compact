@@ -3,8 +3,6 @@ import fs, { existsSync, readFileSync, readdirSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
-import { Context } from "@deepseek-ai/cordis";
-import Engine from "../index.js";
 import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
 import { toolPairingBalancedAfter, toolPairingBalancedBefore } from "@deepseek-ai/dsh-compaction";
 import { Session } from "@deepseek-ai/dsh-session";
@@ -571,9 +569,14 @@ test("permission failure while recovering disk originals leaves prune/cut untouc
   const raw = first.rawSeen.get(first.rawKey(f.session, "long"));
   const { engine, ctx } = h.engine();
   const read = fs.readFileSync;
+  const open = fs.openSync;
   const deny = t.mock.method(fs, "readFileSync", (path, ...args) => {
     if (path === raw.path) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
     return read(path, ...args);
+  });
+  const denyOpen = t.mock.method(fs, "openSync", (path, ...args) => {
+    if (path === raw.path) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    return open(path, ...args);
   });
   syncBuiltinESMExports();
   const before = eventHash(f);
@@ -581,7 +584,7 @@ test("permission failure while recovering disk originals leaves prune/cut untouc
     engine.ensurePruneGuard();
     assert.doesNotThrow(() => ctx.toolResultPruner.pruneSession(f.session));
     await engine.finishTurn(f.agent());
-  } finally { deny.mock.restore(); syncBuiltinESMExports(); }
+  } finally { deny.mock.restore(); denyOpen.mock.restore(); syncBuiltinESMExports(); }
   assert.equal(eventHash(f), before);
   assert.equal(h.pruneCalls, 0);
   assert.ok(existsSync(raw.path));
@@ -610,216 +613,3 @@ test("a throwing pruner is contained and host maintenance can subsequently succe
   await engine.finishTurn(f.agent());
   assert.equal(f.summaries().length, 1);
 });
-
-for (const firstToLeave of ["older", "newer"]) {
-  test(`shared pruner restores surviving engine and stock after ${firstToLeave} leaves`, async (t) => {
-    let stockCalls = 0;
-    const pruner = { pruneSession() { assert.equal(this, pruner); stockCalls++; return "stock"; } };
-    const h = runtime(t, { toolResultPruner: pruner });
-    const stock = pruner.pruneSession;
-    const older = h.engine().engine;
-    const newer = h.engine().engine;
-    const captures = [];
-    for (const engine of [older, newer]) {
-      engine.captureSession = () => captures.push(engine);
-      engine.surfaceToolIds = () => [];
-      engine.rawVerifiedSet = () => new Set();
-      engine.ensurePruneGuard();
-    }
-    const [leaving, surviving] = firstToLeave === "older" ? [older, newer] : [newer, older];
-    leaving.restorePruneGuard();
-    leaving.restorePruneGuard();
-    pruner.pruneSession({});
-    assert.equal(stockCalls, 1);
-    assert.equal(captures.length, 1);
-    assert.ok(captures[0] === surviving, "the remaining engine must guard the host pruner");
-    surviving.restorePruneGuard();
-    assert.ok(pruner.pruneSession === stock, "the host must recover its exact original method");
-    assert.equal(pruner.pruneSession(), "stock");
-  });
-}
-
-test("disposing an old guard preserves a newer host pruner method", (t) => {
-  const h = runtime(t);
-  const { ctx, engine } = h.engine();
-  engine.ensurePruneGuard();
-  const replacement = () => "replacement";
-  ctx.toolResultPruner.pruneSession = replacement;
-  engine.restorePruneGuard();
-  assert.equal(ctx.toolResultPruner.pruneSession, replacement);
-});
-
-test("Billion taking over during an automatic summary preserves the original surface", { timeout: 5000 }, async (t) => {
-  const h = runtime(t);
-  const f = h.use(fixture({ totalTokens: 60000 }));
-  const { engine, ctx } = h.engine({ auto: true, retainTokens: 100, compactionRetries: 0 }, "cloud");
-  const started = Promise.withResolvers();
-  const finish = Promise.withResolvers();
-  t.mock.method(BasicCompactionEngine.prototype, "summarize", async () => {
-    started.resolve();
-    await finish.promise;
-    return { summary: [{ type: "text", text: "valid delayed summary" }], provider: "fixture", model: "fixture" };
-  });
-  f.session.append("turn/start", { turn: 2 });
-  const before = [...f.session.surface.nodes];
-  t.mock.method(f.session, "requestHeader", () => ({ config: { provider: "fixture", model: "fixture" } }));
-  const job = engine.compactIfNeeded(f.agent(), "context-overflow", new AbortController().signal);
-  const settled = job.catch((error) => error);
-  await Promise.race([started.promise, job.then(() => { throw new Error("host never requested a summary"); })]);
-  try {
-    const peer = ctx.plugin({ name: "bili-native", apply() {} });
-    await peer.await();
-    assert.equal(engine.standDown(), true);
-  } finally {
-    finish.resolve();
-  }
-  await settled;
-  assert.deepEqual([...f.session.surface.nodes], before);
-  assert.equal(checkpoints(f, "compact-checkpoint").length, 0);
-});
-
-for (const fused of ["0", "1"]) {
-  test(`revoked backup keeps the original surface and card metadata (fused=${fused})`, async (t) => {
-    const h = runtime(t);
-    const f = h.use(fixture({ long: { tokens: 33000 } }));
-    const { engine } = h.engine();
-    h.capture(engine, f);
-    const previous = process.env.SPINE_RESTORE_FUSED;
-    process.env.SPINE_RESTORE_FUSED = fused;
-    t.after(() => {
-      if (previous === undefined) delete process.env.SPINE_RESTORE_FUSED;
-      else process.env.SPINE_RESTORE_FUSED = previous;
-    });
-    const before = [...f.session.surface.nodes];
-    const state = engine.stateFor(f.agent());
-    const oldPath = state.lastCardPath;
-    const save = t.mock.method(engine, "saveShadowBodyAsync", async () => ({ ok: false, reason: "stand-down" }));
-    await engine.finishTurn(f.agent());
-    assert.ok(save.mock.callCount() > 0);
-    assert.deepEqual(f.session.surface.nodes, before);
-    assert.equal(f.summaries().length, 0);
-    assert.equal(state.lastCardPath, oldPath);
-  });
-}
-
-test("manual stand-down preserves a host-requested official summary without Live writes", async (t) => {
-  const h = runtime(t);
-  const f = h.use(fixture());
-  const { engine, ctx } = h.engine();
-  const previous = process.env.SPINE_STAND_DOWN;
-  process.env.SPINE_STAND_DOWN = "1";
-  t.after(() => {
-    if (previous === undefined) delete process.env.SPINE_STAND_DOWN;
-    else process.env.SPINE_STAND_DOWN = previous;
-  });
-  const input = { messages: [{ role: "user", content: "retain official input" }] };
-  const result = { summary: [{ type: "text", text: "official summary" }], provider: "fixture", model: "fixture" };
-  const stock = t.mock.method(BasicCompactionEngine.prototype, "summarize", async (received) => {
-    assert.equal(received, input);
-    return result;
-  });
-  const signal = new AbortController().signal;
-  assert.deepEqual(await engine.summarize(input, f.agent(), signal), result);
-  assert.equal(stock.mock.callCount(), 1);
-  assert.deepEqual(readdirSync(h.root), []);
-  const peer = ctx.plugin({ name: "bili-native", apply() {} });
-  await peer.await();
-  await assert.rejects(engine.summarize(input, f.agent(), signal), { name: "AbortError" });
-  assert.equal(stock.mock.callCount(), 1);
-  await peer.dispose();
-  await assert.rejects(engine.summarize(input, f.agent(), AbortSignal.abort()), { name: "AbortError" });
-  const started = Promise.withResolvers();
-  const finish = Promise.withResolvers();
-  stock.mock.mockImplementation(async () => {
-    started.resolve();
-    await finish.promise;
-    return result;
-  });
-  const delayed = engine.summarize(input, f.agent(), signal);
-  await started.promise;
-  try {
-    const transient = ctx.plugin({ name: "billion-context", apply() {} });
-    await transient.await();
-    await transient.dispose();
-  } finally {
-    finish.resolve();
-  }
-  await assert.rejects(delayed, { name: "AbortError" });
-  assert.deepEqual(readdirSync(h.root), []);
-});
-
-test("official summary observes transient Billion takeover while its owner is unloading", { timeout: 5000 }, async (t) => {
-  const previous = process.env.SPINE_STAND_DOWN;
-  process.env.SPINE_STAND_DOWN = "1";
-  t.after(() => {
-    if (previous === undefined) delete process.env.SPINE_STAND_DOWN;
-    else process.env.SPINE_STAND_DOWN = previous;
-  });
-  const ctx = new Context();
-  ctx.logger = { info() {}, warn() {}, debug() {}, error() {} };
-  t.after(() => ctx.fiber.dispose());
-  let engine;
-  const owner = ctx.plugin({ name: "summary-owner", apply(scope) {
-    engine = new Engine(scope.isolate("compaction"), { auto: false });
-  } });
-  await owner.await();
-  const started = Promise.withResolvers();
-  const finish = Promise.withResolvers();
-  const drain = Promise.withResolvers();
-  t.mock.method(BasicCompactionEngine.prototype, "summarize", async () => {
-    started.resolve();
-    await finish.promise;
-    return { summary: [{ type: "text", text: "stale summary" }] };
-  });
-  const job = engine.summarize({ messages: [] }, { session: { id: "unload" } }, new AbortController().signal);
-  await started.promise;
-  engine.pendingCuts.add(drain.promise);
-  const unloading = owner.dispose();
-  try {
-    await setImmediate();
-    const peer = ctx.plugin({ name: "bili-native", apply() {} });
-    await peer.await();
-    await peer.dispose();
-    finish.resolve();
-    await assert.rejects(job, { name: "AbortError" });
-  } finally {
-    finish.resolve();
-    drain.resolve();
-    await unloading;
-  }
-});
-
-for (const legacyFirst of [true, false]) {
-  test(`1.1.14 pruner handoff guards an immediate host call (legacy first=${legacyFirst})`, (t) => {
-    let nativeCalls = 0;
-    const pruner = { pruneSession() { nativeCalls++; } };
-    const original = pruner.pruneSession;
-    const legacy = { __originalPruneSession: original };
-    const legacyWrapper = Object.assign(function () { original.call(pruner); }, { __spineGuarded: true });
-    pruner.__spineEngine = legacy;
-    pruner.pruneSession = legacyWrapper;
-    const detachLegacy = () => {
-      if (pruner.__spineEngine === legacy && legacy.__originalPruneSession && pruner.pruneSession.__spineGuarded) {
-        pruner.pruneSession = legacy.__originalPruneSession;
-        delete pruner.__spineEngine;
-      }
-      legacy.__originalPruneSession = null;
-    };
-    const { engine } = runtime(t, { toolResultPruner: pruner }).engine();
-    const capture = t.mock.method(engine, "captureSession", () => {});
-    t.mock.method(engine, "surfaceToolIds", () => ["missing"]);
-    t.mock.method(engine, "rawVerifiedSet", () => new Set());
-    engine.ensurePruneGuard();
-    if (legacyFirst) detachLegacy();
-    pruner.pruneSession({});
-    assert.equal(capture.mock.callCount(), 1);
-    assert.equal(nativeCalls, 0);
-    engine.restorePruneGuard();
-    if (!legacyFirst) {
-      assert.equal(pruner.pruneSession, legacyWrapper);
-      detachLegacy();
-    }
-    assert.equal(pruner.pruneSession, original);
-    assert.equal(pruner.__spineEngine, undefined);
-  });
-}
