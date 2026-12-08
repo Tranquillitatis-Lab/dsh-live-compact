@@ -4,7 +4,7 @@
  * Every upstream DSH dependency belongs in this file, including future ones.
  */
 
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -28,10 +28,19 @@ export function entryOf(fiber, ctx = contextProperty(fiber, "ctx")) {
     contextProperty(contextProperty(fiber, "parent"), ENTRY);
 }
 
+function isRegularFile(path) {
+  try { return statSync(path).isFile(); } catch { return false; }
+}
+
 export function desktopRuntimeManifest() {
   const resources = process.versions.electron && process.resourcesPath;
-  return typeof resources === "string" && isAbsolute(resources)
-    ? join(resources, "app.asar", "dsh", "package.json") : undefined;
+  if (typeof resources !== "string" || !isAbsolute(resources)) return undefined;
+  const asar = join(resources, "app.asar");
+  const official = join(asar, "dsh", "package.json");
+  if (isRegularFile(official)) return official;
+  const packaged = join(asar, "package.json");
+  const stockManifest = join(asar, "node_modules", ...STOCK_ENGINE.split("/"), "package.json");
+  return isRegularFile(packaged) && isRegularFile(stockManifest) ? packaged : undefined;
 }
 
 function resolveFromDesktop(name, manifest) {

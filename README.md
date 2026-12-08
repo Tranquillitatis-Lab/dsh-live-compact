@@ -2,7 +2,7 @@
 
 一段对话做久了，读过的日志、跑过的命令和工具输出会越积越多。Live Compact 会在每轮结束时检查，能安全收短的长输出就整理一下。这一步在本机做，无需再请求模型。只替换选中的一段，切点前面的内容保持原样。整理前会备份原文，备份失败就保留原来的内容。
 
-**默认安装 [1.1.16](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.16)**，npm 的 `latest` 指向这个版本。需要 Billion Context 接管新压缩并按需只读恢复旧卡的用户，可显式安装 [1.1.15](#按需安装-1115)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+**默认安装 [1.1.17](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.17)**，npm 的 `latest` 指向这个版本（压缩引擎与 `1.1.16` 逐字节一致，补充兼容 `app.asar` 根 `node_modules` 扁平打包布局 #83 / #77）。需要 Billion Context 接管新压缩并按需只读恢复旧卡的用户，可显式安装 [1.1.15](#按需安装-1115)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 1.1.16 GLM-5.3 Flash 测评
 
@@ -39,19 +39,19 @@
 headless：
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.1.16
+dsh plugin --profile headless add dsh-live-compact@1.1.17
 ```
 
 网页端：
 
 ```sh
-dsh plugin --profile web add dsh-live-compact@1.1.16
+dsh plugin --profile web add dsh-live-compact@1.1.17
 ```
 
 想先装到本机看版本：
 
 ```sh
-npm install -g dsh-live-compact@1.1.16
+npm install -g dsh-live-compact@1.1.17
 dsh-live-compact --version
 ```
 
@@ -197,23 +197,23 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 从 npm 装。headless 和网页是两个 profile，要各装一次。桌面端是另一个 profile，普通 `dsh plugin --profile desktop` 会被拒绝。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.1.16
-dsh plugin --profile web add dsh-live-compact@1.1.16
+dsh plugin --profile headless add dsh-live-compact@1.1.17
+dsh plugin --profile web add dsh-live-compact@1.1.17
 ```
 
 想先装到本机看版本：
 
 ```sh
-npm install -g dsh-live-compact@1.1.16
+npm install -g dsh-live-compact@1.1.17
 dsh-live-compact --version
 ```
 
-也可从[国内镜像](https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.16.tgz)安装 1.1.16。
+也可从[国内镜像](https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.17.tgz)安装 1.1.17。
 
 ```sh
-dsh plugin --profile headless add https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.16.tgz
-dsh plugin --profile web add https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.16.tgz
-npm install -g --force "https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.16.tgz"
+dsh plugin --profile headless add https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.17.tgz
+dsh plugin --profile web add https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.17.tgz
+npm install -g --force "https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.17.tgz"
 dsh-live-compact --version
 ```
 
