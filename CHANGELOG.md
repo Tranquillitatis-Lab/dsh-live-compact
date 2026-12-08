@@ -1,5 +1,10 @@
 # 版本变更
 
+## 1.1.17
+
+- **#83 / #77 Desktop `app.asar` 扁平打包布局兼容**：`adapter.js` 中的 `desktopRuntimeManifest()` 改为按常规文件存在性探测两个宿主依赖锚点——优先使用官方 `DeepSeek Harness` 的 `app.asar/dsh/package.json`（行为与 `1.1.16` 完全一致）；若不存在，仅在 `app.asar/package.json` 与 `app.asar/node_modules/@deepseek-ai/dsh-compaction-basic/package.json` 同时存在时回退到 `app.asar/package.json`（兼容 **DSH NEXT** `dsh-desktop-next` 等将 `@deepseek-ai/dsh-*` 直接装在 `app.asar/node_modules` 的 Electron 打包布局，`pi-ai` provider catalog 解析自动同步生效）；若两者均不存在则返回 `undefined` 干净回退到 `profile/node_modules`，不再抛出误导性的 `ENOENT, dsh\node_modules not found in app.asar`。
+- **说明**：官方桌面端仍为主要实机验证目标；除 `adapter.js` 锚点探测外，压缩引擎与备份恢复运行时与 `1.1.16`（`0b22a73`）逐字节一致，完整三模型 60 题测评数据见 [docs/benchmark-dsh-1.1.16.md](docs/benchmark-dsh-1.1.16.md)。
+
 ## 1.1.16
 
 以稳定版 `1.1.14` 运行时为基线，集中修复 **#80**（无 `baseURL` 自有协议 provider 压力排空与恢复加固）和 **#77**（Desktop profile 静默未激活）。
