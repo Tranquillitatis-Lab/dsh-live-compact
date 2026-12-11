@@ -882,11 +882,10 @@ function balanced(items, start, end) {
   return true;
 }
 
-function findOversizedTool(items, end, stopAt, { pointerMax, crossUser, excludeIndex = -1 }) {
+function findOversizedTool(items, end, stopAt, { pointerMax, crossUser }) {
   for (let index = end; index >= stopAt; index -= 1) {
     if (items[index].checkpoint) break;
     if (!crossUser && isUserBoundary(items[index])) break;
-    if (index === excludeIndex) continue;
     if (items[index].type === "tool" && (items[index].tokens || 0) > pointerMax) {
       return { start: index, end: index, pointerOnly: true, gain: 0 };
     }
@@ -918,7 +917,7 @@ function skipUnbalancedGroup(items, start, stopAt, { crossUser }) {
   return -1;
 }
 
-function selectBalancedSpan(items, initialEnd, stopAt, { crossUser, chunkMin, chunkMax, lastUser = -1 }) {
+function selectBalancedSpan(items, initialEnd, stopAt, { crossUser, chunkMin, chunkMax, pointerMax = chunkMax, lastUser = -1 }) {
   let end = initialEnd;
   let sawUnbalanced = false;
   let sawAboveMax = false;
@@ -931,6 +930,10 @@ function selectBalancedSpan(items, initialEnd, stopAt, { crossUser, chunkMin, ch
     }
     if (alignedEnd !== end) sawUnbalanced = true;
     end = alignedEnd;
+    if (crossUser && (isUserBoundary(items[end]) || items[end].untrustedNotice)) {
+      end -= 1;
+      continue;
+    }
     if (cutCrossesNewerCheckpoint(items, end)) return { span: null, reason: "newer-checkpoint" };
     if ((items[end].tokens || 0) > chunkMax) {
       sawAboveMax = true;
@@ -967,6 +970,17 @@ function selectBalancedSpan(items, initialEnd, stopAt, { crossUser, chunkMin, ch
       if (prevEnd < stopAt || prevEnd >= end) break;
       end = prevEnd;
       continue;
+    }
+    if (raw.start > stopAt) {
+      const blocker = items[raw.start - 1];
+      const blockedByMax = raw.tokens + (blocker.tokens || 0) > chunkMax;
+      const pointerableBlocker = blocker.type === "tool" && (blocker.tokens || 0) > pointerMax;
+      if (blockedByMax && !pointerableBlocker && blocker.balancedBefore === false &&
+          !blocker.checkpoint && (crossUser || !isUserBoundary(blocker))) {
+        sawAboveMax = true;
+        end = raw.start - 1;
+        continue;
+      }
     }
     break;
   }
@@ -1013,17 +1027,21 @@ export function selectCutIndexes(items, {
     if (lastUser >= 0 && end <= lastUser) return skip("before-last-user");
     const localStop = Math.max(lowerBound, floor, lastUser + 1);
     if (end < localStop) return skip("tail-only");
-    if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool") return { start: end, end, pointerOnly: true, gain: 0 };
+    if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool" && items[end].balancedAfter !== false) {
+      return { start: end, end, pointerOnly: true, gain: 0 };
+    }
     const localPointer = findOversizedTool(items, end, localStop, { pointerMax, crossUser: false });
-    const local = selectBalancedSpan(items, end, localStop, { crossUser: false, chunkMin, chunkMax, lastUser });
+    const local = selectBalancedSpan(items, end, localStop, { crossUser: false, chunkMin, chunkMax, pointerMax, lastUser });
     if (local.span) return local.span;
     if (localPointer) return localPointer;
     return skip(local.reason);
   }
   const phaseStop = lastUser >= 0 && end > lastUser ? Math.max(lowerBound, lastUser + 1) : lowerBound;
   const pointer = findOversizedTool(items, end, phaseStop, { pointerMax, crossUser: false });
-  if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool") return { start: end, end, pointerOnly: true, gain: 0 };
-  const phase = selectBalancedSpan(items, end, phaseStop, { crossUser: false, chunkMin, chunkMax, lastUser });
+  if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool" && items[end].balancedAfter !== false) {
+    return { start: end, end, pointerOnly: true, gain: 0 };
+  }
+  const phase = selectBalancedSpan(items, end, phaseStop, { crossUser: false, chunkMin, chunkMax, pointerMax, lastUser });
   // Prefer the newest balanced phase after the latest user boundary, falling
   // back to an oversized tool pointer in that same phase instead of discarding
   // the cut with bare null.
@@ -1045,18 +1063,51 @@ export function selectCutIndexes(items, {
   if (cutCrossesNewerCheckpoint(items, end)) {
     return skip(phase.reason === "below-chunk-min" ? "newer-checkpoint" : phase.reason);
   }
-  if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool") {
+  if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool" && items[end].balancedAfter !== false) {
     return { start: end, end, pointerOnly: true, gain: 0 };
   }
   const extendedPointer = findOversizedTool(items, end, crossUserFloor, {
     pointerMax,
     crossUser: true,
-    excludeIndex: lastUser,
   });
-  const extended = selectBalancedSpan(items, end, crossUserFloor, { crossUser: true, chunkMin, chunkMax, lastUser });
+  const extended = selectBalancedSpan(items, end, crossUserFloor, { crossUser: true, chunkMin, chunkMax, pointerMax, lastUser });
   if (extended.span) return extended.span;
   if (extendedPointer) return extendedPointer;
   return skip(phase.reason !== "below-chunk-min" ? phase.reason : extended.reason);
+}
+
+function formatTokenCount(value) {
+  return String(Math.max(0, Math.round(value))).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+// 可选的切后静态用量快照行（由 SPINE_CARD_USAGE=1 在提交阶段显式启用）。
+// Optional static post-cut usage snapshot line (enabled only via SPINE_CARD_USAGE=1 at commit time).
+const CARD_USAGE_PREFIX = "上下文快照（本刀切后估算，非实时）：";
+
+export function formatCardUsageLine(usage) {
+  const { usedTokens, contextWindow } = usage && typeof usage === "object" ? usage : {};
+  if (typeof usedTokens !== "number" || !Number.isFinite(usedTokens) || usedTokens < 0) return "";
+  if (typeof contextWindow !== "number" || !Number.isFinite(contextWindow) || contextWindow <= 0) return "";
+  const used = Math.max(0, Math.round(usedTokens));
+  const windowTokens = Math.round(contextWindow);
+  if (windowTokens <= 0) return "";
+  const ratio = (used / windowTokens) * 100;
+  if (!Number.isFinite(ratio)) return "";
+  return `${CARD_USAGE_PREFIX}约 ${formatTokenCount(used)} / ${formatTokenCount(windowTokens)} tokens（${ratio.toFixed(1)}%）。`;
+}
+
+export function insertCardUsageLine(text, usage) {
+  if (typeof text !== "string" || !text.startsWith(`${MARK}\n`)) return text;
+  const keptIndex = text.indexOf("\nKept lines:\n");
+  if (keptIndex < 0) return text;
+  const header = text.slice(0, keptIndex);
+  if (header.includes(`\n${CARD_USAGE_PREFIX}`)) return text;
+  const line = formatCardUsageLine(usage);
+  if (!line) return text;
+  const match = /^Matched lines:[^\n]*$/m.exec(header);
+  if (!match) return text;
+  const insertAt = match.index + match[0].length;
+  return `${text.slice(0, insertAt)}\n${line}${text.slice(insertAt)}`;
 }
 
 // pointerOnly 扩到 tool-call 之后，这一段仍不能包含最后一条 user 或 checkpoint。

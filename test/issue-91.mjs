@@ -291,3 +291,120 @@ test("issue 91: decision log includes subReason and maintenance status distingui
   assert.deepEqual({ result: maintRows.at(-2).result, reason: maintRows.at(-2).reason }, { result: "failed", reason: "synthetic-flush-error" });
   assert.deepEqual({ result: maintRows.at(-1).result, reason: maintRows.at(-1).reason }, { result: "deferred", reason: "stand-down" });
 });
+
+test("issue 91 review: crossUser fallback never ends on an older genuine user or untrustedNotice", () => {
+  const u = (tokens = 100) => ({ type: "user", tokens, checkpoint: false, balancedBefore: true, balancedAfter: true, untrustedNotice: true, isGenuineUserBoundary: true });
+  const opts = { engine: "cloud", drain: true, totalTokens: 60000, chunkMax: 32000 };
+
+  const afterIndivisible = [u(), call(1000), res(11000), u(), call(25000), res(10000), u(), call(100), res(200)];
+  assert.deepEqual(selectCutIndexes(afterIndivisible, opts), { start: 1, end: 2, tokens: 12000, gain: 12000 });
+
+  const afterOversizedOther = [u(), call(1000), res(11000), u(), { type: "other", tokens: 40000, checkpoint: false }, u(), call(100), res(200)];
+  assert.deepEqual(selectCutIndexes(afterOversizedOther, opts), { start: 1, end: 2, tokens: 12000, gain: 12000 });
+
+  const afterUnbalancedEnd = [u(), call(1000), res(11000), u(), call(5000), u(), call(100), res(200)];
+  assert.deepEqual(selectCutIndexes(afterUnbalancedEnd, opts), { start: 1, end: 2, tokens: 12000, gain: 12000 });
+});
+
+test("issue 91 review: boundary-aligned chunkMax blocker right before tiny suffix still recovers earlier cut", () => {
+  const items = [user(100), call(1000), res(11000), call(5000), res(31800), call(100), res(200)];
+  assert.deepEqual(
+    selectCutIndexes(items, { engine: "cloud", drain: true, totalTokens: 80000, chunkMax: 32000, pointerMax: 32000 }),
+    { start: 1, end: 2, tokens: 12000, gain: 12000 },
+  );
+  assert.deepEqual(
+    selectCutIndexes(items, { engine: "local", drain: true, totalTokens: 80000, chunkMax: 32000, pointerMax: 32000 }),
+    { start: 1, end: 2, tokens: 12000, gain: 12000 },
+  );
+
+  // When the blocker itself exceeds pointerMax, prefer pointerOnly instead of skipping behind it.
+  const pointerable = [user(100), call(1000), res(11000), call(100), res(40000), call(100), res(200)];
+  assert.deepEqual(
+    selectCutIndexes(pointerable, { engine: "cloud", drain: true, totalTokens: 80000, chunkMax: 32000, pointerMax: 32000 }),
+    { start: 4, end: 4, pointerOnly: true, gain: 0 },
+  );
+});
+
+test("issue 91 review: in-flight abort keeps canonical cancel reason and sanitizes error messages", async (t) => {
+  const h = runtime(t);
+  const f = h.use(fixture({ totalTokens: 60000, long: { tokens: 6000, name: "shell", text: "INFO steady\n".repeat(30) } }));
+  const { engine, ctx } = h.engine({ minTokens: 20000 }, "cloud");
+  ctx.logger = { info() {}, debug() {}, warn() {} };
+  h.capture(engine, f);
+  f.add("turn/end", { turn: 1, reason: { kind: "completed" } }, 0, {});
+
+  // 1) In-flight agentSignal plain-object abort during commitSelectedSpan.
+  const origCommit = engine.commitSelectedSpan.bind(engine);
+  engine.commitSelectedSpan = async (_agent, _chunk, op) => {
+    op.throwIfAborted();
+  };
+  const cancelAgent = {
+    session: f.session,
+    runMaintenance: async (fn) => {
+      const ac = new AbortController();
+      ac.abort({ kind: "user-cancel" });
+      await fn(ac.signal);
+    },
+  };
+  await engine.finishTurn(cancelAgent, f.session.snapshotEvents(), { skipCapture: true });
+
+  // 2) standDown flipping mid-commit records deferred instead of failed.
+  let flip = false;
+  engine.standDown = () => flip;
+  engine.commitSelectedSpan = async () => {
+    flip = true;
+    return false;
+  };
+  await engine.finishTurn(f.agent(), f.session.snapshotEvents(), { skipCapture: true });
+  flip = false;
+  engine.standDown = () => false;
+
+  // 3) Sensitive URL credentials, query params, bearer tokens, and home path are redacted in reason.
+  engine.commitSelectedSpan = async () => {
+    throw new Error(`fetch https://alice:secret@example.com/v1?api_key=xyz failed Bearer tok123 at ${process.env.HOME}/private.txt`);
+  };
+  await engine.finishTurn(f.agent(), f.session.snapshotEvents(), { skipCapture: true });
+  engine.commitSelectedSpan = origCommit;
+
+  // 4) runTurnStoppingMaintenance early abort writes reason "maintenance-aborted".
+  const ac = new AbortController();
+  let entered;
+  const enteredP = new Promise((r) => { entered = r; });
+  let release;
+  const releaseP = new Promise((r) => { release = r; });
+  engine.flushPendingCaptures = () => { entered(); return releaseP; };
+  const stopping = engine.runTurnStoppingMaintenance(f.agent(), ac.signal, 2);
+  await enteredP;
+  ac.abort({ kind: "user-cancel" });
+  release();
+  await stopping;
+
+  const rows = readFileSync(join(h.root, MAINTENANCE_NAME), "utf8")
+    .trim().split("\n").map(JSON.parse).filter((r) => r.result !== "started");
+  assert.deepEqual({ result: rows.at(-4).result, reason: rows.at(-4).reason }, { result: "cancelled", reason: "agent-aborted" });
+  assert.deepEqual({ result: rows.at(-3).result, reason: rows.at(-3).reason }, { result: "deferred", reason: "stand-down" });
+  assert.equal(rows.at(-2).result, "failed");
+  assert.equal(rows.at(-2).reason.includes("secret"), false);
+  assert.equal(rows.at(-2).reason.includes("xyz"), false);
+  assert.equal(rows.at(-2).reason.includes("tok123"), false);
+  assert.equal(rows.at(-2).reason.includes(process.env.HOME), false);
+  assert.equal(rows.at(-2).reason.includes("~/private.txt"), true);
+  assert.deepEqual({ result: rows.at(-1).result, reason: rows.at(-1).reason }, { result: "cancelled", reason: "maintenance-aborted" });
+});
+
+test("issue 91 review: unbalanced oversized items[end] after retreatBefore allows earlier balanced span", () => {
+  const items = [
+    user(100),
+    call(1000),
+    res(12000),
+    call(100),
+    res(40000, false),
+    user(100),
+    call(100),
+    res(200),
+  ];
+  assert.deepEqual(
+    selectCutIndexes(items, { engine: "cloud", drain: true, totalTokens: 80000, chunkMax: 32000, pointerMax: 32000 }),
+    { start: 1, end: 2, tokens: 13000, gain: 13000 },
+  );
+});
