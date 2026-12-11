@@ -79,7 +79,8 @@ function startMaintenanceStatus(state, turn, turnEndSeq) {
   return observation;
 }
 
-const HOME_DIR = homedir();
+let HOME_DIR = "";
+try { HOME_DIR = homedir(); } catch {}
 const cancelledObservations = new WeakSet();
 
 function sanitizeObservationReason(value) {

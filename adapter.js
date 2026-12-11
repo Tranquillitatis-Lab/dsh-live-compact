@@ -107,7 +107,7 @@ function resolveFromDesktop(name, anchor, modulesDir = join(dirname(anchor), "no
 
 function canUseEntryRuntime() {
   return Boolean(process.versions.electron)
-    && !(process.type === "browser" && !process.defaultApp && !process.env.ELECTRON_RUN_AS_NODE);
+    && !(process.type === "browser" && !process.defaultApp);
 }
 
 async function loadHostDependency(name, loadProfileDependency) {
