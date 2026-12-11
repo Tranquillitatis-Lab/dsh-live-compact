@@ -10,6 +10,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const STOCK_ENGINE = "@deepseek-ai/dsh-compaction-basic";
+const HOST_PACKAGE = "@deepseek-ai/dsh";
 
 const ROOT = Symbol.for("cordis.root");
 const ENTRY = Symbol.for("cordis.entry");
@@ -32,6 +33,40 @@ function isRegularFile(path) {
   try { return statSync(path).isFile(); } catch { return false; }
 }
 
+function hasBundledStock(root) {
+  return isRegularFile(join(root, "node_modules", ...STOCK_ENGINE.split("/"), "package.json"));
+}
+
+function endsWithSegment(pathname, suffix) {
+  return process.platform === "win32"
+    ? pathname.toLowerCase().endsWith(suffix.toLowerCase())
+    : pathname.endsWith(suffix);
+}
+
+export function entryRuntimeRoot(entry = process.argv[1]) {
+  if (typeof entry !== "string" || !isAbsolute(entry)) return undefined;
+  let realEntry;
+  try {
+    realEntry = realpathSync(entry);
+  } catch {
+    return undefined;
+  }
+  if (!isRegularFile(realEntry) || !/\.[cm]?js$/i.test(realEntry)) return undefined;
+  let current = dirname(realEntry);
+  const suffix = `${sep}node_modules${sep}${HOST_PACKAGE.split("/").join(sep)}`;
+  for (let depth = 0; depth < 12; depth += 1) {
+    if (endsWithSegment(current, suffix)) {
+      const runtimeRoot = dirname(dirname(dirname(current)));
+      if (!hasBundledStock(runtimeRoot)) return undefined;
+      return { anchor: realEntry, modules: join(runtimeRoot, "node_modules") };
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return undefined;
+}
+
 export function desktopRuntimeManifest() {
   const resources = process.versions.electron && process.resourcesPath;
   if (typeof resources !== "string" || !isAbsolute(resources)) return undefined;
@@ -39,13 +74,17 @@ export function desktopRuntimeManifest() {
   const official = join(asar, "dsh", "package.json");
   if (isRegularFile(official)) return official;
   const packaged = join(asar, "package.json");
-  const stockManifest = join(asar, "node_modules", ...STOCK_ENGINE.split("/"), "package.json");
-  return isRegularFile(packaged) && isRegularFile(stockManifest) ? packaged : undefined;
+  if (isRegularFile(packaged) && hasBundledStock(asar)) return packaged;
+  const unpacked = join(resources, "app");
+  const unpackedOfficial = join(unpacked, "dsh", "package.json");
+  if (isRegularFile(unpackedOfficial) && hasBundledStock(join(unpacked, "dsh"))) return unpackedOfficial;
+  const unpackedFlat = join(unpacked, "package.json");
+  return isRegularFile(unpackedFlat) && hasBundledStock(unpacked) ? unpackedFlat : undefined;
 }
 
-function resolveFromDesktop(name, manifest) {
-  const modules = realpathSync(join(dirname(manifest), "node_modules"));
-  const parentURL = pathToFileURL(manifest).href;
+function resolveFromDesktop(name, anchor, modulesDir = join(dirname(anchor), "node_modules")) {
+  const modules = realpathSync(modulesDir);
+  const parentURL = pathToFileURL(anchor).href;
   // Apply the host's ESM export conditions with its runtime as the parent.
   // The hook is synchronous and scoped to this one resolution.
   const hook = registerHooks({ resolve(specifier, context, nextResolve) {
@@ -66,9 +105,19 @@ function resolveFromDesktop(name, manifest) {
   return resolved;
 }
 
+function canUseEntryRuntime() {
+  return Boolean(process.versions.electron)
+    && !(process.type === "browser" && !process.defaultApp);
+}
+
 async function loadHostDependency(name, loadProfileDependency) {
+  if (canUseEntryRuntime()) {
+    const runtime = entryRuntimeRoot();
+    if (runtime) return import(resolveFromDesktop(name, runtime.anchor, runtime.modules));
+  }
   const manifest = desktopRuntimeManifest();
-  return manifest ? import(resolveFromDesktop(name, manifest)) : loadProfileDependency();
+  if (manifest) return import(resolveFromDesktop(name, manifest));
+  return loadProfileDependency();
 }
 
 export const loadBase = () => loadHostDependency(STOCK_ENGINE, () => import("@deepseek-ai/dsh-compaction-basic"));

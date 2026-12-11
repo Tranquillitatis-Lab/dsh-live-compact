@@ -4,7 +4,7 @@
 
 一段对话做久了，读过的日志、跑过的命令和工具输出会越积越多。Live Compact 会在每轮结束时检查，能安全收短的长输出就整理一下。这一步在本机做，无需再请求模型。只替换选中的一段，切点前面的内容保持原样。整理前会备份原文，备份失败就保留原来的内容。
 
-**默认安装 [1.1.17](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.17)**，npm 的 `latest` 指向这个版本（压缩引擎与 `1.1.16` 逐字节一致，补充兼容 `app.asar` 根 `node_modules` 扁平打包布局 #83 / #77）。需要 Billion Context 接管新压缩并按需只读恢复旧卡的用户，可显式安装 [1.1.15](#按需安装-1115)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+**默认安装 [1.1.18](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.18)**，npm 的 `latest` 指向这个版本（修复 #91 工具对截断卡死与决策/维护可观测性、补齐 #85 Electron 解包与独立运行时锚点、新增默认关闭的 #89 `SPINE_CARD_USAGE=1` 切后用量快照）。需要 Billion Context 接管新压缩并按需只读恢复旧卡的用户，可显式安装 [1.1.15](#按需安装-1115)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 姐妹项目
 
@@ -12,16 +12,16 @@
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 同宿主三模型 60 题实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0`，headless / 网页端 / 桌面端) | `v1.1.17` | 区分云端与本地路由、内置 Windows ACL 与多进程独占旋转锁、提供 `dsh-live-compact stats` 统计与国内镜像 | `dsh plugin --profile headless add dsh-live-compact@1.1.17` | 整题 `49/60`（持平）、Rubric `1,154/1,173`（+13）、总墙钟 `16,527.3 s`（−87.0 s）、58 刀切 `492.7k`（[报告](docs/benchmark-dsh-1.1.17.md)） |
+| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0`，headless / 网页端 / 桌面端) | `v1.1.18` | 区分云端与本地路由、内置 Windows ACL 与多进程独占旋转锁、提供 `dsh-live-compact stats` 统计与国内镜像 | `dsh plugin --profile headless add dsh-live-compact@1.1.18` | GLM-5.3 Flash `14/20` / Rubric `384/391`（+4）、缓存 `94.91%`（[1.1.18 报告](docs/benchmark-dsh-1.1.18.md)）；`1.1.17` 三模型 `49/60` / `1,154/1,173`（[1.1.17 报告](docs/benchmark-dsh-1.1.17.md)） |
 | **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.1.8` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 
 > 注：两仓均为 WebUniverse 固定 20 题 × 3 模型（60 题 / 1,173 项），但 **DSH 采用每题独立会话串行**、**Pi 采用 20 题单臂连续持久化会话**，各自仅与对应原版宿主对照，不跨宿主直接比较绝对通过率。
 
-## 1.1.17 GLM-5.3 Flash 测评
+## 1.1.18 GLM-5.3 Flash 测评
 
-![1.1.17 GLM-5.3 Flash 固定 20 题对照](docs/benchmark-dsh-glm53-1.1.17.png)
+![1.1.18 GLM-5.3 Flash 固定 20 题对照](docs/benchmark-dsh-glm53-1.1.18.png)
 
-同一套 GLM-5.3 Flash 固定 20 题 / 391 项（DSH `0.2.0-rc.2`，`maxTokens: 16384`，串行同口径）。单步延迟与原版对齐（`8.22` vs `8.21 s/步`）下，**1.1.17** 总墙钟 **5,785.8 s**（反超原版快 **-10.2%**、比 `1.1.14` 快 **-3.8%**），总步数 **704**（**-10.3%**），总输出 **483,736**（**-14.2%**），平均上下文 **37,240**（**-17.0%**，峰值 **90,421 / -21.0%**），真实小切 **15 刀 / 切掉 102,523 token**，缓存命中 **94.80%**，插件 20 次维护累计仅 **3.50 s**；与压缩核心逐字节一致的 `1.1.16`（`16/20 · 387/391 · 95.53%`）合并两轮均值达 **15.0/20 整题、384.5/391 评分项（+4.5 vs 原版）、95.19% 加权缓存、均切 111,979 token**。 [1.1.17 测评报告](docs/benchmark-dsh-1.1.17.md) · [结构化数据](docs/benchmark-dsh-1.1.17.json) · [1.1.16 三模型报告](docs/benchmark-dsh-1.1.16.md) · [1.1.15 历史报告](docs/benchmark-dsh-1.1.15.md)
+同一套 GLM-5.3 Flash 固定 20 题 / 391 项（DSH `0.2.0-rc.2`，`maxTokens: 16384`，串行同口径）。**1.1.18**（`d27b1ee`）达成 **`20/20 clean`**，Rubric **`384/391`（98.21%，较原版 +4、较 `1.1.17` +2）**，平均奖励 **`0.98003`**，缓存命中 **`94.91%`（较 `1.1.17` +0.11 pp）**，总步数 **`718`（较原版 −67 / −8.5%）**，平均上下文 **`41,638`（较原版 −7.2%）**，**12 刀**真实本地小切累计切掉 **`105,916` token**（高于 `1.1.17` 的 `102,523`），`21/21` 次轮末维护 `completed` 零异常（累计 `5.46 s`，`0` 次 `unbalanced-tool-pair`；总墙钟 `7,390.9 s` 受上午上游单步延迟 `10.29` vs `8.21 s/步` 影响）。 [1.1.18 测评报告](docs/benchmark-dsh-1.1.18.md) · [结构化数据](docs/benchmark-dsh-1.1.18.json) · [1.1.17 三模型报告](docs/benchmark-dsh-1.1.17.md) · [1.1.16 三模型报告](docs/benchmark-dsh-1.1.16.md) · [1.1.15 历史报告](docs/benchmark-dsh-1.1.15.md)
 
 ## 历史测评实证
 
@@ -52,19 +52,19 @@
 headless：
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.1.17
+dsh plugin --profile headless add dsh-live-compact@1.1.18
 ```
 
 网页端：
 
 ```sh
-dsh plugin --profile web add dsh-live-compact@1.1.17
+dsh plugin --profile web add dsh-live-compact@1.1.18
 ```
 
 想先装到本机看版本：
 
 ```sh
-npm install -g dsh-live-compact@1.1.17
+npm install -g dsh-live-compact@1.1.18
 dsh-live-compact --version
 ```
 
@@ -173,6 +173,7 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 | `SPINE_CHUNK_MAX` | 32000（`RAIL_TOKENS`） | 一刀最多包含的 token 数，也是指针阈值的默认值。 |
 | `SPINE_COOLDOWN_MS` | 0 | 官方压缩后的额外时间窗口；仅正数开启，未设置、空串、非数字、0 或负数均关闭。 |
 | `SPINE_SHADOW_DIR` | `~/.dsh/compaction-spine/shadow` | 备份目录；设了 `DSH_HOME` 时以它替代 `~/.dsh`。 |
+| `SPINE_CARD_USAGE` | 关闭 | **实验项（#89）**：仅 `1` 开启；在普通小切卡片的 `Matched lines:` 后追加一行切后静态上下文用量估算（缺失 `contextWindow` 或触碰尺寸 / 1% `drain` 守门时静默省略）。 |
 | `SPINE_SHADOW_SINGLE_PROCESS` | 关闭 | 仅 `1` 开启专用目录契约；必须另设专用 `SPINE_SHADOW_DIR`，详见下文。 |
 | `SPINE_SHADOW_MAX_BYTES` | 268435456 | 正数直接作为备份字节上限，优先于 `SPINE_SHADOW_MAX_MB`。 |
 | `SPINE_SHADOW_MAX_MB` | 256 | 未设置正数字节上限时，按 MB 设置备份上限。 |
@@ -210,25 +211,18 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 从 npm 装。headless 和网页是两个 profile，要各装一次。桌面端是另一个 profile，普通 `dsh plugin --profile desktop` 会被拒绝。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.1.17
-dsh plugin --profile web add dsh-live-compact@1.1.17
+dsh plugin --profile headless add dsh-live-compact@1.1.18
+dsh plugin --profile web add dsh-live-compact@1.1.18
 ```
 
 想先装到本机看版本：
 
 ```sh
-npm install -g dsh-live-compact@1.1.17
+npm install -g dsh-live-compact@1.1.18
 dsh-live-compact --version
 ```
 
-也可从[国内镜像](https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.17.tgz)安装 1.1.17。
-
-```sh
-dsh plugin --profile headless add https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.17.tgz
-dsh plugin --profile web add https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.17.tgz
-npm install -g --force "https://download.merkyorlynn.com/downloads/plugins/dsh-live-compact-1.1.17.tgz"
-dsh-live-compact --version
-```
+国内镜像下载页见 [download.merkyorlynn.com/live-compact.html](https://download.merkyorlynn.com/live-compact.html)（历史直链如 `1.1.17` 仍保留）。
 
 ### 按需安装 1.1.15
 

@@ -1,5 +1,28 @@
 # 版本变更
 
+## 1.1.18
+
+面向 **#91**（长阶段 `chunkMax` 截断落进工具对中间导致小切永久停摆）的根因修复，同步纳入 **#85**（Electron 解包布局与独立运行时锚点解析）及 **#89**（默认关闭的切后静态用量快照环境变量 `SPINE_CARD_USAGE=1`）。
+
+- **#91 工具配对边界收缩与关联选段修复（`plan.js` / `index.js`）**：
+  - `selectCutIndexes()` 的 `local`、cloud 最新 `phase`、cloud 跨用户 `extended` 三个分支统一通过 `selectBalancedSpan()` 先将右端左对齐到 `balancedAfter !== false`，再将左端右缩到 `balancedBefore !== false` 后重算 `tokens` 与 `gain`（跨用户分支收缩后跳过落在前端的较早 `user` 边界，并阻止 `end` 停留在较早 `user` / `untrustedNotice` 上），不再因 `chunkMax` 截断点落在工具对中间而整刀作废。
+  - 处理单个不可拆多节点 `tool-call` / `tool/result` 工具组联合超过 `chunkMax`（但单节点均未超 `pointerMax`）、恰好卡在工具对边界上的 `chunkMax` 阻塞，以及单个超 `chunkMax` 非工具节点：在不跨越 checkpoint、对应用户边界，且不跳过可 `pointerOnly` 的超大工具的前提下，左移越过不可拆组继续选择最新合法平衡段。
+  - 修复 cloud 最新 `phase` 用未收缩 `gain >= chunkMin` 判定后返回裸 `null`、吞掉同阶段 `pointer` 候选与跨用户 `extended` 回退的问题；`extended` 改传含端点的 `crossUserFloor`（避免 `firstUser` 虚占 `chunkMax` 预算），`local` 与 `extended` 补齐同段 `findOversizedTool()` 兜底；三个 `pointerOnly` 快路径补齐 `balancedAfter !== false` 守卫。
+  - 并行 `tool-call` 下的 `pointerOnly` 右边界闭合：`evaluateCandidate()` 遇到并发多工具调用中较早一条 `tool/result` 超 `pointerMax` 时，除左扩 `pairStart` 外同步右扩 `pairEnd` 至 `toolPairingBalancedAfter` 为 `true`（仍严格受 `maxEnd` / `longSpan` / `roundEnd` / `pointerSpanAllowed`、左端平衡及失败工具拒切约束）。
+- **#91 决策与维护日志可观测性增强（`plan.js` / `index.js`）**：
+  - 通过可选 `diagnostics` 透传 `subReason`（不改变既有返回值与公开导出面），写入 `spine-decisions.jsonl` 的 `cut-skip / no-legal-span` 记录（如 `unbalanced-tool-pair`、`below-chunk-min`、`above-chunk-max`、`newer-checkpoint`、`card-rejected`、`at-checkpoint-floor`、`pointer-tool-error` 等）并追加到 drain 告警日志。
+  - `spine-maintenance.jsonl` 准确区分 `cancelled` / `deferred` / `failed`（非 `disposed` 的 `agentSignal` 中止与 30 s 超时不再误记为 `failed`，进入 `runMaintenance` 或提交中触发 `standDown()` 记为 `deferred`），并为非 `completed` 记录补充脱敏后的 `reason`（移除 URL 凭据/查询串、Bearer/token 与 `$HOME` 前缀，限 200 字符；`completed` 保持无 `reason`）。`maintenanceOperationSignal()` 在正常完成后立即移除 abort 监听器；启动阶段读取 `homedir()` 包裹 `try/catch` 避免无 passwd 容器导入报错。
+- **#85 Electron 解包布局与独立运行时锚点兼容（`adapter.js`）**：
+  - `desktopRuntimeManifest()` 在既有 `app.asar/dsh` 与扁平 `app.asar` 之后，补齐解包目录 `resources/app/dsh` 与扁平 `resources/app` 探测（均要求存在 `dsh-compaction-basic` 清单）。
+  - 在非打包 GUI 主进程的 Electron 运行环境（如 `ELECTRON_RUN_AS_NODE=1`、`utilityProcess.fork`）中，优先从 `process.argv[1]` 指向的常规 JS 文件反查 `@deepseek-ai/dsh` 所在独立运行时目录（沿用 `resolveFromDesktop()` 严格 `realpath` 目录边界 containment 校验），避免外置独立运行时与陈旧内置 `app.asar` 发生模块身份分裂。
+- **#89 可选切后静态用量快照（默认关闭，`plan.js` / `index.js`）**：
+  - 感谢 `@Fuxfantx` 提出方案与边界约定。仅在显式设置 `SPINE_CARD_USAGE=1` 时，于普通小切卡片（`!chunk.pointerOnly`）提交拼装阶段在 `Matched lines:` 紧后插入一行单趟估算快照：`上下文快照（本刀切后估算，非实时）：约 X / Y tokens（Z.Z%）。`（不使用 `Intl.NumberFormat`，避免额外原生内存分配）。
+  - 未启用时输出逐字节不变；`session.requestContext()?.contextWindow` 缺失/非法/抛错时静默省略；若插入后触碰 `framedTokens >= chunk.tokens` 或 `drain` 模式 1% `minimumSaved` 守门，静默回退原卡片而不判失败。
+- **验证与实测（评估冻结提交 `d27b1ee`）**：
+  - 独立只读代码复核 `PASS`（首轮 `0 P0 / 3 P1 / 6 P2` 全部修复并补测试，二轮复核 `0 P0 / 0 P1 / 0 P2`）。
+  - 全量 `npm run test:gate`（DSH `0.2.0-rc.2`）：**7/7** 独立门禁 + `turn-end-bridge` **28/28** + 主套件 **767/767** 通过（含 `test/adapter.test.mjs`、`test/issue-89.mjs`、`test/issue-91.mjs`）；Cordis `4.1` 依赖定向回归 **33/33** 通过；已解包核对 `@deepseek-ai/dsh-*@0.2.3-alpha.4` 核心包协议无破坏性变更。
+  - **GLM-5.3 Flash 固定 20 题 / 391 项实测通过**（DSH `0.2.0-rc.2` 串行同口径）：**`20/20 clean`**、整题 **`14/20`**、Rubric **`384/391`（98.21%，较原版 +4、较 `1.1.17` +2）**、平均奖励 **`0.98003`**、缓存命中 **`94.91%`（较 `1.1.17` +0.11 pp）**、总步数 **`718`（较原版 −8.5%）**、上下文均值 **`41,638`（较原版 −7.2%）**、`12` 刀切掉 **`105,916` token**、`21/21 completed` 零异常（`0` 次 `unbalanced-tool-pair`）。详见 [docs/benchmark-dsh-1.1.18.md](docs/benchmark-dsh-1.1.18.md)（`STEP-5` 与 `HY4 Flash` 复测待单独评审）。
+
 ## 1.1.17
 
 - **#83 / #77 Desktop `app.asar` 扁平打包布局兼容**：`adapter.js` 中的 `desktopRuntimeManifest()` 改为按常规文件存在性探测两个宿主依赖锚点——优先使用官方 `DeepSeek Harness` 的 `app.asar/dsh/package.json`（行为与 `1.1.16` 完全一致）；若不存在，仅在 `app.asar/package.json` 与 `app.asar/node_modules/@deepseek-ai/dsh-compaction-basic/package.json` 同时存在时回退到 `app.asar/package.json`（兼容 **DSH NEXT** `dsh-desktop-next` 等将 `@deepseek-ai/dsh-*` 直接装在 `app.asar/node_modules` 的 Electron 打包布局，`pi-ai` provider catalog 解析自动同步生效）；若两者均不存在则返回 `undefined` 干净回退到 `profile/node_modules`，不再抛出误导性的 `ENOENT, dsh\node_modules not found in app.asar`。

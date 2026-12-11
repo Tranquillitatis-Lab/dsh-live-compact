@@ -57,7 +57,11 @@ function desktopFixture(t, layout = "official") {
   const resources = join(root, "resources");
   const bundled = layout === "flat"
     ? join(resources, "app.asar")
-    : join(resources, "app.asar", "dsh");
+    : layout === "unpacked-official"
+      ? join(resources, "app", "dsh")
+      : layout === "unpacked-flat"
+        ? join(resources, "app")
+        : join(resources, "app.asar", "dsh");
   mkdirSync(plugin, { recursive: true });
   copyFileSync(new URL("../adapter.js", import.meta.url), adapter);
   const names = ["dsh-compaction-basic", "dsh-compaction", "dsh-llm", "schemastery"];
@@ -156,4 +160,89 @@ test("a failed engine import is visible before the loader constructs the shell",
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), "function");
   assert.match(result.stderr, /spine: 引擎模块加载失败。.*engine import refused/);
+});
+
+test("Desktop supports unpacked resources/app layouts when app.asar is absent (#85)", (t) => {
+  for (const layout of ["unpacked-official", "unpacked-flat"]) {
+    const { bundled, profile, probe } = desktopFixture(t, layout);
+    writePackage(profile, "dsh-llm", 'export const source = "profile:wrong";');
+    assert.equal(probe("return adapter.desktopRuntimeManifest();"), join(bundled, "package.json"));
+    assert.deepEqual(probe(`
+      const modules = await Promise.all([adapter.loadBase(), adapter.loadCompaction(), adapter.loadLlm(), adapter.loadSchema()]);
+      const expected = (await host()).modules;
+      return modules.map((module, index) => module === expected[index] && module.source);
+    `), ["host:dsh-compaction-basic", "host:dsh-compaction", "host:dsh-llm", "host:schemastery"]);
+  }
+});
+
+test("Desktop resolves standalone runtime from process.argv[1] when unpacked shell omits dsh/ (#85)", (t) => {
+  const { root, resources, profile } = desktopFixture(t, "empty");
+  mkdirSync(join(resources, "app"), { recursive: true });
+  writeFileSync(join(resources, "app", "package.json"), "{}");
+  const standalone = join(root, "versions", "0.2.2-rc.1");
+  const names = ["dsh-compaction-basic", "dsh-compaction", "dsh-llm", "schemastery"];
+  for (const name of names) writePackage(standalone, name, `export const source = "standalone:${name}";`, name !== "dsh-compaction");
+  const binDir = join(standalone, "node_modules", "@deepseek-ai", "dsh", "lib");
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(join(standalone, "node_modules", "@deepseek-ai", "dsh", "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh", type: "module" }));
+  const bin = join(binDir, "bin.js");
+  const adapter = join(profile, "node_modules", "dsh-live-compact", "adapter.mjs");
+  writePackage(profile, "schemastery", 'export const source = "profile:split";');
+  writeFileSync(bin, `
+    Object.defineProperty(process.versions, "electron", { value: "44.7.0" });
+    process.resourcesPath = ${JSON.stringify(resources)};
+    const hostMods = await Promise.all(${JSON.stringify(names.map((name) => "@deepseek-ai/" + name))}.map((name) => import(name)));
+    const adapter = await import(${JSON.stringify(pathToFileURL(adapter).href)});
+    const loaded = await Promise.all([adapter.loadBase(), adapter.loadCompaction(), adapter.loadLlm(), adapter.loadSchema()]);
+    process.stdout.write(JSON.stringify({
+      manifest: adapter.desktopRuntimeManifest() ?? null,
+      matched: loaded.map((mod, index) => mod === hostMods[index] && mod.source),
+    }));
+  `);
+  const out = JSON.parse(execFileSync(process.execPath, [bin], { cwd: root, encoding: "utf8" }));
+  assert.equal(out.manifest, null);
+  assert.deepEqual(out.matched, [
+    "standalone:dsh-compaction-basic",
+    "standalone:dsh-compaction",
+    "standalone:dsh-llm",
+    "standalone:schemastery",
+  ]);
+});
+
+test("Desktop standalone argv[1] beats stale app.asar and rejects browser-main / non-JS / non-Electron (#85)", (t) => {
+  const { root, resources, profile } = desktopFixture(t, "official");
+  const standalone = join(root, "versions", "0.2.3");
+  const names = ["dsh-compaction-basic", "dsh-compaction", "dsh-llm", "schemastery"];
+  for (const name of names) writePackage(standalone, name, `export const source = "standalone:${name}";`, true);
+  const binDir = join(standalone, "node_modules", "@deepseek-ai", "dsh", "lib");
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(join(standalone, "node_modules", "@deepseek-ai", "dsh", "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh", type: "module" }));
+  const bin = join(binDir, "bin.js");
+  const noteFile = join(binDir, "README.md");
+  writeFileSync(noteFile, "not js");
+  const adapter = join(profile, "node_modules", "dsh-live-compact", "adapter.mjs");
+  writePackage(profile, "dsh-compaction-basic", 'export const source = "profile:node";', true);
+  writeFileSync(bin, `
+    const mode = process.env.TEST_MODE;
+    if (mode !== "node") Object.defineProperty(process.versions, "electron", { value: "44.7.0" });
+    if (mode === "browser-gui") Object.defineProperty(process, "type", { value: "browser" });
+    process.resourcesPath = ${JSON.stringify(resources)};
+    const adapter = await import(${JSON.stringify(pathToFileURL(adapter).href)});
+    process.stdout.write(JSON.stringify({
+      source: (await adapter.loadBase()).source,
+      dirRoot: adapter.entryRuntimeRoot(${JSON.stringify(binDir)}) ?? null,
+      mdRoot: adapter.entryRuntimeRoot(${JSON.stringify(noteFile)}) ?? null,
+    }));
+  `);
+  const run = (mode) => JSON.parse(execFileSync(process.execPath, [bin], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...process.env, TEST_MODE: mode, ELECTRON_RUN_AS_NODE: "" },
+  }));
+  const utility = run("electron-node");
+  assert.equal(utility.source, "standalone:dsh-compaction-basic");
+  assert.equal(utility.dirRoot, null);
+  assert.equal(utility.mdRoot, null);
+  assert.equal(run("browser-gui").source, "host:dsh-compaction-basic");
+  assert.equal(run("node").source, "profile:node");
 });

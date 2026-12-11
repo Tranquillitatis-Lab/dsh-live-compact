@@ -15,13 +15,14 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { homedir } from "node:os";
 import { setImmediate as scheduleImmediate } from "node:timers";
 import { Worker } from "node:worker_threads";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
 import { DEFAULTS, engineConfig, readSettings } from "./settings.js";
-import { attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, isToolFailure, jobCutDecision, keptToolRounds, messageText, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
+import { attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, PRUNE_MARKER, prunedTextContradictsOriginal, rawExcerptText, rawName, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
 import {
   ensureShadowDir,
@@ -78,13 +79,53 @@ function startMaintenanceStatus(state, turn, turnEndSeq) {
   return observation;
 }
 
+let HOME_DIR = "";
+try { HOME_DIR = homedir(); } catch {}
+const cancelledObservations = new WeakSet();
+
+function sanitizeObservationReason(value) {
+  let text = String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  text = text
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi, "$1***@")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^\s?#]+)\?[^\s#]*/gi, "$1?***")
+    .replace(/\b(Bearer\s+)\S+/gi, "$1***")
+    .replace(/\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|token|password|secret)\s*[=:]\s*)\S+/gi, "$1***");
+  if (HOME_DIR && HOME_DIR.length > 1) {
+    text = text.split(HOME_DIR).join("~");
+  }
+  return text.slice(0, 200);
+}
+
+function markObservationCancelled(observation, reason) {
+  if (!observation) return;
+  const firstCancel = !cancelledObservations.has(observation);
+  cancelledObservations.add(observation);
+  if (reason && (firstCancel || !observation.reason)) {
+    const clean = sanitizeObservationReason(reason);
+    if (clean) observation.reason = clean;
+  }
+}
+
+function setObservationReason(observation, reason) {
+  if (!observation || observation.reason || !reason) return;
+  const clean = sanitizeObservationReason(reason);
+  if (clean) observation.reason = clean;
+}
+
 function endMaintenanceStatus(observation, outcome, signal) {
   if (!observation) return;
   let result = "failed";
   if (outcome === true) result = "completed";
-  else if (signal?.aborted) result = "cancelled";
-  else if (outcome === null) result = "deferred";
-  appendMaintenanceStatus(shadowDirectory(), { ...observation, result });
+  else if (outcome === null && !cancelledObservations.has(observation)) result = "deferred";
+  else if (signal?.aborted || cancelledObservations.has(observation)) result = "cancelled";
+  if (result === "cancelled" && !cancelledObservations.has(observation)) {
+    markObservationCancelled(observation, "maintenance-aborted");
+  }
+  const record = result === "completed"
+    ? (({ reason: _ignored, ...rest }) => rest)(observation)
+    : observation;
+  appendMaintenanceStatus(shadowDirectory(), { ...record, result });
 }
 
 // DSH emits these user/message records as host bookkeeping. They are carried in
@@ -892,15 +933,29 @@ function maintenanceOperationSignal(agentSignal, timeoutSignal) {
   const forwardTimeout = () => {
     if (!controller.signal.aborted) controller.abort(timeoutSignal?.reason);
   };
+  let attachedAgent = false;
+  let attachedTimeout = false;
   if (agentSignal) {
-    agentSignal.addEventListener("abort", forwardAgent, { once: true });
     if (agentSignal.aborted) forwardAgent();
+    else {
+      agentSignal.addEventListener("abort", forwardAgent, { once: true });
+      attachedAgent = true;
+    }
   }
   if (timeoutSignal) {
-    timeoutSignal.addEventListener("abort", forwardTimeout, { once: true });
     if (timeoutSignal.aborted) forwardTimeout();
+    else {
+      timeoutSignal.addEventListener("abort", forwardTimeout, { once: true });
+      attachedTimeout = true;
+    }
   }
-  return controller.signal;
+  return {
+    signal: controller.signal,
+    dispose() {
+      if (attachedAgent) agentSignal.removeEventListener("abort", forwardAgent);
+      if (attachedTimeout) timeoutSignal.removeEventListener("abort", forwardTimeout);
+    },
+  };
 }
 
 function spineCheckpointSource(compactionId, rawPaths = [], shadowFile) {
@@ -1103,12 +1158,17 @@ export { saveShadowImpl as saveShadow };
 // Tool pairs stay balanced. The newest settings.keepRounds finished rounds stay verbatim.
 // Under settings.chunkMin, return null.
 export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, context = {}) {
+  const diagnostics = context.diagnostics && typeof context.diagnostics === "object" ? context.diagnostics : null;
+  const skip = (subReason) => {
+    if (diagnostics) diagnostics.subReason = subReason;
+    return null;
+  };
   const settings = context.settings ?? readSettings();
   const decision = jobCutDecision(context.jobs || []);
-  if (!decision.cut) return null;
+  if (!decision.cut) return skip("active-job");
   const nodes = session.surface.nodes;
   const priced = measurement.nodes;
-  if (nodes.length === 0 || nodes.length !== priced.length) return null;
+  if (nodes.length === 0 || nodes.length !== priced.length) return skip("invalid-surface");
   const classifications = nodes.map((seq) => classifyUserEvent(session, seq));
   const first = session.eventAt(nodes[0])?.type === "system/message" ? 1 : 0;
   let end = priced.length - 1;
@@ -1117,14 +1177,18 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     if (isCheckpoint(session, nodes[index])) floorCard = index;
   }
   while (end >= first) {
-    if (floorCard >= 0 && end <= floorCard) return null;
+    if (floorCard >= 0 && end <= floorCard) return skip("at-checkpoint-floor");
     const event = session.eventAt(nodes[end]);
     const shortTail = event?.type === "assistant/message" || (event?.type === "user/message" && priced[end].tokens < 400);
     if (!shortTail) break;
     end -= 1;
   }
-  if (floorCard >= 0 && end <= floorCard) return null;
-  while (end >= first && !cutOk(toolPairingBalancedAfter, session, nodes[end])) end -= 1;
+  if (floorCard >= 0 && end <= floorCard) return skip("at-checkpoint-floor");
+  let trimmedUnbalancedEnd = false;
+  while (end >= first && !cutOk(toolPairingBalancedAfter, session, nodes[end])) {
+    trimmedUnbalancedEnd = true;
+    end -= 1;
+  }
   const visible = [];
   for (let index = first; index <= end; index += 1) {
     const event = session.eventAt(nodes[index]);
@@ -1147,22 +1211,26 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
   const newestLong = toolRounds.findLast((round) => roundHasLongRead(visible, round));
   const span = rounds.length ? { start: rounds[0].start, end: rounds.at(-1).end } : null;
   const cutEnd = span ? reservedCutEnd(visible[span.start].index, first) : null;
-  if (span && cutEnd === null) return null;
+  if (span && cutEnd === null) return skip("kept-rounds-only");
   if (cutEnd !== null) {
+    trimmedUnbalancedEnd = false;
     end = cutEnd;
     while (end >= first && classifications[end].isGenuineUserBoundary && !(floorCard >= 0 && end - 1 <= floorCard)) end -= 1;
-    if (floorCard >= 0 && end <= floorCard) return null;
-    if (isCheckpoint(session, nodes[end])) return null;
+    if (floorCard >= 0 && end <= floorCard) return skip("at-checkpoint-floor");
+    if (isCheckpoint(session, nodes[end])) return skip("at-checkpoint-floor");
     while (end >= first && !cutOk(toolPairingBalancedAfter, session, nodes[end])) {
-      if (floorCard >= 0 && end - 1 <= floorCard) return null;
+      trimmedUnbalancedEnd = true;
+      if (floorCard >= 0 && end - 1 <= floorCard) return skip("unbalanced-tool-pair");
       end -= 1;
     }
-    if (floorCard >= 0 && end <= floorCard) return null;
+    if (floorCard >= 0 && end <= floorCard) return skip("at-checkpoint-floor");
   }
   const longSpan = !context.disableLongRead && newestLong && visible[newestLong.start].index > floorCard
     ? { start: visible[newestLong.start].index, end: visible[newestLong.end].index }
     : null;
-  if (!longSpan && (end < first || isCheckpoint(session, nodes[end]))) return null;
+  if (!longSpan && (end < first || isCheckpoint(session, nodes[end]))) {
+    return skip(trimmedUnbalancedEnd ? "unbalanced-tool-pair" : end < first ? "kept-rounds-only" : "at-checkpoint-floor");
+  }
   const spanPieces = (spanStart, spanEnd) => {
     const pieces = [];
     let pendingCommand = "";
@@ -1247,8 +1315,11 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     }
   }
   let ordinaryPicked = null;
+  const ordinaryDiagnostics = {};
   if (end >= first && !isCheckpoint(session, nodes[end])) {
-    ordinaryPicked = selectCutIndexes(items, cutOptions);
+    ordinaryPicked = selectCutIndexes(items, { ...cutOptions, diagnostics: ordinaryDiagnostics });
+  } else {
+    ordinaryDiagnostics.subReason = end < first ? "kept-rounds-only" : "at-checkpoint-floor";
   }
   const candidates = [];
   const addCandidate = (candidate, usedLongCut) => {
@@ -1271,7 +1342,12 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     addCandidate(ordinaryPicked, false);
     addCandidate(longPicked, true);
   }
-  const evaluateCandidate = ({ candidate, usedLongCut, boundaryItems = items }) => {
+  let firstRejectReason = null;
+  const evaluateCandidate = ({ candidate, usedLongCut, boundaryItems = items, recordReject = true, maxEnd = null }) => {
+    const reject = (reason) => {
+      if (recordReject && !firstRejectReason && reason) firstRejectReason = reason;
+      return null;
+    };
     const picked = { ...candidate };
     if (picked.pointerOnly) {
       const result = session.eventAt(nodes[picked.end]);
@@ -1286,13 +1362,21 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
           }
         }
       }
-      if (pairStart < 0) return null;
-      if (usedLongCut && pairStart < longSpan.start) return null;
-      if (!pointerSpanAllowed(boundaryItems, pairStart, picked.end, cutOptions.engine)) return null;
-      if (!cutOk(toolPairingBalancedBefore, session, nodes[pairStart])) return null;
+      if (pairStart < 0) return reject("unbalanced-tool-pair");
+      let pairEnd = picked.end;
+      const baseMaxEnd = usedLongCut ? longSpan.end : (maxEnd ?? end);
+      const maxPairEnd = Math.min(baseMaxEnd, boundaryItems.length - 1);
+      while (pairEnd < maxPairEnd && !cutOk(toolPairingBalancedAfter, session, nodes[pairEnd])) {
+        pairEnd += 1;
+      }
+      if (!cutOk(toolPairingBalancedAfter, session, nodes[pairEnd])) return reject("unbalanced-tool-pair");
+      if (usedLongCut && (pairStart < longSpan.start || pairEnd > longSpan.end)) return reject("pointer-disallowed");
+      if (!pointerSpanAllowed(boundaryItems, pairStart, pairEnd, cutOptions.engine)) return reject("pointer-disallowed");
+      if (!cutOk(toolPairingBalancedBefore, session, nodes[pairStart])) return reject("unbalanced-tool-pair");
       picked.start = pairStart;
+      picked.end = pairEnd;
     }
-    if (usedLongCut && (picked.start < longSpan.start || picked.end > longSpan.end)) return null;
+    if (usedLongCut && (picked.start < longSpan.start || picked.end > longSpan.end)) return reject("pointer-disallowed");
 
     // 1.0.6 selected the newest legal end, then grew the cut left until the
     // 32K rail, a user/checkpoint, an unbalanced tool pair, or an incomplete
@@ -1326,14 +1410,14 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
         expandedTokens -= priced[expandedStart].tokens || 0;
         expandedStart += 1;
       }
-      if (expandedStart > picked.end) return null;
+      if (expandedStart > picked.end) return reject("unbalanced-tool-pair");
       picked.start = expandedStart;
     }
     const start = picked.start;
     const candidateEnd = picked.end;
     const tokens = items.slice(start, candidateEnd + 1).reduce((sum, item) => sum + item.tokens, 0);
     const pieces = spanPieces(start, candidateEnd);
-    if (picked.pointerOnly && pieces.some((piece) => piece.role === "tool" && isToolFailure(piece.text, piece.isError))) return null;
+    if (picked.pointerOnly && pieces.some((piece) => piece.role === "tool" && isToolFailure(piece.text, piece.isError))) return reject("pointer-tool-error");
     let card = picked.pointerOnly
       ? {
         ok: true,
@@ -1344,8 +1428,8 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
         rawPaths: pieces.flatMap((piece) => (piece?.raw?.ok && piece.raw.path ? [piece.raw.path] : [])),
       }
       : buildCard(pieces.map((piece) => piece.text).join("\n"), liveText(start, candidateEnd), pieces, extras);
-    if (card.ok !== true) return null;
-    if (!cutOk(toolPairingBalancedAfter, session, nodes[candidateEnd])) return null;
+    if (card.ok !== true) return reject("card-rejected");
+    if (!cutOk(toolPairingBalancedAfter, session, nodes[candidateEnd])) return reject("unbalanced-tool-pair");
     let after = 0;
     for (let index = candidateEnd + 1; index < priced.length; index += 1) after += priced[index].tokens;
     // `keptTokens` must describe retained rounds to the right of the actual
@@ -1363,7 +1447,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     for (let index = 0; index < start; index += 1) prefix += priced[index].tokens;
     if (!card.text.includes("不是备份文件路径")) card = { ...card, text: `${card.text}\n序号是本会话日志里的事件号，不是备份文件路径。` };
     card = attachBackupHint(card, freshShadowFile("cut", key));
-    return { start: nodes[start], end: nodes[candidateEnd], tokens, after, keptTokens: candidateKeptTokens, card, prefix };
+    return { start: nodes[start], end: nodes[candidateEnd], tokens, after, keptTokens: candidateKeptTokens, card, prefix, pointerOnly: Boolean(picked.pointerOnly) };
   };
 
   const selectOrdinary = () => {
@@ -1371,7 +1455,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
       const result = evaluateCandidate(candidate);
       if (result) return result;
     }
-    return null;
+    return skip(firstRejectReason || ordinaryDiagnostics.subReason || "no-legal-span");
   };
 
   // A local or addressless route can drain its previous completed phase
@@ -1390,8 +1474,8 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     if (event.seq >= retainAfter) break;
     if (event.type === "turn/end" && isCuttableTurnEnd(event)) completedTurns.set(event.data.turn, event.seq);
   }
-  const evaluateHistorical = (candidate) => {
-    const chunk = evaluateCandidate({ candidate, usedLongCut: false, boundaryItems });
+  const evaluateHistorical = (candidate, roundMaxEnd = maxEnd) => {
+    const chunk = evaluateCandidate({ candidate, usedLongCut: false, boundaryItems, recordReject: false, maxEnd: roundMaxEnd });
     if (!chunk) return null;
     const selected = nodes.slice(nodes.indexOf(chunk.start), nodes.indexOf(chunk.end) + 1);
     const closed = selected.every((seq) => {
@@ -1416,12 +1500,12 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     if (start <= floor || roundEnd > historicalLimit) continue;
     if (items.slice(start, roundEnd + 1).some((item) =>
       item.type === "tool" && item.tokens > cutOptions.pointerMax)) {
-      const chunk = evaluateHistorical({ start, end: roundEnd, pointerOnly: true });
+      const chunk = evaluateHistorical({ start, end: roundEnd, pointerOnly: true }, roundEnd);
       if (chunk) return chunk;
       continue;
     }
     const prefix = selectCutIndexes(boundaryItems, { ...cutOptions, minStart: first, maxEnd: roundEnd });
-    const chunk = prefix ? evaluateHistorical(prefix) : null;
+    const chunk = prefix ? evaluateHistorical(prefix, roundEnd) : null;
     if (chunk) return chunk;
   }
   if (historical) return historical;
@@ -1974,9 +2058,15 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           this.captureNew(agent.session, events, settings);
         }
         if (catchup?.promise && !catchup.finished) await catchup.promise;
-        if (maintenanceAbort.signal.aborted) return false;
+        if (maintenanceAbort.signal.aborted) {
+          markObservationCancelled(observation, "maintenance-aborted");
+          return false;
+        }
         await this.flushPendingCaptures(agent.session);
-        if (maintenanceAbort.signal.aborted) return false;
+        if (maintenanceAbort.signal.aborted) {
+          markObservationCancelled(observation, "maintenance-aborted");
+          return false;
+        }
         const stoppingTurn = agent.status === "running" && signal && Number.isSafeInteger(turn)
           ? turn : undefined;
         outcome = await this.finishTurn(agent, events, {
@@ -1990,6 +2080,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           state.lastStoppingTurnStartSeq = stoppingStartSeq ?? -1;
         }
         if (stoppingTurn !== undefined) this.queueOutputRecovery(agent, signal, stoppingTurn, events);
+      } catch (error) {
+        if (maintenanceAbort.signal.aborted) markObservationCancelled(observation, "maintenance-aborted");
+        else setObservationReason(observation, (error instanceof Error ? error.message : String(error)) || "maintenance-error");
+        throw error;
       } finally {
         endMaintenanceStatus(observation, outcome, maintenanceAbort.signal);
         this.unpinLiveAgent(state);
@@ -2464,13 +2558,21 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   async finishTurn(agent, events, options = {}) {
-    if (this.standDown?.()) return null;
+    if (this.standDown?.()) {
+      setObservationReason(options.observation, "stand-down");
+      return null;
+    }
     const settings = readSettings(this.liveConfig);
     const state = this.stateFor(agent);
-    if (state.maintenanceAbort?.signal.aborted) return false;
+    if (state.maintenanceAbort?.signal.aborted) {
+      markObservationCancelled(options.observation, "maintenance-aborted");
+      return false;
+    }
     const ownedAbort = state.maintenanceAbort ? null : new AbortController();
     if (ownedAbort) state.maintenanceAbort = ownedAbort;
-    const signal = AbortSignal.any([AbortSignal.timeout(30000), state.maintenanceAbort.signal]);
+    const timeoutSignal = AbortSignal.timeout(30000);
+    const signal = AbortSignal.any([timeoutSignal, state.maintenanceAbort.signal]);
+    const abortReason = () => (timeoutSignal.aborted ? "timeout" : "maintenance-aborted");
     let observation = options.observation;
     let outcome = false;
     try {
@@ -2523,6 +2625,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (options.maintenanceRetry || (!deferCapture && ev.length <= CAPTURE_EVENT_BATCH)) {
           await catchup.promise;
         } else {
+          setObservationReason(observation, "capture-catchup-pending");
           outcome = null;
           return null;
         }
@@ -2530,18 +2633,33 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       await this.flushPendingCaptures(agent.session);
       const jobs = collectJobs(ev);
       const calls = indexToolCalls(ev);
+      let enteredMaintenance = false;
+      let stoodDown = false;
+      let cancelled = false;
       try {
         // The driver awaits turn-stopping before it writes turn/end and may
         // dispose the session immediately afterwards. During that hook the
         // driver owns the session and its abort is forwarded above.
         const runMaintenance = options.stoppingTurn !== undefined ? (job) => job() : agent.runMaintenance.bind(agent);
         await runMaintenance(async (agentSignal) => {
-          if (this.standDown?.() || signal.aborted) return;
+          enteredMaintenance = true;
+          if (this.standDown?.()) {
+            stoodDown = true;
+            setObservationReason(observation, "stand-down");
+            return;
+          }
+          if (signal.aborted) {
+            cancelled = true;
+            markObservationCancelled(observation, abortReason());
+            return;
+          }
           // DSH disposes a completed CLI agent by aborting maintenance with the
           // lifecycle marker `{ kind: "disposed" }`. A local cut has already
           // started at that point, so let it finish under the bounded timeout;
           // user/host cancellation reasons still abort the operation.
-          const op = maintenanceOperationSignal(agentSignal, signal);
+          const opHandle = maintenanceOperationSignal(agentSignal, signal);
+          const op = opHandle.signal;
+          try {
           const markCompleted = () => {
             if (!op.aborted && !signal.aborted) maintenanceCompleted = true;
           };
@@ -2610,6 +2728,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             const measured = measurement;
             if (drain && measured.totalTokens <= settings.keepRoundTokens) break;
             let historicalRetryable = false;
+            const diagnostics = {};
             const chunk = selectNewestChunk(agent.session, measured, state.key, {
               settings,
               engine: resolved.engine,
@@ -2644,6 +2763,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               rawLookup: (id) => (id && this.permanentRawRefusalFor(state.key, id)) || this.rawSeen.get(`${state.key}\0${id}`),
               totalTokens: measured.totalTokens,
               drain,
+              diagnostics,
             });
             if (historicalRetryable) {
               catchup.retryRequested = true;
@@ -2655,19 +2775,23 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               // transiently unreadable historical round behind the floor,
               // even after the retry scheduling budget is exhausted.
               maintenanceFailed = true;
+              setObservationReason(observation, "historical-raw-retryable");
               break;
             }
             if (chunk === null) {
+              const extra = diagnostics.subReason ? { subReason: diagnostics.subReason } : {};
               if (drain && measured.totalTokens > settings.keepRoundTokens) {
                 this.recordDecision(state, {
                   phase: "cut-skip",
                   reason: "no-legal-span",
+                  ...extra,
                   totalTokens: measured.totalTokens,
                   drain: true,
                 });
-                this.ctx.logger?.warn?.(`spine drain stopped at ${measured.totalTokens}; no legal span`);
+                const detail = diagnostics.subReason ? ` (${diagnostics.subReason})` : "";
+                this.ctx.logger?.warn?.(`spine drain stopped at ${measured.totalTokens}; no legal span${detail}`);
               } else {
-                this.recordDecision(state, { phase: "cut-skip", reason: "no-legal-span", totalTokens: measured.totalTokens, drain: false });
+                this.recordDecision(state, { phase: "cut-skip", reason: "no-legal-span", ...extra, totalTokens: measured.totalTokens, drain: false });
                 this.ctx.logger?.debug?.("spine cut skipped");
               }
               break;
@@ -2680,9 +2804,15 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             try {
               state.localOnly = true;
               state.approvedCard = chunk.card;
-              const committed = await this.commitSelectedSpan(agent, chunk, op, { drain, turn: options.stoppingTurn });
+              const committed = await this.commitSelectedSpan(agent, chunk, op, { drain, turn: options.stoppingTurn, totalTokens: measured.totalTokens });
               if (committed === false) {
-                maintenanceFailed = true;
+                if (this.standDown?.()) {
+                  stoodDown = true;
+                  setObservationReason(observation, "stand-down");
+                } else {
+                  maintenanceFailed = true;
+                  if (!op.aborted && !signal.aborted) setObservationReason(observation, "commit-returned-false");
+                }
                 break;
               }
               measurement = this.ctx.tokenMeter.measure(agent.session);
@@ -2721,12 +2851,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
                 }
               }
               maintenanceFailed = true;
+              if (!op.aborted && !signal.aborted) setObservationReason(observation, message || "cut-failed");
               this.recordDecision(state, { phase: "cut", result: "failed", reason: message, drain });
               this.ctx.logger?.warn?.(`spine cut failed: ${message}`);
               break;
             }
             if (!reduced) {
               maintenanceFailed = true;
+              if (!op.aborted && !signal.aborted) setObservationReason(observation, "cut-did-not-reduce");
               this.ctx.logger?.warn?.(`spine cut did not reduce ${before}; leaving the prefix for the gate`);
               break;
             }
@@ -2738,20 +2870,52 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           state.maxTurnGrowth = 0;
           await this.ctx.sessions?.flush?.(agent.session);
           this.rememberPrefix(agent);
-          if (!maintenanceFailed) {
+          if (!maintenanceFailed && !stoodDown) {
             state.rawCutRetryAttempts = 0;
             markCompleted();
+          }
+          } finally {
+            opHandle.dispose();
+            if (!maintenanceCompleted && !stoodDown && (op.aborted || signal.aborted)) {
+              cancelled = true;
+              markObservationCancelled(observation, signal.aborted ? abortReason() : "agent-aborted");
+            }
           }
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        if (signal.aborted || cancelled) {
+          cancelled = true;
+          markObservationCancelled(observation, signal.aborted ? abortReason() : "agent-aborted");
+        } else {
+          setObservationReason(observation, message || "maintenance-error");
+        }
         this.ctx.logger?.warn?.(`spine after-turn skipped: ${message}`);
       } finally {
         state.localOnly = false;
       }
-      outcome = maintenanceCompleted;
+      if (stoodDown) {
+        outcome = null;
+      } else {
+        if (!maintenanceCompleted && !cancelled) {
+          if (signal.aborted) {
+            cancelled = true;
+            markObservationCancelled(observation, abortReason());
+          } else if (!enteredMaintenance) {
+            setObservationReason(observation, "maintenance-not-entered");
+          }
+        }
+        outcome = maintenanceCompleted;
+      }
       return outcome;
+    } catch (error) {
+      if (signal.aborted) markObservationCancelled(observation, abortReason());
+      else setObservationReason(observation, (error instanceof Error ? error.message : String(error)) || "maintenance-error");
+      throw error;
     } finally {
+      if (outcome !== true && outcome !== null && signal.aborted) {
+        markObservationCancelled(observation, abortReason());
+      }
       if (ownedAbort && state.maintenanceAbort === ownedAbort) state.maintenanceAbort = null;
       if (!options.observation) endMaintenanceStatus(observation, outcome, signal);
     }
@@ -3056,22 +3220,64 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         }
       }
       const compactionId = CompactionId(randomUUID());
-      const checkpointMessage = createUserMessage({
+      const source = spineCheckpointSource(compactionId, card.rawPaths || [], card.shadowFile);
+      const buildCheckpointMessage = (blocks) => createUserMessage({
         content: [
           { type: "text", text: `${CHECKPOINT_PREAMBLE}\n\n${MARK}` },
-          ...summarized.summary,
+          ...blocks,
         ],
-        source: spineCheckpointSource(compactionId, card.rawPaths || [], card.shadowFile),
+        source,
       });
-      const framedTokens = typeof this.ctx.tokenMeter.estimateMessage === "function"
-        ? this.ctx.tokenMeter.estimateMessage(checkpointMessage)
-        : Math.ceil(JSON.stringify(checkpointMessage.content || []).length / 4) + 8;
+      const measureFramed = (message) => (typeof this.ctx.tokenMeter.estimateMessage === "function"
+        ? this.ctx.tokenMeter.estimateMessage(message)
+        : Math.ceil(JSON.stringify(message.content || []).length / 4) + 8);
+      const minimumSaved = options.drain === true && Number.isFinite(chunk.prefix) && chunk.prefix > 0
+        ? Math.ceil(chunk.tokens * 0.01)
+        : null;
+      const exceedsBudget = (tokens) => (typeof tokens === "number" && tokens >= chunk.tokens)
+        || (minimumSaved !== null && (chunk.tokens - Number(tokens || 0)) < minimumSaved);
+      let summary = summarized.summary;
+      let rawOutput = summarized.rawOutput;
+      let checkpointMessage = buildCheckpointMessage(summary);
+      let framedTokens = measureFramed(checkpointMessage);
+      if (process.env.SPINE_CARD_USAGE === "1" && chunk.pointerOnly !== true && Array.isArray(summary) &&
+          !exceedsBudget(framedTokens)) {
+        let contextWindow;
+        try { contextWindow = session.requestContext?.()?.contextWindow; } catch {}
+        const totalTokens = options.totalTokens;
+        if (typeof totalTokens === "number" && Number.isFinite(totalTokens) && totalTokens >= 0 &&
+            typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
+          const baseFramedTokens = typeof framedTokens === "number" && Number.isFinite(framedTokens) ? framedTokens : 0;
+          const usedTokens = Math.max(0, totalTokens - chunk.tokens + baseFramedTokens);
+          let inserted = false;
+          const candidateSummary = summary.map((block) => {
+            if (inserted || block?.type !== "text" || typeof block.text !== "string") return block;
+            const nextText = insertCardUsageLine(block.text, { usedTokens, contextWindow });
+            if (nextText === block.text) return block;
+            inserted = true;
+            return { ...block, text: nextText };
+          });
+          if (inserted) {
+            const candidateMessage = buildCheckpointMessage(candidateSummary);
+            const candidateFramedTokens = measureFramed(candidateMessage);
+            if (!exceedsBudget(candidateFramedTokens)) {
+              if (Array.isArray(rawOutput) && rawOutput.length === summary.length &&
+                  rawOutput.every((entry, idx) => entry === summary[idx] ||
+                    (entry?.type === "text" && summary[idx]?.type === "text" && entry.text === summary[idx].text))) {
+                rawOutput = candidateSummary;
+              }
+              summary = candidateSummary;
+              checkpointMessage = candidateMessage;
+              framedTokens = candidateFramedTokens;
+            }
+          }
+        }
+      }
       if (typeof framedTokens === "number" && framedTokens >= chunk.tokens) {
         throw new Error(`summary is not smaller than the shadowed content (${framedTokens} >= ${chunk.tokens})`);
       }
-      if (options.drain === true && Number.isFinite(chunk.prefix) && chunk.prefix > 0) {
+      if (minimumSaved !== null) {
         const estimatedSaved = chunk.tokens - Number(framedTokens || 0);
-        const minimumSaved = Math.ceil(chunk.tokens * 0.01);
         if (estimatedSaved < minimumSaved) {
           this.ctx.logger?.warn?.(`spine drain stopped: estimated saving ${estimatedSaved} < rewrite guard ${minimumSaved}`);
           return false;
@@ -3085,8 +3291,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         started = true;
         const summaryEvent = session.append("compaction/summary", {
           compactionId,
-          summary: summarized.summary,
-          ...summarized.rawOutput === undefined ? {} : { rawOutput: summarized.rawOutput },
+          summary,
+          ...rawOutput === undefined ? {} : { rawOutput },
           shadowedRange: { start: chunk.start, end: chunk.end },
           shadowedSeqs: [...shadowedSeqs],
           shadowedTokenCount: chunk.tokens,
