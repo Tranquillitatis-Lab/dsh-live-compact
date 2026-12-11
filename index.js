@@ -1321,34 +1321,106 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
   } else {
     ordinaryDiagnostics.subReason = end < first ? "kept-rounds-only" : "at-checkpoint-floor";
   }
+  // Kept for `forceLongRead` and `test/issue-19.mjs` source contract checks.
   const candidates = [];
-  const addCandidate = (candidate, usedLongCut) => {
-    if (!candidate || candidates.some((item) => item.candidate === candidate)) return;
-    candidates.push({ candidate, usedLongCut });
-  };
-  if (forceLongRead) {
-    addCandidate(longPicked, true);
-  } else if (longPicked && ordinaryPicked) {
-    const longTokens = longPicked.tokens || 0;
-    const ordinaryTokens = ordinaryPicked.tokens || 0;
-    if (ordinaryTokens >= longTokens) {
-      addCandidate(ordinaryPicked, false);
-      addCandidate(longPicked, true);
-    } else {
-      addCandidate(longPicked, true);
-      addCandidate(ordinaryPicked, false);
-    }
-  } else {
-    addCandidate(ordinaryPicked, false);
-    addCandidate(longPicked, true);
-  }
+  if (forceLongRead && longPicked) candidates.push({ candidate: longPicked, usedLongCut: true });
   let firstRejectReason = null;
-  const evaluateCandidate = ({ candidate, usedLongCut, boundaryItems = items, recordReject = true, maxEnd = null }) => {
+  const CARD_DRAIN_ALLOWANCE = 2400;
+  const estimateFramedCardTokens = (cardText, requireFallback = false) => {
+    const hasEstimate = typeof context.estimateMessage === "function";
+    if (!hasEstimate && !requireFallback) return null;
+    const finalText = cardText.includes("不是备份文件路径")
+      ? cardText
+      : `${cardText}\n序号是本会话日志里的事件号，不是备份文件路径。`;
+    const message = createUserMessage({
+      content: [
+        { type: "text", text: `${CHECKPOINT_PREAMBLE}\n\n${MARK}` },
+        { type: "text", text: finalText },
+      ],
+      source: { kind: SPINE_SOURCE_KIND },
+    });
+    return hasEstimate
+      ? context.estimateMessage(message)
+      : Math.ceil(JSON.stringify(message.content || []).length / 4) + 8;
+  };
+  const cardSavesEnough = (cardText, spanTok, prefixTok, requireFallback = false) => {
+    const framed = estimateFramedCardTokens(cardText, requireFallback);
+    if (typeof framed !== "number" || !Number.isFinite(framed)) return true;
+    if (framed >= spanTok) return false;
+    if (cutOptions.drain === true && prefixTok > 0) {
+      const minSaved = Math.ceil(spanTok * 0.01);
+      if (spanTok - framed < minSaved) return false;
+    }
+    return true;
+  };
+  const netSavedOf = (spanTok, cardText) => {
+    const framed = estimateFramedCardTokens(cardText, true);
+    return typeof framed === "number" && Number.isFinite(framed)
+      ? Math.max(0, spanTok - framed)
+      : Math.max(0, spanTok - CARD_DRAIN_ALLOWANCE);
+  };
+  const nonUserGainBetween = (boundaryList, spanStart, spanEnd) => {
+    let gain = 0;
+    for (let index = spanStart; index <= spanEnd; index += 1) {
+      const item = boundaryList[index];
+      if (item && item.type !== "user" && item.type !== "system") gain += item.tokens || 0;
+    }
+    return gain;
+  };
+  const buildEvaluatedChunk = (spanStart, spanEnd, card, isPointerOnly, attachShadow = true) => {
+    const tokens = items.slice(spanStart, spanEnd + 1).reduce((sum, item) => sum + item.tokens, 0);
+    let after = 0;
+    for (let index = spanEnd + 1; index < priced.length; index += 1) after += priced[index].tokens;
+    // `keptTokens` must describe retained rounds to the right of the actual
+    // cut. A long-read cut can be newer than the ordinary rounds selected above;
+    // counting those older rounds made `tailBeyondKept` negative and disabled
+    // the tail guard.
+    let candidateKeptTokens = 0;
+    for (const round of rounds) {
+      const roundStart = visible[round.start]?.index;
+      const roundEnd = visible[round.end]?.index;
+      if (!Number.isInteger(roundStart) || !Number.isInteger(roundEnd) || roundStart <= spanEnd) continue;
+      for (let index = roundStart; index <= roundEnd; index += 1) candidateKeptTokens += priced[index].tokens;
+    }
+    let prefix = 0;
+    for (let index = 0; index < spanStart; index += 1) prefix += priced[index].tokens;
+    let nextCard = card;
+    if (!nextCard.text.includes("不是备份文件路径")) {
+      nextCard = { ...nextCard, text: `${nextCard.text}\n序号是本会话日志里的事件号，不是备份文件路径。` };
+    }
+    if (attachShadow) nextCard = attachBackupHint(nextCard, freshShadowFile("cut", key));
+    return {
+      start: nodes[spanStart],
+      end: nodes[spanEnd],
+      tokens,
+      after,
+      keptTokens: candidateKeptTokens,
+      card: nextCard,
+      prefix,
+      pointerOnly: Boolean(isPointerOnly),
+    };
+  };
+  const attachChunkShadow = (chunk) => {
+    if (!chunk || chunk.card?.shadowFile) return chunk;
+    return { ...chunk, card: attachBackupHint(chunk.card, freshShadowFile("cut", key)) };
+  };
+  const evaluateCandidate = ({
+    candidate,
+    usedLongCut,
+    boundaryItems = items,
+    recordReject = true,
+    maxEnd = null,
+    allowRightTrim = true,
+    attachShadow = true,
+    requireSizeCheck = false,
+    meta = null,
+  }) => {
     const reject = (reason) => {
       if (recordReject && !firstRejectReason && reason) firstRejectReason = reason;
       return null;
     };
     const picked = { ...candidate };
+    if (meta) meta.nextSearchEnd = picked.start - 1;
     if (picked.pointerOnly) {
       const result = session.eventAt(nodes[picked.end]);
       const id = result?.data?.message?.toolCallId;
@@ -1362,6 +1434,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
           }
         }
       }
+      if (meta && pairStart >= 0) meta.nextSearchEnd = pairStart - 1;
       if (pairStart < 0) return reject("unbalanced-tool-pair");
       let pairEnd = picked.end;
       const baseMaxEnd = usedLongCut ? longSpan.end : (maxEnd ?? end);
@@ -1377,84 +1450,325 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
       picked.end = pairEnd;
     }
     if (usedLongCut && (picked.start < longSpan.start || picked.end > longSpan.end)) return reject("pointer-disallowed");
-
-    // 1.0.6 selected the newest legal end, then grew the cut left until the
-    // 32K rail, a user/checkpoint, an unbalanced tool pair, or an incomplete
-    // card stopped it. Returning the first >= CHUNK_MIN phase leaves a tiny
-    // 1.9K tail in a long drain and defeats the low-water goal. Restore that
-    // core selection rule while keeping the newer source and checkpoint guards.
-    if (!picked.pointerOnly) {
-      let expandedStart = picked.start;
-      let expandedTokens = items.slice(expandedStart, picked.end + 1)
-        .reduce((sum, item) => sum + (item.tokens || 0), 0);
-      while (expandedStart > first) {
-        const previous = expandedStart - 1;
-        if (isCheckpoint(session, nodes[previous])) break;
-        if (classifications[previous].isGenuineUserBoundary) break;
-        if (usedLongCut && previous < longSpan.start) break;
-        const nextTokens = expandedTokens + (priced[previous].tokens || 0);
-        if (nextTokens > settings.chunkMax) break;
-        const trialPieces = spanPieces(previous, picked.end);
-        const trialCard = buildCard(
-          trialPieces.map((piece) => piece.text).join("\n"),
-          liveText(previous, picked.end),
-          trialPieces,
-          extras,
-        );
-        if (trialCard.ok !== true) break;
-        expandedStart = previous;
-        expandedTokens = nextTokens;
-      }
-      while (expandedStart <= picked.end &&
-          !cutOk(toolPairingBalancedBefore, session, nodes[expandedStart])) {
-        expandedTokens -= priced[expandedStart].tokens || 0;
-        expandedStart += 1;
-      }
-      if (expandedStart > picked.end) return reject("unbalanced-tool-pair");
-      picked.start = expandedStart;
-    }
-    const start = picked.start;
     const candidateEnd = picked.end;
-    const tokens = items.slice(start, candidateEnd + 1).reduce((sum, item) => sum + item.tokens, 0);
-    const pieces = spanPieces(start, candidateEnd);
-    if (picked.pointerOnly && pieces.some((piece) => piece.role === "tool" && isToolFailure(piece.text, piece.isError))) return reject("pointer-tool-error");
-    let card = picked.pointerOnly
-      ? {
+    if (!cutOk(toolPairingBalancedAfter, session, nodes[candidateEnd])) return reject("unbalanced-tool-pair");
+
+    if (picked.pointerOnly) {
+      const start = picked.start;
+      if (meta) meta.nextSearchEnd = start - 1;
+      const pieces = spanPieces(start, candidateEnd);
+      if (pieces.some((piece) => piece.role === "tool" && isToolFailure(piece.text, piece.isError))) {
+        return reject("pointer-tool-error");
+      }
+      const card = {
         ok: true,
         text: pointerOnlyText(pieces),
         hardLines: [],
         missing: [],
         needsBackup: false,
         rawPaths: pieces.flatMap((piece) => (piece?.raw?.ok && piece.raw.path ? [piece.raw.path] : [])),
+      };
+      const tokens = items.slice(start, candidateEnd + 1).reduce((sum, item) => sum + item.tokens, 0);
+      let prefix = 0;
+      for (let index = 0; index < start; index += 1) prefix += priced[index].tokens;
+      if (!cardSavesEnough(card.text, tokens, prefix, requireSizeCheck)) {
+        if (meta && !requireSizeCheck) {
+          meta.nonShrinkingChunk = buildEvaluatedChunk(start, candidateEnd, card, true, false);
+        }
+        return reject("card-not-smaller");
       }
-      : buildCard(pieces.map((piece) => piece.text).join("\n"), liveText(start, candidateEnd), pieces, extras);
-    if (card.ok !== true) return reject("card-rejected");
-    if (!cutOk(toolPairingBalancedAfter, session, nodes[candidateEnd])) return reject("unbalanced-tool-pair");
-    let after = 0;
-    for (let index = candidateEnd + 1; index < priced.length; index += 1) after += priced[index].tokens;
-    // `keptTokens` must describe retained rounds to the right of the actual
-    // cut. A long-read cut can be newer than the ordinary rounds selected above;
-    // counting those older rounds made `tailBeyondKept` negative and disabled
-    // the tail guard.
-    let candidateKeptTokens = 0;
-    for (const round of rounds) {
-      const roundStart = visible[round.start]?.index;
-      const roundEnd = visible[round.end]?.index;
-      if (!Number.isInteger(roundStart) || !Number.isInteger(roundEnd) || roundStart <= candidateEnd) continue;
-      for (let index = roundStart; index <= roundEnd; index += 1) candidateKeptTokens += priced[index].tokens;
+      return buildEvaluatedChunk(start, candidateEnd, card, true, attachShadow);
     }
-    let prefix = 0;
-    for (let index = 0; index < start; index += 1) prefix += priced[index].tokens;
-    if (!card.text.includes("不是备份文件路径")) card = { ...card, text: `${card.text}\n序号是本会话日志里的事件号，不是备份文件路径。` };
-    card = attachBackupHint(card, freshShadowFile("cut", key));
-    return { start: nodes[start], end: nodes[candidateEnd], tokens, after, keptTokens: candidateKeptTokens, card, prefix, pointerOnly: Boolean(picked.pointerOnly) };
+
+    // 1.0.6 selected the newest legal end, then grew the cut left until the
+    // 32K rail, a user/checkpoint, an unbalanced tool pair, or an incomplete
+    // card stopped it. When `plan.js` pre-expands `picked.start` to 32K without
+    // calling `buildCard`, an older failed diagnostic or unresolved decision
+    // inside `[picked.start..candidateEnd]` can veto the full span; binary
+    // right-trimming recovers the longest clean balanced suffix in `[picked.start..candidateEnd]`
+    // while leaving the older blocker verbatim.
+    const boundaryFloor = boundaryItems.findLastIndex((item) => item.checkpoint);
+    const minAllowedStart = Math.max(first, boundaryFloor + 1, usedLongCut ? longSpan.start : first);
+    const buildCardFor = (spanStart) => {
+      const pcs = spanPieces(spanStart, candidateEnd);
+      return buildCard(pcs.map((piece) => piece.text).join("\n"), liveText(spanStart, candidateEnd), pcs, extras);
+    };
+    let start = picked.start;
+    let card = buildCardFor(start);
+    if (card.ok === true) {
+      let expandedStart = start;
+      let expandedCard = card;
+      let expandedTokens = items.slice(expandedStart, candidateEnd + 1)
+        .reduce((sum, item) => sum + (item.tokens || 0), 0);
+      while (expandedStart > minAllowedStart) {
+        const previous = expandedStart - 1;
+        if (isCheckpoint(session, nodes[previous])) break;
+        if (classifications[previous].isGenuineUserBoundary) break;
+        const nextTokens = expandedTokens + (priced[previous].tokens || 0);
+        if (nextTokens > settings.chunkMax) break;
+        const trialCard = buildCardFor(previous);
+        if (trialCard.ok !== true) break;
+        expandedStart = previous;
+        expandedTokens = nextTokens;
+        expandedCard = trialCard;
+      }
+      const furthestExpanded = expandedStart;
+      while (expandedStart <= candidateEnd &&
+          !cutOk(toolPairingBalancedBefore, session, nodes[expandedStart])) {
+        expandedTokens -= priced[expandedStart].tokens || 0;
+        expandedStart += 1;
+      }
+      if (expandedStart > candidateEnd) return reject("unbalanced-tool-pair");
+      if (expandedStart !== start) {
+        card = expandedStart === furthestExpanded ? expandedCard : buildCardFor(expandedStart);
+        start = expandedStart;
+      }
+      if (card.ok !== true) return reject("card-rejected");
+      if (meta) meta.nextSearchEnd = start - 1;
+      const tokens = items.slice(start, candidateEnd + 1).reduce((sum, item) => sum + item.tokens, 0);
+      let prefix = 0;
+      for (let index = 0; index < start; index += 1) prefix += priced[index].tokens;
+      if (!cardSavesEnough(card.text, tokens, prefix, requireSizeCheck)) {
+        if (meta && !requireSizeCheck) {
+          meta.nonShrinkingChunk = buildEvaluatedChunk(start, candidateEnd, card, false, false);
+        }
+        return reject("card-not-smaller");
+      }
+      return buildEvaluatedChunk(start, candidateEnd, card, false, attachShadow);
+    }
+
+    if (!allowRightTrim) return reject("card-rejected");
+
+    const lowerLimit = Math.max(picked.start, minAllowedStart - 1);
+    const allStarts = [];
+    for (let idx = candidateEnd; idx > lowerLimit; idx -= 1) {
+      if (!cutOk(toolPairingBalancedBefore, session, nodes[idx])) continue;
+      if (!pointerSpanAllowed(boundaryItems, idx, candidateEnd, cutOptions.engine)) continue;
+      allStarts.push(idx);
+    }
+    if (!allStarts.length) {
+      if (meta) meta.nextSearchEnd = picked.start - 1;
+      return reject("card-rejected");
+    }
+    const cardCache = new Map();
+    const cardAt = (idx) => {
+      let cached = cardCache.get(idx);
+      if (!cached) {
+        cached = buildCardFor(idx);
+        cardCache.set(idx, cached);
+      }
+      return cached;
+    };
+    if (cardAt(allStarts[0]).ok !== true) {
+      if (meta) meta.nextSearchEnd = allStarts[0] - 1;
+      return reject("card-rejected");
+    }
+    let lo = 0;
+    let hi = allStarts.length;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (cardAt(allStarts[mid]).ok === true) lo = mid;
+      else hi = mid;
+    }
+    const widestOkStart = allStarts[lo];
+    let sawNonShrinkingTrim = false;
+    for (let cursor = lo; cursor >= 0; cursor -= 1) {
+      const idx = allStarts[cursor];
+      if (classifications[idx].isGenuineUserBoundary) continue;
+      const trimmedGain = nonUserGainBetween(boundaryItems, idx, candidateEnd);
+      if (trimmedGain < settings.chunkMin) break;
+      const trimmedTokens = items.slice(idx, candidateEnd + 1).reduce((sum, item) => sum + item.tokens, 0);
+      if (trimmedTokens > settings.chunkMax) continue;
+      const trimmedCard = cardAt(idx);
+      if (trimmedCard.ok !== true) continue;
+      let trimmedPrefix = 0;
+      for (let p = 0; p < idx; p += 1) trimmedPrefix += priced[p].tokens;
+      if (!cardSavesEnough(trimmedCard.text, trimmedTokens, trimmedPrefix, true)) {
+        sawNonShrinkingTrim = true;
+        continue;
+      }
+      if (meta) {
+        meta.trimmed = true;
+        meta.nextSearchEnd = idx - 1;
+      }
+      return buildEvaluatedChunk(idx, candidateEnd, trimmedCard, false, attachShadow);
+    }
+    if (meta) meta.nextSearchEnd = widestOkStart - 1;
+    return reject(sawNonShrinkingTrim ? "card-not-smaller" : "card-rejected");
+  };
+
+  const draining = cutOptions.drain ||
+    (typeof cutOptions.totalTokens === "number" && cutOptions.totalTokens >= URGENT_TOKENS);
+  const MAX_ORDINARY_WINDOWS = 8;
+  const MAX_ORDINARY_STEPS = 48;
+  const trimOldestWindowToDeficit = (entry, deficitSaved) => {
+    if (!entry || entry.chunk.pointerOnly || deficitSaved <= 0) return entry;
+    const currentSaved = netSavedOf(entry.chunk.tokens, entry.chunk.card.text);
+    if (deficitSaved >= currentSaved) return entry;
+    const wStart = entry.startIndex;
+    const wEnd = entry.endIndex;
+    let runningTokens = 0;
+    let runningGain = 0;
+    for (let idx = wEnd; idx > wStart; idx -= 1) {
+      runningTokens += items[idx].tokens || 0;
+      if (items[idx].type !== "user" && items[idx].type !== "system") runningGain += items[idx].tokens || 0;
+      if (runningTokens < deficitSaved || runningGain < settings.chunkMin) continue;
+      if (classifications[idx].isGenuineUserBoundary) continue;
+      if (!cutOk(toolPairingBalancedBefore, session, nodes[idx])) continue;
+      if (!pointerSpanAllowed(items, idx, wEnd, cutOptions.engine)) continue;
+      const pcs = spanPieces(idx, wEnd);
+      const trimmedCard = buildCard(pcs.map((piece) => piece.text).join("\n"), liveText(idx, wEnd), pcs, extras);
+      if (trimmedCard.ok !== true) continue;
+      let prefix = 0;
+      for (let p = 0; p < idx; p += 1) prefix += priced[p].tokens;
+      if (!cardSavesEnough(trimmedCard.text, runningTokens, prefix, true)) continue;
+      const trimmedSaved = netSavedOf(runningTokens, trimmedCard.text);
+      if (trimmedSaved < deficitSaved) continue;
+      return {
+        chunk: buildEvaluatedChunk(idx, wEnd, trimmedCard, false, false),
+        startIndex: idx,
+        endIndex: wEnd,
+        saved: trimmedSaved,
+      };
+    }
+    return entry;
+  };
+  const packOldestWindowForward = (entry, maxPackEnd) => {
+    if (!entry || entry.chunk.pointerOnly) return entry;
+    const wStart = entry.startIndex;
+    let bestEnd = entry.endIndex;
+    let bestCard = entry.chunk.card;
+    let bestSaved = entry.saved;
+    let runningTokens = entry.chunk.tokens;
+    for (let idx = bestEnd + 1; idx <= maxPackEnd; idx += 1) {
+      if (isCheckpoint(session, nodes[idx])) break;
+      if (classifications[idx].isGenuineUserBoundary) break;
+      runningTokens += items[idx].tokens || 0;
+      if (runningTokens > settings.chunkMax) break;
+      if (!cutOk(toolPairingBalancedAfter, session, nodes[idx])) continue;
+      if (!pointerSpanAllowed(items, wStart, idx, cutOptions.engine)) break;
+      const pcs = spanPieces(wStart, idx);
+      const packedCard = buildCard(pcs.map((piece) => piece.text).join("\n"), liveText(wStart, idx), pcs, extras);
+      if (packedCard.ok !== true) break;
+      if (!cardSavesEnough(packedCard.text, runningTokens, entry.chunk.prefix, true)) continue;
+      const packedSaved = netSavedOf(runningTokens, packedCard.text);
+      if (packedSaved < bestSaved) continue;
+      bestEnd = idx;
+      bestCard = packedCard;
+      bestSaved = packedSaved;
+    }
+    if (bestEnd === entry.endIndex) return entry;
+    const packedChunk = buildEvaluatedChunk(wStart, bestEnd, bestCard, false, false);
+    return {
+      chunk: packedChunk,
+      startIndex: wStart,
+      endIndex: bestEnd,
+      saved: netSavedOf(packedChunk.tokens, packedChunk.card.text),
+    };
+  };
+  let untrimmedNonShrinkingFallback = null;
+  const resolveOrdinaryWindow = () => {
+    if (forceLongRead || end < first || isCheckpoint(session, nodes[end])) return null;
+    const planned = [];
+    let accumulatedSaved = 0;
+    let searchEnd = end;
+    let minSearchStart = Math.max(first, floorCard + 1);
+    for (let step = 0;
+         step < MAX_ORDINARY_STEPS && planned.length < MAX_ORDINARY_WINDOWS && searchEnd >= minSearchStart;
+         step += 1) {
+      const stepDiag = step === 0 ? ordinaryDiagnostics : {};
+      const picked = step === 0 && searchEnd === end && (!ordinaryPicked || ordinaryPicked.start >= minSearchStart)
+        ? ordinaryPicked
+        : selectCutIndexes(items, { ...cutOptions, minStart: minSearchStart, maxEnd: searchEnd, diagnostics: stepDiag });
+      if (!picked) break;
+      const meta = { nextSearchEnd: picked.start - 1, trimmed: false, nonShrinkingChunk: null };
+      const chunk = evaluateCandidate({
+        candidate: picked,
+        usedLongCut: false,
+        attachShadow: false,
+        requireSizeCheck: step > 0,
+        meta,
+      });
+      if (!chunk && step === 0 && !meta.trimmed && meta.nonShrinkingChunk && !untrimmedNonShrinkingFallback) {
+        untrimmedNonShrinkingFallback = meta.nonShrinkingChunk;
+      }
+      if (chunk) {
+        const startIndex = nodes.indexOf(chunk.start);
+        if (planned.length > 0 && startIndex < minSearchStart) break;
+        const endIndex = nodes.indexOf(chunk.end);
+        const saved = netSavedOf(chunk.tokens, chunk.card.text);
+        const entry = { chunk, startIndex, endIndex, saved };
+        const prevAccumulatedSaved = accumulatedSaved;
+        planned.push(entry);
+        accumulatedSaved += saved;
+        if (planned.length === 1) {
+          // Once the active user phase yields a valid cut, multi-window drain
+          // stays inside that user phase instead of crossing backward into an
+          // earlier user turn's cached prefix.
+          let phaseUserFloor = -1;
+          for (let idx = startIndex - 1; idx >= 0; idx -= 1) {
+            if (classifications[idx].isGenuineUserBoundary) {
+              phaseUserFloor = idx;
+              break;
+            }
+          }
+          minSearchStart = Math.max(minSearchStart, phaseUserFloor + 1);
+        }
+        const needsMoreDrain = draining &&
+          typeof cutOptions.totalTokens === "number" &&
+          cutOptions.totalTokens - accumulatedSaved > settings.keepRoundTokens;
+        if (!needsMoreDrain) {
+          if (planned.length > 1 && draining && typeof cutOptions.totalTokens === "number") {
+            const deficitSaved = cutOptions.totalTokens - settings.keepRoundTokens - prevAccumulatedSaved;
+            planned[planned.length - 1] = trimOldestWindowToDeficit(entry, deficitSaved);
+          }
+          break;
+        }
+      }
+      const nextEnd = Number.isInteger(meta.nextSearchEnd) ? Math.min(meta.nextSearchEnd, picked.end - 1) : picked.start - 1;
+      if (nextEnd >= searchEnd || nextEnd < minSearchStart) break;
+      searchEnd = nextEnd;
+    }
+    if (!planned.length) return null;
+    const oldest = planned[planned.length - 1];
+    return planned.length > 1 ? packOldestWindowForward(oldest, planned[0].endIndex) : oldest;
   };
 
   const selectOrdinary = () => {
-    for (const candidate of candidates) {
-      const result = evaluateCandidate(candidate);
-      if (result) return result;
+    if (forceLongRead) {
+      for (const candidate of candidates) {
+        const result = evaluateCandidate(candidate);
+        if (result) return result;
+      }
+      return skip(firstRejectReason || ordinaryDiagnostics.subReason || "no-legal-span");
     }
+    const ordinaryEntry = resolveOrdinaryWindow();
+    const longMeta = { nonShrinkingChunk: null };
+    const longChunk = longPicked
+      ? evaluateCandidate({
+          candidate: longPicked,
+          usedLongCut: true,
+          attachShadow: false,
+          recordReject: !ordinaryEntry,
+          meta: longMeta,
+        })
+      : null;
+    if (ordinaryEntry && longChunk) {
+      const longEndIndex = nodes.indexOf(longChunk.end);
+      const longSaved = netSavedOf(longChunk.tokens, longChunk.card.text);
+      const longFinishesDrain = !(draining &&
+        typeof cutOptions.totalTokens === "number" &&
+        cutOptions.totalTokens - longSaved > settings.keepRoundTokens);
+      if (longSaved > ordinaryEntry.saved &&
+          (longEndIndex <= ordinaryEntry.endIndex || longFinishesDrain)) {
+        return attachChunkShadow(longChunk);
+      }
+      return attachChunkShadow(ordinaryEntry.chunk);
+    }
+    if (ordinaryEntry) return attachChunkShadow(ordinaryEntry.chunk);
+    if (longChunk) return attachChunkShadow(longChunk);
+    const nonShrinking = untrimmedNonShrinkingFallback || longMeta.nonShrinkingChunk;
+    if (nonShrinking) return attachChunkShadow(nonShrinking);
     return skip(firstRejectReason || ordinaryDiagnostics.subReason || "no-legal-span");
   };
 
@@ -1475,7 +1789,14 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     if (event.type === "turn/end" && isCuttableTurnEnd(event)) completedTurns.set(event.data.turn, event.seq);
   }
   const evaluateHistorical = (candidate, roundMaxEnd = maxEnd) => {
-    const chunk = evaluateCandidate({ candidate, usedLongCut: false, boundaryItems, recordReject: false, maxEnd: roundMaxEnd });
+    const chunk = evaluateCandidate({
+      candidate,
+      usedLongCut: false,
+      boundaryItems,
+      recordReject: false,
+      maxEnd: roundMaxEnd,
+      attachShadow: false,
+    });
     if (!chunk) return null;
     const selected = nodes.slice(nodes.indexOf(chunk.start), nodes.indexOf(chunk.end) + 1);
     const closed = selected.every((seq) => {
@@ -1501,14 +1822,14 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     if (items.slice(start, roundEnd + 1).some((item) =>
       item.type === "tool" && item.tokens > cutOptions.pointerMax)) {
       const chunk = evaluateHistorical({ start, end: roundEnd, pointerOnly: true }, roundEnd);
-      if (chunk) return chunk;
+      if (chunk) return attachChunkShadow(chunk);
       continue;
     }
     const prefix = selectCutIndexes(boundaryItems, { ...cutOptions, minStart: first, maxEnd: roundEnd });
     const chunk = prefix ? evaluateHistorical(prefix, roundEnd) : null;
-    if (chunk) return chunk;
+    if (chunk) return attachChunkShadow(chunk);
   }
-  if (historical) return historical;
+  if (historical) return attachChunkShadow(historical);
   return selectOrdinary();
 }
 
@@ -2761,6 +3082,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
                   this.matchesTrustedRawIdentity(state.key, id, raw);
               },
               rawLookup: (id) => (id && this.permanentRawRefusalFor(state.key, id)) || this.rawSeen.get(`${state.key}\0${id}`),
+              estimateMessage: typeof this.ctx.tokenMeter?.estimateMessage === "function"
+                ? (message) => this.ctx.tokenMeter.estimateMessage(message)
+                : undefined,
               totalTokens: measured.totalTokens,
               drain,
               diagnostics,

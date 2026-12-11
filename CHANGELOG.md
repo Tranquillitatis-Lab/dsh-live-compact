@@ -1,5 +1,22 @@
 # 版本变更
 
+## 1.1.19
+
+聚焦解决长会话多失败工具与超大单轮排空中的三项压缩质量瓶颈，提升单刀有效净省量、降低重算 `rewrite` 并消除尾地板自锁。
+
+- **卡片引导的平衡右边界二分回缩（`index.js`）**：
+  - `evaluateCandidate()` 在 `[picked.start..candidateEnd]` 因跨过多个超 `TOOL_BUDGET`（2,400 字符）报错工具或未决决策句被 `buildCard` 拒切时，不再直接放弃整段 `32K` 普通候选退回早期小 `read` 轮次或尾端 `longPicked`，而是基于记忆化二分搜索在平衡 `allStarts` 右边界集合内回缩定位阻塞点前的最宽合法段，并重新核验真实用户硬边界、`trimmedGain >= chunkMin`、`trimmedTokens <= chunkMax`、`card.ok === true` 与净收缩守门（最宽 `ok` 段若未满足尺寸守门则继续窄化搜索；区分 `card-rejected` 与 `card-not-smaller`，并保留单候选未回缩 `card-not-smaller` 的既有 fail-closed 告警语义）。
+  - 左向扩展平衡回退前新增 `furthestExpanded` 守卫；`evaluateHistorical()` 延迟 `freshShadowFile`（`attachShadow: false`），仅在胜出返回时通过 `attachChunkShadow()` 分配 shadow 文件名。
+- **单轮 `>64K` 多趟 `drain` 最老窗口前向打包与尾地板防自锁（`index.js`）**：
+  - 新增 `resolveOrdinaryWindow()`（`MAX_ORDINARY_STEPS = 48`、`MAX_ORDINARY_WINDOWS = 8`）：按扣除卡片框架后的真实净省量 `netSavedOf`（`spanTokens - framedTokens`）左移搜集多趟平衡窗口，在当前活跃用户阶段已获得合法切段（`planned.length === 1`）后锁定 `minSearchStart` 不回跨 `lastUser` 破坏早期缓存前缀；通过 `trimOldestWindowToDeficit()` 裁剪最老窗口并通过 `packOldestWindowForward()` 向右打满至 `chunkMax`，使 Pass 1 优先在较老历史提交完整低水位切片，不再在最新尾端种下 `floorCard` 反锁早期历史。
+  - `selectOrdinary()` 调整 `longPicked` 抢占条件为 `longSaved > ordinaryEntry.saved && (longEndIndex <= ordinaryEntry.endIndex || longFinishesDrain)`，防止未完成排空的尾端 `longPicked` 提前封死更早的普通可切历史；`finishTurn()` 向 `selectNewestChunk()` 传入 `estimateMessage`。
+- **中文技术复合名词误判收紧（`plan.js`）**：
+  - `unresolvedAssistantDecision()` 将裸 `选择` 收紧为 `选择(?!器|框(?!架)|项(?!目)|菜单|列表|符(?!合))`，豁免 `选择器`（如 CSS 选择器）、`选择框`、`选择项`、`选择菜单`、`选择列表`、`选择符`，同时继续拦截 `选择项目`、`选择框架`、`选择符合` 及动词 `选择`。
+- **验证与三模型 60 题实测（评估冻结提交 `84f257f`）**：
+  - 独立只读代码复核 `PASS`（首轮 `0 P0 / 1 P1 / 5 P2` 全部修复并补 `test/candidate-1.1.19.mjs` 9 项回归，二轮复核 `0 P0 / 0 P1 / 0 P2`）。
+  - 全量 `npm run test:gate`（DSH `0.2.0-rc.2` / Cordis `4.0.5`）与 `npm run test:compat41`（DSH `0.2.2-rc.1` / Cordis `4.1.0`）均 **7/7** 独立门禁 + `turn-end-bridge` **28/28** + 主套件 **776/776** 零失败通过；历史 `120` 会话轮末回放 `0` 失败、省量 `+98.8%`、`rewrite -16.6%`、`card-rejected` 由 `21` 降至 `0`。
+  - **三模型 60 题 / 1,173 项实测通过**（DSH `0.2.0-rc.2` 串行同口径）：**`60/60 clean`**、`0` 次 `terminalOutputCaps`、**`60/60` 次 `spine-maintenance.jsonl` `completed` 零异常**、**`0` 次 `card-rejected` / `0` 次 `unbalanced-tool-pair`**；累计 **`68` 刀省下 `1,127,643` token（均 `16,583` tok/刀，较 `1.1.17` +128.9%、较 `1.1.14` 3.50×）**，`rewrite` `628,160`（`saved/rewrite = 1.80×`），步数加权平均上下文创历史新低 **`38,782`（较原版 −5.1%）**，总输出 **`1,414,375`（较原版 −2.4%）**，加权缓存 **`93.22%`（较 `1.1.17` +0.78 pp）**，整题 **`48/60`**、平均奖励 **`0.97183`（高于原版 `0.97148`）**。其中 **HY4 Flash** 达 **`18/20` 整题、`387/391` Rubric（98.98%）、`0.98824` 均奖与 `75,110` 峰值（−15.5%）四项历史最优**；**STEP-5** 达 **`16/20` 整题、`376/391` Rubric（超原版）、省 `487,424` tok（+87.7%）与 `436,974` 总输出历史最低**；**GLM-5.3 Flash** 达 **`14/20` 整题、`95.55%` 缓存（`1.1.16` 以来最高）、峰值压回 `89,758`（较原版 −21.6%、较 `1.1.18` −24.8%）并省下 `366,672` tok（`1.1.18` 的 3.46×，`rewrite` −46.5%）**。详见 [docs/benchmark-dsh-1.1.19.md](docs/benchmark-dsh-1.1.19.md)。
+
 ## 1.1.18
 
 面向 **#91**（长阶段 `chunkMax` 截断落进工具对中间导致小切永久停摆）的根因修复，同步纳入 **#85**（Electron 解包布局与独立运行时锚点解析）及 **#89**（默认关闭的切后静态用量快照环境变量 `SPINE_CARD_USAGE=1`）。
