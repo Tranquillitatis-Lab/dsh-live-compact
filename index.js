@@ -78,13 +78,29 @@ function startMaintenanceStatus(state, turn, turnEndSeq) {
   return observation;
 }
 
+const cancelledObservations = new WeakSet();
+
+function markObservationCancelled(observation, reason) {
+  if (!observation) return;
+  cancelledObservations.add(observation);
+  if (reason && !observation.reason) observation.reason = String(reason).slice(0, 200);
+}
+
+function setObservationReason(observation, reason) {
+  if (!observation || observation.reason || !reason) return;
+  observation.reason = String(reason).slice(0, 200);
+}
+
 function endMaintenanceStatus(observation, outcome, signal) {
   if (!observation) return;
   let result = "failed";
   if (outcome === true) result = "completed";
-  else if (signal?.aborted) result = "cancelled";
+  else if (signal?.aborted || cancelledObservations.has(observation)) result = "cancelled";
   else if (outcome === null) result = "deferred";
-  appendMaintenanceStatus(shadowDirectory(), { ...observation, result });
+  const record = result === "completed"
+    ? (({ reason: _ignored, ...rest }) => rest)(observation)
+    : observation;
+  appendMaintenanceStatus(shadowDirectory(), { ...record, result });
 }
 
 // DSH emits these user/message records as host bookkeeping. They are carried in
@@ -893,12 +909,12 @@ function maintenanceOperationSignal(agentSignal, timeoutSignal) {
     if (!controller.signal.aborted) controller.abort(timeoutSignal?.reason);
   };
   if (agentSignal) {
-    agentSignal.addEventListener("abort", forwardAgent, { once: true });
     if (agentSignal.aborted) forwardAgent();
+    else agentSignal.addEventListener("abort", forwardAgent, { once: true });
   }
   if (timeoutSignal) {
-    timeoutSignal.addEventListener("abort", forwardTimeout, { once: true });
     if (timeoutSignal.aborted) forwardTimeout();
+    else timeoutSignal.addEventListener("abort", forwardTimeout, { once: true });
   }
   return controller.signal;
 }
@@ -1103,12 +1119,17 @@ export { saveShadowImpl as saveShadow };
 // Tool pairs stay balanced. The newest settings.keepRounds finished rounds stay verbatim.
 // Under settings.chunkMin, return null.
 export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, context = {}) {
+  const diagnostics = context.diagnostics && typeof context.diagnostics === "object" ? context.diagnostics : null;
+  const skip = (subReason) => {
+    if (diagnostics) diagnostics.subReason = subReason;
+    return null;
+  };
   const settings = context.settings ?? readSettings();
   const decision = jobCutDecision(context.jobs || []);
-  if (!decision.cut) return null;
+  if (!decision.cut) return skip("active-job");
   const nodes = session.surface.nodes;
   const priced = measurement.nodes;
-  if (nodes.length === 0 || nodes.length !== priced.length) return null;
+  if (nodes.length === 0 || nodes.length !== priced.length) return skip("invalid-surface");
   const classifications = nodes.map((seq) => classifyUserEvent(session, seq));
   const first = session.eventAt(nodes[0])?.type === "system/message" ? 1 : 0;
   let end = priced.length - 1;
@@ -1117,14 +1138,18 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     if (isCheckpoint(session, nodes[index])) floorCard = index;
   }
   while (end >= first) {
-    if (floorCard >= 0 && end <= floorCard) return null;
+    if (floorCard >= 0 && end <= floorCard) return skip("at-checkpoint-floor");
     const event = session.eventAt(nodes[end]);
     const shortTail = event?.type === "assistant/message" || (event?.type === "user/message" && priced[end].tokens < 400);
     if (!shortTail) break;
     end -= 1;
   }
-  if (floorCard >= 0 && end <= floorCard) return null;
-  while (end >= first && !cutOk(toolPairingBalancedAfter, session, nodes[end])) end -= 1;
+  if (floorCard >= 0 && end <= floorCard) return skip("at-checkpoint-floor");
+  let trimmedUnbalancedEnd = false;
+  while (end >= first && !cutOk(toolPairingBalancedAfter, session, nodes[end])) {
+    trimmedUnbalancedEnd = true;
+    end -= 1;
+  }
   const visible = [];
   for (let index = first; index <= end; index += 1) {
     const event = session.eventAt(nodes[index]);
@@ -1147,22 +1172,25 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
   const newestLong = toolRounds.findLast((round) => roundHasLongRead(visible, round));
   const span = rounds.length ? { start: rounds[0].start, end: rounds.at(-1).end } : null;
   const cutEnd = span ? reservedCutEnd(visible[span.start].index, first) : null;
-  if (span && cutEnd === null) return null;
+  if (span && cutEnd === null) return skip("kept-rounds-only");
   if (cutEnd !== null) {
     end = cutEnd;
     while (end >= first && classifications[end].isGenuineUserBoundary && !(floorCard >= 0 && end - 1 <= floorCard)) end -= 1;
-    if (floorCard >= 0 && end <= floorCard) return null;
-    if (isCheckpoint(session, nodes[end])) return null;
+    if (floorCard >= 0 && end <= floorCard) return skip("at-checkpoint-floor");
+    if (isCheckpoint(session, nodes[end])) return skip("at-checkpoint-floor");
     while (end >= first && !cutOk(toolPairingBalancedAfter, session, nodes[end])) {
-      if (floorCard >= 0 && end - 1 <= floorCard) return null;
+      trimmedUnbalancedEnd = true;
+      if (floorCard >= 0 && end - 1 <= floorCard) return skip("unbalanced-tool-pair");
       end -= 1;
     }
-    if (floorCard >= 0 && end <= floorCard) return null;
+    if (floorCard >= 0 && end <= floorCard) return skip("at-checkpoint-floor");
   }
   const longSpan = !context.disableLongRead && newestLong && visible[newestLong.start].index > floorCard
     ? { start: visible[newestLong.start].index, end: visible[newestLong.end].index }
     : null;
-  if (!longSpan && (end < first || isCheckpoint(session, nodes[end]))) return null;
+  if (!longSpan && (end < first || isCheckpoint(session, nodes[end]))) {
+    return skip(trimmedUnbalancedEnd ? "unbalanced-tool-pair" : end < first ? "kept-rounds-only" : "at-checkpoint-floor");
+  }
   const spanPieces = (spanStart, spanEnd) => {
     const pieces = [];
     let pendingCommand = "";
@@ -1247,8 +1275,11 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     }
   }
   let ordinaryPicked = null;
+  const ordinaryDiagnostics = {};
   if (end >= first && !isCheckpoint(session, nodes[end])) {
-    ordinaryPicked = selectCutIndexes(items, cutOptions);
+    ordinaryPicked = selectCutIndexes(items, { ...cutOptions, diagnostics: ordinaryDiagnostics });
+  } else {
+    ordinaryDiagnostics.subReason = end < first ? "kept-rounds-only" : "at-checkpoint-floor";
   }
   const candidates = [];
   const addCandidate = (candidate, usedLongCut) => {
@@ -1271,7 +1302,12 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     addCandidate(ordinaryPicked, false);
     addCandidate(longPicked, true);
   }
-  const evaluateCandidate = ({ candidate, usedLongCut, boundaryItems = items }) => {
+  let firstRejectReason = null;
+  const evaluateCandidate = ({ candidate, usedLongCut, boundaryItems = items, recordReject = true }) => {
+    const reject = (reason) => {
+      if (recordReject && !firstRejectReason && reason) firstRejectReason = reason;
+      return null;
+    };
     const picked = { ...candidate };
     if (picked.pointerOnly) {
       const result = session.eventAt(nodes[picked.end]);
@@ -1286,13 +1322,20 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
           }
         }
       }
-      if (pairStart < 0) return null;
-      if (usedLongCut && pairStart < longSpan.start) return null;
-      if (!pointerSpanAllowed(boundaryItems, pairStart, picked.end, cutOptions.engine)) return null;
-      if (!cutOk(toolPairingBalancedBefore, session, nodes[pairStart])) return null;
+      if (pairStart < 0) return reject("unbalanced-tool-pair");
+      let pairEnd = picked.end;
+      const maxPairEnd = Math.min(usedLongCut ? longSpan.end : end, boundaryItems.length - 1);
+      while (pairEnd < maxPairEnd && !cutOk(toolPairingBalancedAfter, session, nodes[pairEnd])) {
+        pairEnd += 1;
+      }
+      if (!cutOk(toolPairingBalancedAfter, session, nodes[pairEnd])) return reject("unbalanced-tool-pair");
+      if (usedLongCut && (pairStart < longSpan.start || pairEnd > longSpan.end)) return reject("pointer-disallowed");
+      if (!pointerSpanAllowed(boundaryItems, pairStart, pairEnd, cutOptions.engine)) return reject("pointer-disallowed");
+      if (!cutOk(toolPairingBalancedBefore, session, nodes[pairStart])) return reject("unbalanced-tool-pair");
       picked.start = pairStart;
+      picked.end = pairEnd;
     }
-    if (usedLongCut && (picked.start < longSpan.start || picked.end > longSpan.end)) return null;
+    if (usedLongCut && (picked.start < longSpan.start || picked.end > longSpan.end)) return reject("pointer-disallowed");
 
     // 1.0.6 selected the newest legal end, then grew the cut left until the
     // 32K rail, a user/checkpoint, an unbalanced tool pair, or an incomplete
@@ -1326,14 +1369,14 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
         expandedTokens -= priced[expandedStart].tokens || 0;
         expandedStart += 1;
       }
-      if (expandedStart > picked.end) return null;
+      if (expandedStart > picked.end) return reject("unbalanced-tool-pair");
       picked.start = expandedStart;
     }
     const start = picked.start;
     const candidateEnd = picked.end;
     const tokens = items.slice(start, candidateEnd + 1).reduce((sum, item) => sum + item.tokens, 0);
     const pieces = spanPieces(start, candidateEnd);
-    if (picked.pointerOnly && pieces.some((piece) => piece.role === "tool" && isToolFailure(piece.text, piece.isError))) return null;
+    if (picked.pointerOnly && pieces.some((piece) => piece.role === "tool" && isToolFailure(piece.text, piece.isError))) return reject("pointer-tool-error");
     let card = picked.pointerOnly
       ? {
         ok: true,
@@ -1344,8 +1387,8 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
         rawPaths: pieces.flatMap((piece) => (piece?.raw?.ok && piece.raw.path ? [piece.raw.path] : [])),
       }
       : buildCard(pieces.map((piece) => piece.text).join("\n"), liveText(start, candidateEnd), pieces, extras);
-    if (card.ok !== true) return null;
-    if (!cutOk(toolPairingBalancedAfter, session, nodes[candidateEnd])) return null;
+    if (card.ok !== true) return reject("card-rejected");
+    if (!cutOk(toolPairingBalancedAfter, session, nodes[candidateEnd])) return reject("unbalanced-tool-pair");
     let after = 0;
     for (let index = candidateEnd + 1; index < priced.length; index += 1) after += priced[index].tokens;
     // `keptTokens` must describe retained rounds to the right of the actual
@@ -1371,7 +1414,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
       const result = evaluateCandidate(candidate);
       if (result) return result;
     }
-    return null;
+    return skip(firstRejectReason || ordinaryDiagnostics.subReason || "no-legal-span");
   };
 
   // A local or addressless route can drain its previous completed phase
@@ -1391,7 +1434,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     if (event.type === "turn/end" && isCuttableTurnEnd(event)) completedTurns.set(event.data.turn, event.seq);
   }
   const evaluateHistorical = (candidate) => {
-    const chunk = evaluateCandidate({ candidate, usedLongCut: false, boundaryItems });
+    const chunk = evaluateCandidate({ candidate, usedLongCut: false, boundaryItems, recordReject: false });
     if (!chunk) return null;
     const selected = nodes.slice(nodes.indexOf(chunk.start), nodes.indexOf(chunk.end) + 1);
     const closed = selected.every((seq) => {
@@ -2464,13 +2507,21 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   async finishTurn(agent, events, options = {}) {
-    if (this.standDown?.()) return null;
+    if (this.standDown?.()) {
+      setObservationReason(options.observation, "stand-down");
+      return null;
+    }
     const settings = readSettings(this.liveConfig);
     const state = this.stateFor(agent);
-    if (state.maintenanceAbort?.signal.aborted) return false;
+    if (state.maintenanceAbort?.signal.aborted) {
+      markObservationCancelled(options.observation, "maintenance-aborted");
+      return false;
+    }
     const ownedAbort = state.maintenanceAbort ? null : new AbortController();
     if (ownedAbort) state.maintenanceAbort = ownedAbort;
-    const signal = AbortSignal.any([AbortSignal.timeout(30000), state.maintenanceAbort.signal]);
+    const timeoutSignal = AbortSignal.timeout(30000);
+    const signal = AbortSignal.any([timeoutSignal, state.maintenanceAbort.signal]);
+    const abortReason = () => (timeoutSignal.aborted ? "timeout" : "maintenance-aborted");
     let observation = options.observation;
     let outcome = false;
     try {
@@ -2530,18 +2581,32 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       await this.flushPendingCaptures(agent.session);
       const jobs = collectJobs(ev);
       const calls = indexToolCalls(ev);
+      let enteredMaintenance = false;
+      let stoodDown = false;
+      let cancelled = false;
       try {
         // The driver awaits turn-stopping before it writes turn/end and may
         // dispose the session immediately afterwards. During that hook the
         // driver owns the session and its abort is forwarded above.
         const runMaintenance = options.stoppingTurn !== undefined ? (job) => job() : agent.runMaintenance.bind(agent);
         await runMaintenance(async (agentSignal) => {
-          if (this.standDown?.() || signal.aborted) return;
+          enteredMaintenance = true;
+          if (this.standDown?.()) {
+            stoodDown = true;
+            setObservationReason(observation, "stand-down");
+            return;
+          }
+          if (signal.aborted) {
+            cancelled = true;
+            markObservationCancelled(observation, abortReason());
+            return;
+          }
           // DSH disposes a completed CLI agent by aborting maintenance with the
           // lifecycle marker `{ kind: "disposed" }`. A local cut has already
           // started at that point, so let it finish under the bounded timeout;
           // user/host cancellation reasons still abort the operation.
           const op = maintenanceOperationSignal(agentSignal, signal);
+          try {
           const markCompleted = () => {
             if (!op.aborted && !signal.aborted) maintenanceCompleted = true;
           };
@@ -2610,6 +2675,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             const measured = measurement;
             if (drain && measured.totalTokens <= settings.keepRoundTokens) break;
             let historicalRetryable = false;
+            const diagnostics = {};
             const chunk = selectNewestChunk(agent.session, measured, state.key, {
               settings,
               engine: resolved.engine,
@@ -2644,6 +2710,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               rawLookup: (id) => (id && this.permanentRawRefusalFor(state.key, id)) || this.rawSeen.get(`${state.key}\0${id}`),
               totalTokens: measured.totalTokens,
               drain,
+              diagnostics,
             });
             if (historicalRetryable) {
               catchup.retryRequested = true;
@@ -2655,19 +2722,23 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               // transiently unreadable historical round behind the floor,
               // even after the retry scheduling budget is exhausted.
               maintenanceFailed = true;
+              setObservationReason(observation, "historical-raw-retryable");
               break;
             }
             if (chunk === null) {
+              const extra = diagnostics.subReason ? { subReason: diagnostics.subReason } : {};
               if (drain && measured.totalTokens > settings.keepRoundTokens) {
                 this.recordDecision(state, {
                   phase: "cut-skip",
                   reason: "no-legal-span",
+                  ...extra,
                   totalTokens: measured.totalTokens,
                   drain: true,
                 });
-                this.ctx.logger?.warn?.(`spine drain stopped at ${measured.totalTokens}; no legal span`);
+                const detail = diagnostics.subReason ? ` (${diagnostics.subReason})` : "";
+                this.ctx.logger?.warn?.(`spine drain stopped at ${measured.totalTokens}; no legal span${detail}`);
               } else {
-                this.recordDecision(state, { phase: "cut-skip", reason: "no-legal-span", totalTokens: measured.totalTokens, drain: false });
+                this.recordDecision(state, { phase: "cut-skip", reason: "no-legal-span", ...extra, totalTokens: measured.totalTokens, drain: false });
                 this.ctx.logger?.debug?.("spine cut skipped");
               }
               break;
@@ -2683,6 +2754,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               const committed = await this.commitSelectedSpan(agent, chunk, op, { drain, turn: options.stoppingTurn });
               if (committed === false) {
                 maintenanceFailed = true;
+                setObservationReason(observation, "commit-returned-false");
                 break;
               }
               measurement = this.ctx.tokenMeter.measure(agent.session);
@@ -2721,12 +2793,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
                 }
               }
               maintenanceFailed = true;
+              setObservationReason(observation, message || "cut-failed");
               this.recordDecision(state, { phase: "cut", result: "failed", reason: message, drain });
               this.ctx.logger?.warn?.(`spine cut failed: ${message}`);
               break;
             }
             if (!reduced) {
               maintenanceFailed = true;
+              setObservationReason(observation, "cut-did-not-reduce");
               this.ctx.logger?.warn?.(`spine cut did not reduce ${before}; leaving the prefix for the gate`);
               break;
             }
@@ -2742,14 +2816,38 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             state.rawCutRetryAttempts = 0;
             markCompleted();
           }
+          } finally {
+            if (!maintenanceCompleted && (op.aborted || signal.aborted)) {
+              cancelled = true;
+              markObservationCancelled(observation, signal.aborted ? abortReason() : "agent-aborted");
+            }
+          }
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        if (signal.aborted || cancelled) {
+          cancelled = true;
+          markObservationCancelled(observation, abortReason());
+        } else {
+          setObservationReason(observation, message || "maintenance-error");
+        }
         this.ctx.logger?.warn?.(`spine after-turn skipped: ${message}`);
       } finally {
         state.localOnly = false;
       }
-      outcome = maintenanceCompleted;
+      if (stoodDown) {
+        outcome = null;
+      } else {
+        if (!maintenanceCompleted && !cancelled) {
+          if (signal.aborted) {
+            cancelled = true;
+            markObservationCancelled(observation, abortReason());
+          } else if (!enteredMaintenance) {
+            setObservationReason(observation, "maintenance-not-entered");
+          }
+        }
+        outcome = maintenanceCompleted;
+      }
       return outcome;
     } finally {
       if (ownedAbort && state.maintenanceAbort === ownedAbort) state.maintenanceAbort = null;

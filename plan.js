@@ -882,6 +882,100 @@ function balanced(items, start, end) {
   return true;
 }
 
+function findOversizedTool(items, end, stopAt, { pointerMax, crossUser, excludeIndex = -1 }) {
+  for (let index = end; index >= stopAt; index -= 1) {
+    if (items[index].checkpoint) break;
+    if (!crossUser && isUserBoundary(items[index])) break;
+    if (index === excludeIndex) continue;
+    if (items[index].type === "tool" && (items[index].tokens || 0) > pointerMax) {
+      return { start: index, end: index, pointerOnly: true, gain: 0 };
+    }
+  }
+  return null;
+}
+
+function retreatBalancedEnd(items, end, stopAt, { crossUser }) {
+  let cursor = end;
+  while (cursor >= stopAt && items[cursor].balancedAfter === false) {
+    if (items[cursor].checkpoint) return -1;
+    if (!crossUser && isUserBoundary(items[cursor])) return -1;
+    cursor -= 1;
+  }
+  if (cursor < stopAt) return -1;
+  if (items[cursor].checkpoint) return -1;
+  if (!crossUser && isUserBoundary(items[cursor])) return -1;
+  return cursor;
+}
+
+function skipUnbalancedGroup(items, start, stopAt, { crossUser }) {
+  let cursor = start - 1;
+  while (cursor >= stopAt) {
+    if (items[cursor].checkpoint) return -1;
+    if (!crossUser && isUserBoundary(items[cursor])) return -1;
+    if (items[cursor].balancedBefore !== false) return cursor - 1;
+    cursor -= 1;
+  }
+  return -1;
+}
+
+function selectBalancedSpan(items, initialEnd, stopAt, { crossUser, chunkMin, chunkMax, lastUser = -1 }) {
+  let end = initialEnd;
+  let sawUnbalanced = false;
+  let sawAboveMax = false;
+  let sawIncludesLastUser = false;
+  while (end >= stopAt) {
+    const alignedEnd = retreatBalancedEnd(items, end, stopAt, { crossUser });
+    if (alignedEnd < stopAt) {
+      if (items[end].balancedAfter === false) sawUnbalanced = true;
+      break;
+    }
+    if (alignedEnd !== end) sawUnbalanced = true;
+    end = alignedEnd;
+    if (cutCrossesNewerCheckpoint(items, end)) return { span: null, reason: "newer-checkpoint" };
+    if ((items[end].tokens || 0) > chunkMax) {
+      sawAboveMax = true;
+      end -= 1;
+      if (end >= stopAt && (items[end].checkpoint || (!crossUser && isUserBoundary(items[end])))) break;
+      continue;
+    }
+    const raw = expandBack(items, end, stopAt, { crossUser, chunkMax });
+    let start = Math.max(stopAt, raw.start);
+    while (start <= end && (items[start].balancedBefore === false
+        || (start > raw.start && isUserBoundary(items[start])))) {
+      if (items[start].balancedBefore === false) sawUnbalanced = true;
+      start += 1;
+    }
+    if (start <= end) {
+      const tokens = spanTokens(items, start, end);
+      const gain = nonUserGain(items, start, end);
+      if (tokens <= chunkMax && gain >= chunkMin && balanced(items, start, end)) {
+        if (lastUser >= start && lastUser <= end) {
+          sawIncludesLastUser = true;
+        } else {
+          return { span: { start, end, tokens, gain }, reason: null };
+        }
+      } else if (tokens > chunkMax) {
+        sawAboveMax = true;
+      }
+    }
+    // If trimming an unbalanced leading edge drops the candidate below chunkMin
+    // (for example, a single multi-node tool-call/result group exceeds chunkMax
+    // jointly while neither node exceeds pointerMax), step left past that
+    // indivisible group and look for the newest balanced span before it.
+    if (raw.start < start && items[raw.start].balancedBefore === false) {
+      const prevEnd = skipUnbalancedGroup(items, raw.start, stopAt, { crossUser });
+      if (prevEnd < stopAt || prevEnd >= end) break;
+      end = prevEnd;
+      continue;
+    }
+    break;
+  }
+  if (sawUnbalanced) return { span: null, reason: "unbalanced-tool-pair" };
+  if (sawAboveMax) return { span: null, reason: "above-chunk-max" };
+  if (sawIncludesLastUser) return { span: null, reason: "includes-last-user" };
+  return { span: null, reason: "below-chunk-min" };
+}
+
 export function selectCutIndexes(items, {
   engine = "cloud",
   chunkMin = 1000,
@@ -892,72 +986,77 @@ export function selectCutIndexes(items, {
   totalTokens,
   drain = false,
   urgentTokens = 48000,
+  diagnostics = null,
 } = {}) {
-  if (!items?.length) return null;
+  const skip = (subReason) => {
+    if (diagnostics && typeof diagnostics === "object") diagnostics.subReason = subReason;
+    return null;
+  };
+  if (!items?.length) return skip("empty");
   const cloud = engine !== "local";
   // 云端平时不切。已有的 48000 紧急线，或调用方已经开启的收尾，才选切点。
   // Ordinary cloud turns do not cut. The existing 48000 line, or an explicit drain, selects a span.
   const draining = drain || (typeof totalTokens === "number" && totalTokens >= urgentTokens);
-  if (cloud && !draining) return null;
+  if (cloud && !draining) return skip("not-draining");
   const lowerBound = Math.max(0, minStart);
   const limit = maxEnd === null ? items.length - 1 : maxEnd;
-  if (limit < lowerBound) return null;
+  if (limit < lowerBound) return skip("empty");
   const lastUser = items.reduce((found, item, index) => (isUserBoundary(item) ? index : found), -1);
   const firstUser = items.findIndex(isUserBoundary);
   const floor = firstUser >= 0 ? firstUser + 1 : 0;
   let end = walkOffTail(items, limit);
-  if (end < lowerBound) return null;
+  if (end < lowerBound) return skip("tail-only");
   // 切点右边还有卡片，说明这一刀在已缓存前缀里。不切。
   // A checkpoint to the right means this span is inside the cached prefix. Do not cut.
-  if (cutCrossesNewerCheckpoint(items, end)) return null;
+  if (cutCrossesNewerCheckpoint(items, end)) return skip("newer-checkpoint");
   if (!cloud) {
-    if (lastUser >= 0 && end <= lastUser) return null;
+    if (lastUser >= 0 && end <= lastUser) return skip("before-last-user");
+    const localStop = Math.max(lowerBound, floor, lastUser + 1);
+    if (end < localStop) return skip("tail-only");
     if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool") return { start: end, end, pointerOnly: true, gain: 0 };
-    if ((items[end].tokens || 0) > chunkMax) return null;
-    const local = expandBack(items, end, Math.max(lowerBound, floor, lastUser), { crossUser: false, chunkMax });
-    if (local.gain < chunkMin || !balanced(items, local.start, local.end)) return null;
-    return local;
+    const localPointer = findOversizedTool(items, end, localStop, { pointerMax, crossUser: false });
+    const local = selectBalancedSpan(items, end, localStop, { crossUser: false, chunkMin, chunkMax, lastUser });
+    if (local.span) return local.span;
+    if (localPointer) return localPointer;
+    return skip(local.reason);
   }
-  let pointer = null;
-  for (let index = end; index >= lowerBound; index -= 1) {
-    if (items[index].checkpoint || isUserBoundary(items[index])) break;
-    if (items[index].type === "tool" && (items[index].tokens || 0) > pointerMax) {
-      pointer = { start: index, end: index, pointerOnly: true, gain: 0 };
-      break;
-    }
-  }
+  const phaseStop = lastUser >= 0 && end > lastUser ? Math.max(lowerBound, lastUser + 1) : lowerBound;
+  const pointer = findOversizedTool(items, end, phaseStop, { pointerMax, crossUser: false });
   if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool") return { start: end, end, pointerOnly: true, gain: 0 };
-  const phase = expandBack(items, end, lowerBound, { crossUser: false, chunkMax });
-  // First prefer the newest phase after the latest user boundary.
-  // Prefer the newest phase after the latest user boundary.
-  if (phase.gain >= chunkMin) {
-    if (phase.tokens <= chunkMax && balanced(items, phase.start, phase.end)
-        && !(lastUser >= phase.start && lastUser <= phase.end)) return phase;
-    return null;
-  }
+  const phase = selectBalancedSpan(items, end, phaseStop, { crossUser: false, chunkMin, chunkMax, lastUser });
+  // Prefer the newest balanced phase after the latest user boundary, falling
+  // back to an oversized tool pointer in that same phase instead of discarding
+  // the cut with bare null.
+  if (phase.span) return phase.span;
+  if (pointer) return pointer;
 
   // Cloud sessions may have several independent user tasks. If the newest
-  // phase is too small, retreat before the latest user and compact an older
-  // tool span. Keep the latest user itself out of the span; older user
-  // messages remain as JSON lines in the card so their constraints survive.
+  // phase is too small (or holds no legal balanced span), retreat before the
+  // latest user and compact an older tool span. Keep the latest user itself
+  // out of the span; older user messages remain as JSON lines in the card so
+  // their constraints survive.
   // Local sessions deliberately keep the old strict no-cross-user behavior.
   end = retreatBefore(items, end, lastUser);
-  if (end < lowerBound || end < floor) return pointer;
+  const crossUserFloor = Math.max(lowerBound, floor);
+  if (end < crossUserFloor) return skip(phase.reason);
   // Retreating before the latest user can move the candidate to the left of
   // a newer checkpoint. That span is already in the cached prefix and is not
   // a legal fallback cut.
-  if (cutCrossesNewerCheckpoint(items, end)) return pointer;
+  if (cutCrossesNewerCheckpoint(items, end)) {
+    return skip(phase.reason === "below-chunk-min" ? "newer-checkpoint" : phase.reason);
+  }
   if ((items[end].tokens || 0) > pointerMax && items[end].type === "tool") {
     return { start: end, end, pointerOnly: true, gain: 0 };
   }
-  const crossUserFloor = Math.max(lowerBound, floor);
-  const extended = expandBack(items, end, crossUserFloor - 1, { crossUser: true, chunkMax });
-  if (extended.start < crossUserFloor) extended.start = crossUserFloor;
-  extended.gain = nonUserGain(items, extended.start, extended.end);
-  extended.tokens = spanTokens(items, extended.start, extended.end);
-  if (extended.tokens > chunkMax || extended.gain < chunkMin || !balanced(items, extended.start, extended.end)) return pointer;
-  if (lastUser >= extended.start && lastUser <= extended.end) return pointer;
-  return extended;
+  const extendedPointer = findOversizedTool(items, end, crossUserFloor, {
+    pointerMax,
+    crossUser: true,
+    excludeIndex: lastUser,
+  });
+  const extended = selectBalancedSpan(items, end, crossUserFloor, { crossUser: true, chunkMin, chunkMax, lastUser });
+  if (extended.span) return extended.span;
+  if (extendedPointer) return extendedPointer;
+  return skip(phase.reason !== "below-chunk-min" ? phase.reason : extended.reason);
 }
 
 // pointerOnly 扩到 tool-call 之后，这一段仍不能包含最后一条 user 或 checkpoint。
