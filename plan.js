@@ -1381,7 +1381,7 @@ function hasProtectedToolFact(line) {
 function unresolvedAssistantDecision(line) {
   const text = String(line || "");
   if (/方案\s*[A-Za-z0-9]/.test(text)) return true;
-  if (/(?:决定|采用|选用|选择|固定为|改用|切换到|定为)/.test(text)) return true;
+  if (/(?:决定|采用|选用|固定为|改用|切换到|定为)|选择(?!器|框(?!架)|项(?!目)|菜单|列表|符(?!合))/.test(text)) return true;
   return /\b(?:pinned\s+to|decid(?:e|ed|es)|adopt(?:ed|s)?|selected|choose|chosen|will\s+use|must\s+use)\b/i.test(text);
 }
 
