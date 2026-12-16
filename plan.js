@@ -1440,6 +1440,21 @@ function isSelectionNoun(before, after) {
     /^(?:$|[，。；、：,.!?！？）”」】]|[和或](?:正|多样)选择|均|有关|信号|压力|证据|作用)/u.test(after);
 }
 
+function isDescriptiveSelection(before, after) {
+  // A descriptive noun needs evidence on both sides. Never exempt an
+  // entire line: a second verb on it can still be an unresolved decision.
+  const end = /^(?:\*\*)?(?:$|[，。；、：,.!?！？）”」】])/u;
+  if (/与构件$/u.test(before) && /^无关/u.test(after)) return true;
+  if (/不是构件$/u.test(before) && /^错了/u.test(after)) return true;
+  if (!/(?:正|多样)$/.test(before)) return false;
+  if (/(?:并非|显著|无)正$/u.test(before) && end.test(after.replace(/^信号/u, ""))) return true;
+  if (/阵发性多样$/u.test(before) && end.test(after)) return true;
+  if (/冬眠正$/u.test(before) && /^位点/u.test(after) && end.test(after.slice(2))) return true;
+  if (/的正$/u.test(before) && /^结论(?:还|尚|已)/u.test(after)) return true;
+  if (/(?:列出|→\s*出)正$/u.test(before) && /^表/u.test(after) && end.test(after.slice(1))) return true;
+  return false;
+}
+
 function unresolvedAssistantDecision(line) {
   const text = String(line || "");
   if (/方案\s*[A-Za-z0-9]/.test(text)) return true;
@@ -1454,11 +1469,17 @@ function unresolvedAssistantDecision(line) {
         !/(?:^|[。！？；])\s*(?:这个|该|这些|上述)?(?:因素|参数|变量|条件|系数)$/u.test(before) ||
         !/^了(?:数值|取值|变化|适用)范围(?:$|[，。；,.!?！？])/u.test(after)) return true;
   }
+  // A follow-up question may be on a separate line from the noun.
+  // Require an explicit action or a choice, not just a question with 还是.
+  if (text.includes("还是") && /[？?]/.test(text)) {
+    if (/(?:继续|保留|撤回|暂停|停止|取消|执行|等待|重试|跳过)\s*[，,、]?\s*还是/u.test(text)) return true;
+    if (text.includes("选择") && /(?:[，,、]\s*还是|(?:是|要|先|选|继续|保留)[^。！？?]{1,48}还是)/u.test(text)) return true;
+  }
   for (const { index } of text.matchAll(/选择/g)) {
     // Bound the context even for very long tool-adjacent assistant lines.
     const before = text.slice(Math.max(0, index - 24), index);
     const after = text.slice(index + 2, index + 18);
-    if (!isSelectionNoun(before, after)) return true;
+    if (!isSelectionNoun(before, after) && !isDescriptiveSelection(before, after)) return true;
   }
   return /\b(?:pinned\s+to|decid(?:e|ed|es)|adopt(?:ed|s)?|selected|choose|chosen|will\s+use|must\s+use)\b/i.test(text);
 }

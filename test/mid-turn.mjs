@@ -53,7 +53,13 @@ test("default pre-step makes exactly one cut before the next request and keeps f
   await run();
   assert.equal(f.summaries().length, 1);
   const rows = readFileSync(join(h.root, "spine-decisions.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
-  assert.equal(rows.find(r => r.phase === "cut" && r.result === "committed")?.trigger, "mid-turn");
+  const decision = rows.find(r => r.phase === "cut" && r.result === "committed");
+  assert.equal(decision?.trigger, "mid-turn");
+  const cut = JSON.parse(readFileSync(join(h.root, "spine-cuts.jsonl"), "utf8"));
+  assert.equal(cut.trigger, "mid-turn");
+  assert.ok(Number.isSafeInteger(cut.stepEndSeq));
+  assert.equal(cut.stepEndSeq, decision.stepEndSeq);
+  assert.equal(cut.saved, decision.saved);
   await engine.runTurnStoppingMaintenance(agent, controller.signal, 2);
   assert.ok(state.lastStoppingTurnStartSeq >= 0);
 });
@@ -424,6 +430,23 @@ test("a final card cost veto skips cleanly without spending the turn budget", as
   assert.deepEqual(budget.charges, []);
   const rows = readFileSync(join(h.root, "spine-maintenance.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
   assert.equal(rows.at(-1).result, "completed");
+});
+
+test("an invalid final mid-turn estimate does not reserve budget or emit a cut", async t => {
+  const { engine, agent, ctx, f, run, h } = setup(t);
+  const before = f.session.seq;
+  const summarize = engine.summarize.bind(engine);
+  engine.summarize = async (...args) => {
+    const summary = await summarize(...args);
+    ctx.tokenMeter.estimateMessage = () => NaN;
+    return summary;
+  };
+  await run();
+  assert.equal(f.session.seq, before);
+  assert.deepEqual(engine.stateFor(agent).midTurnBudget.charges, []);
+  const rows = readFileSync(join(h.root, "spine-decisions.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.ok(rows.some(row => row.trigger === "mid-turn" && row.reason === "invalid-estimate"));
+  assert.equal(rows.some(row => row.result === "committed"), false);
 });
 
 test("a flush failure after surface replacement still charges the rewrite", async t => {

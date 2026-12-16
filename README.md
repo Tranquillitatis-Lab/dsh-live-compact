@@ -138,7 +138,7 @@ Issue #19 里下一轮输入回到 21 万到 24 万、前缀被打掉的那一�
 
 单个成功或状态未知的工具结果超过 3.2 万 token 才只留指针，并连同对应调用一起换掉。已识别的失败结果不走只留指针分支。要自己调，启动前设 `SPINE_POINTER_TOKENS`，例如 `8000`。不按占比算。
 
-小切的停切线是 65 万。窗口更大时，过了 65 万仍会停掉小切。同一次收尾可以连切。一次收尾只记一次：第一刀之后的前缀，减去后面几刀省下的。`dsh-live-compact stats` 的 `rewrite` 用这个数。逐刀明细在 shadow 目录的 `spine-cuts.jsonl`，只有序号、token 和切点，没有消息原文。没有「省下的必须盖过重写」这种门槛。加了会把同一次收尾里后面的刀切掉。
+默认停切线是 65 万 token。轮中小切要求预计净减量覆盖预计重写量，并受频率和累计预算限制。轮末维护可以连切，重写量按第一刀后需重写的后缀减去后续各刀净减量估算，下限为零，每次维护只记一次。
 
 提交小切前重新检查 checkpoint、用户边界和工具配对；等待期间出现的新消息也会重新检查。
 
@@ -224,7 +224,7 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 | `SPINE_CHUNK_MAX` | 32000（`RAIL_TOKENS`） | 一刀最多包含的 token 数，也是指针阈值的默认值。 |
 | `SPINE_COOLDOWN_MS` | 0 | 官方压缩后的额外时间窗口；仅正数开启，未设置、空串、非数字、0 或负数均关闭。 |
 | `SPINE_SHADOW_DIR` | `~/.dsh/compaction-spine/shadow` | 备份目录；设了 `DSH_HOME` 时以它替代 `~/.dsh`。 |
-| `SPINE_CARD_USAGE` | 关闭 | **实验项（#89）**：仅 `1` 开启；在普通小切卡片的 `Matched lines:` 后追加一行切后静态上下文用量估算（缺失 `contextWindow` 或触碰尺寸 / 1% `drain` 守门时静默省略）。 |
+| `SPINE_CARD_USAGE` | 关闭 | **实验项（#89）**：仅 `1` 开启；在普通小切卡片的 `Matched lines:` 后追加一行切后静态上下文用量估算（缺失 `contextWindow`、额外估算失败或触碰收益、尺寸、重写预算限制时省略）。 |
 | `SPINE_SHADOW_SINGLE_PROCESS` | 关闭 | 仅 `1` 开启专用目录契约；必须另设专用 `SPINE_SHADOW_DIR`，详见下文。 |
 | `SPINE_SHADOW_MAX_BYTES` | 268435456 | 正数直接作为备份字节上限，优先于 `SPINE_SHADOW_MAX_MB`。 |
 | `SPINE_SHADOW_MAX_MB` | 256 | 未设置正数字节上限时，按 MB 设置备份上限。 |
@@ -298,7 +298,9 @@ DSH-TUI 先不要装。本包已补预设压缩隔离组的接管；TUI 仍需�
 
 `spine-maintenance.jsonl` 在已有 shadow 目录记录轮末维护状态。同一个 `operation` 对应一次尝试，`deferred` 表示补抓未结束，`completed` 的 `cuts` 是该次提交的小切数。宿主拒绝模型压力预算时，配置原因会写入 `spine-decisions.jsonl`。
 
-`dsh-live-compact stats` 的 `saved` 是切完当下少掉的 token，`rewrite` 是同一次收尾实际要重写的尾巴，只记一次。同一步连切不会按刀数把尾巴乘上去。这两个数口径不同，比值不是盈亏。桌面端没有终端，`rg "spine cut"` 只在终端输出里找得到。每个 shadow 根的 `spine-cuts.jsonl` 最多保留 1 MiB 最近的完整逐刀明细，累计计数记录在 `spine-stats.json`。
+`dsh-live-compact stats` 中的 `saved` 是小切前后减少的 token，`rewrite` 是需要重写的后缀估算。两者都不能直接换算成计费节省。每个 shadow 根的 `spine-cuts.jsonl` 最多保留 1 MiB 最近的完整逐刀记录，累计计数在 `spine-stats.json`。
+
+从 1.1.22 候选起，逐刀记录的 `trigger` 区分 `mid-turn`（轮中）和 `turn-end`（轮末）。轮中的 `stepEndSeq` 对应本次触发的步骤结束事件，可与 `spine-decisions.jsonl` 对照。判断是否影响当前任务，还要核对同轮是否有后续模型调用和用量回执。历史记录缺少这些字段时，不能据此推断触发阶段。
 
 POSIX 备份目录所在的文件系统须实际强制 0700/0600 权限。插件会读回目录及文件的权限，并在写正文前拒绝权限不符的备份。
 

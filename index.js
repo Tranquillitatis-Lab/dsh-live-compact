@@ -308,7 +308,7 @@ function midTurnSkipReason(chunk, total, framed, spent) {
   const saved = chunk.tokens - framed;
   const rewrite = Math.max(0, total - saved - chunk.prefix);
   if (![total, chunk.tokens, chunk.prefix, framed, spent, saved, rewrite].every(Number.isFinite) ||
-      framed < 0 || chunk.prefix < 0 || chunk.prefix + chunk.tokens > total) return "invalid-estimate";
+      framed <= 0 || chunk.prefix < 0 || chunk.prefix + chunk.tokens > total) return "invalid-estimate";
   if (saved < MID_TURN_MIN_GAIN) return "low-gain";
   if (rewrite > saved) return "rewrite-cost";
   if (spent + rewrite > MID_TURN_REWRITE_LIMIT) return "rewrite-budget";
@@ -803,6 +803,13 @@ function failShadowWorker(entry, error) {
   entry.worker.terminate()
     .then(() => recoverTimedOutShadowWorker(entry.root, entry.ownerToken))
     .catch(() => {});
+}
+
+// A recovery read can fail while the directory is changing. Only retry
+// recovery-originated "unwritable" records here. Capture owns write retries.
+function retryCachedRecovery(record) {
+  return record.retryable && (record.reason === "hash-mismatch" || record.reason === "unreadable-file" ||
+    (record.reason === "unwritable" && record.recovered === true && record.ok === false));
 }
 
 function recoveryRetryable(record, dir, toolCallId) {
@@ -3369,7 +3376,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             if (midTurn || !drain) break;
           }
           if (observation) observation.cuts = drainNotes.filter((note) => note.kind === "cut" && note.saved > 0).length;
-          if (drainNotes.length) flushDrainStats(shadowDirectory(), drainNotes, { sid: state.key, drain });
+          if (drainNotes.length) flushDrainStats(shadowDirectory(), drainNotes, {
+            sid: state.key, drain, trigger: midTurn ? "mid-turn" : "turn-end", stepEndSeq: options.stepEndSeq,
+          });
           if (!midTurn) {
             state.turnBase = measurement.totalTokens;
             state.maxTurnGrowth = 0;
@@ -3748,6 +3757,11 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       let rawOutput = summarized.rawOutput;
       let checkpointMessage = buildCheckpointMessage(summary);
       let framedTokens = measureFramed(checkpointMessage);
+      // With no reliable base cost we cannot establish that the cut shrinks.
+      if (!budget && (!Number.isFinite(framedTokens) || framedTokens <= 0)) {
+        this.ctx.logger?.warn?.("spine cut skipped: invalid checkpoint token estimate");
+        return false;
+      }
       if (process.env.SPINE_CARD_USAGE === "1" && chunk.pointerOnly !== true && Array.isArray(summary) &&
           !exceedsBudget(framedTokens)) {
         let contextWindow;
@@ -3755,8 +3769,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const totalTokens = options.totalTokens;
         if (typeof totalTokens === "number" && Number.isFinite(totalTokens) && totalTokens >= 0 &&
             typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-          const baseFramedTokens = typeof framedTokens === "number" && Number.isFinite(framedTokens) ? framedTokens : 0;
-          const usedTokens = Math.max(0, totalTokens - chunk.tokens + baseFramedTokens);
+          const usedTokens = Math.max(0, totalTokens - chunk.tokens + framedTokens);
           let inserted = false;
           const candidateSummary = summary.map((block) => {
             if (inserted || block?.type !== "text" || typeof block.text !== "string") return block;
@@ -3767,8 +3780,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           });
           if (inserted) {
             const candidateMessage = buildCheckpointMessage(candidateSummary);
-            const candidateFramedTokens = measureFramed(candidateMessage);
-            if (!exceedsBudget(candidateFramedTokens)) {
+            // The opt-in snapshot must never invalidate an approved base card.
+            let candidateFramedTokens;
+            try { candidateFramedTokens = measureFramed(candidateMessage); } catch {}
+            if (Number.isFinite(candidateFramedTokens) && candidateFramedTokens > 0 && !exceedsBudget(candidateFramedTokens)) {
               if (Array.isArray(rawOutput) && rawOutput.length === summary.length &&
                   rawOutput.every((entry, idx) => entry === summary[idx] ||
                     (entry?.type === "text" && summary[idx]?.type === "text" && entry.text === summary[idx].text))) {
@@ -4963,7 +4978,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       }
       const trustedBefore = this.trustedRawIdentities?.get(mapKey);
       if (trustedBefore?.path && join(dir, rawName(id)) !== trustedBefore.path) continue;
-      if (existingCached && !(existingCached.retryable && (existingCached.reason === "hash-mismatch" || existingCached.reason === "unreadable-file"))) {
+      if (existingCached && !retryCachedRecovery(existingCached)) {
         if (existingCached.ok && session?.surface?.nodes) {
           surfaceTexts ||= this.surfaceTextsById(session);
           const surfaceState = this.inspectVisibleSurface(id, existingCached, surfaceTexts, session);
@@ -5129,7 +5144,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         processed += 1;
         continue;
       }
-      if (existingCached && !(existingCached.retryable && (existingCached.reason === "hash-mismatch" || existingCached.reason === "unreadable-file"))) {
+      if (existingCached && !retryCachedRecovery(existingCached)) {
         if (existingCached.ok && session?.surface?.nodes) {
           surfaceTexts ||= this.surfaceTextsById(session);
           const surfaceState = this.inspectVisibleSurface(id, existingCached, surfaceTexts, session);
