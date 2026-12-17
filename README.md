@@ -4,7 +4,7 @@
 
 一段对话做久了，读过的日志、跑过的命令和工具输出会越积越多。Live Compact 会在长任务的工具步骤之间和每轮结束时检查，能安全收短的长输出就整理一下。这一步在本机做，无需再请求模型。只替换选中的一段，切点前面的内容保持原样。整理前会备份原文，备份失败就保留原来的内容。
 
-**默认安装 [1.1.21](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.21)**。轮中小切默认开启。需要 Billion Context 接管新压缩并按需只读恢复旧卡的用户，可显式安装 [1.1.15](#按需安装-1115)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+**默认安装 [1.1.22](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.22)**。轮中小切默认开启。需要 Billion Context 接管新压缩并按需只读恢复旧卡的用户，可显式安装 [1.1.15](#按需安装-1115)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 姐妹项目
 
@@ -12,12 +12,34 @@
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 同宿主三模型 60 题实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0`，headless / 网页端 / 桌面端) | `v1.1.21` | 区分云端与本地路由、内置 Windows ACL 与多进程独占旋转锁、提供 `dsh-live-compact stats` 统计与国内镜像 | `dsh plugin --profile headless add dsh-live-compact@1.1.21` | 满分 48/60，评分点 1,158/1,173，缓存 92.943%，轮中净减估算 524,805 token（[候选实测](docs/benchmark-dsh-1.1.21.md)） |
+| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0`，headless / 网页端 / 桌面端) | `v1.1.22` | 区分云端与本地路由、内置 Windows ACL 与多进程独占旋转锁、提供 `dsh-live-compact stats` 统计与国内镜像 | `dsh plugin --profile headless add dsh-live-compact@1.1.22` | 满分 47/60，评分点 1,155/1,173，缓存 94.478%，轮中净减估算 440,191 token（[实测报告](docs/benchmark-dsh-1.1.22.md)） |
 | **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.1.8` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 
-> 注：两仓均为 WebUniverse 固定 20 题 × 3 模型（60 题 / 1,173 项），但 **DSH 采用每题独立会话串行**、**Pi 采用 20 题单臂连续持久化会话**，DSH 本次对照 1.1.20，Pi 对照原版宿主，不跨宿主直接比较绝对通过率。
+> 注：两仓均为 WebUniverse 固定 20 题 × 3 模型（60 题 / 1,173 项），但 **DSH 采用每题独立会话串行**、**Pi 采用 20 题单臂连续持久化会话**，DSH 本次对照 1.1.21 实测快照，Pi 对照原版宿主，不跨宿主直接比较绝对通过率。
 
-## 1.1.21 稳定性修复与三模型 60 题测评
+## 1.1.22 科研语料误拒修复与三模型 60 题测评
+
+1.1.22 减少了中文科研描述被误判为「未决决策」而挡住小切的情况。19 条定向回归样本中，允许小切的从 3 条增至 12 条，**3 条重点误拒全部解除**。这 12 条的原文均能从 Shadow 读回，卡片没有逐字保留原句。其余 7 条仍留在上下文中，包括 2 条明确决策。
+
+![1.1.22 三模型对照](docs/benchmark-dsh-summary-1.1.22.png)
+
+与 1.1.21 实测快照相比，三模型各跑相同的 20 题。加权缓存命中率 **92.943% → 94.478%**，提高 1.535 个百分点。未缓存输入 **6,256,127 → 4,797,456 token**，减少 23.32%。答题总耗时 **18,754.1 → 13,866.9 秒**，缩短 26.06%。
+
+整题满分 **48/60 → 47/60**，通过评分点 **1,158 → 1,155**（共 1,173 项），逐题平均得分率 98.579% → 98.308%。**GLM‑5.3 Flash 少了 2 道满分题、3 个评分点**，HY4 Flash 多了 1 道满分题，STEP‑5 持平。
+
+| 模型 | 满分题 / 20 | 评分点 / 391 | 加权缓存命中率 | 答题耗时（秒） |
+|---|---:|---:|---:|---:|
+| STEP‑5 | 15 → 15 | 386 → 386 | 90.896% → 95.562% | 5,695.5 → 4,000.1 |
+| HY4 Flash | 17 → 18 | 386 → 386 | 93.746% → 93.358% | 4,569.9 → 3,537.3 |
+| GLM‑5.3 Flash | 16 → 14 | 386 → 383 | 93.913% → 94.565% | 8,488.7 → 6,329.5 |
+
+轮中小切 23 → 21 次，估算净减 524,805 → 440,191 token，轮中重写估算 307,980 → 270,107 token。净减量也随之下降。轮间小切 1 → 0 次，末次调用后均有 47 次小切，单列为跨轮参考。
+
+三模型本轮均用时更短，HY4 的缓存命中率下降了 0.388 个百分点。每版只跑一轮，模型输出和服务负载会影响结果，无法把耗时差异全部归因于插件。
+
+[完整报告](docs/benchmark-dsh-1.1.22.md) · [逐题与逐切数据](docs/benchmark-dsh-1.1.22.json)
+
+## 1.1.21 历史测评
 
 1.1.21 主要修复压缩引擎交接和切换模型后的大压缩路由，减少中文说明句被当作未决决策的情况。轮中小切仍默认开启，切点、重写预算和缓存前缀保护规则保持不变。
 
@@ -86,19 +108,19 @@
 headless：
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.1.21
+dsh plugin --profile headless add dsh-live-compact@1.1.22
 ```
 
 网页端：
 
 ```sh
-dsh plugin --profile web add dsh-live-compact@1.1.21
+dsh plugin --profile web add dsh-live-compact@1.1.22
 ```
 
 想先装到本机看版本：
 
 ```sh
-npm install -g dsh-live-compact@1.1.21
+npm install -g dsh-live-compact@1.1.22
 dsh-live-compact --version
 ```
 
@@ -268,14 +290,14 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 从 npm 装。headless 和网页是两个 profile，要各装一次。桌面端是另一个 profile，普通 `dsh plugin --profile desktop` 会被拒绝。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.1.21
-dsh plugin --profile web add dsh-live-compact@1.1.21
+dsh plugin --profile headless add dsh-live-compact@1.1.22
+dsh plugin --profile web add dsh-live-compact@1.1.22
 ```
 
 想先装到本机看版本：
 
 ```sh
-npm install -g dsh-live-compact@1.1.21
+npm install -g dsh-live-compact@1.1.22
 dsh-live-compact --version
 ```
 
@@ -300,7 +322,7 @@ DSH-TUI 先不要装。本包已补预设压缩隔离组的接管；TUI 仍需�
 
 `dsh-live-compact stats` 中的 `saved` 是小切前后减少的 token，`rewrite` 是需要重写的后缀估算。两者都不能直接换算成计费节省。每个 shadow 根的 `spine-cuts.jsonl` 最多保留 1 MiB 最近的完整逐刀记录，累计计数在 `spine-stats.json`。
 
-从 1.1.22 候选起，逐刀记录的 `trigger` 区分 `mid-turn`（轮中）和 `turn-end`（轮末）。轮中的 `stepEndSeq` 对应本次触发的步骤结束事件，可与 `spine-decisions.jsonl` 对照。判断是否影响当前任务，还要核对同轮是否有后续模型调用和用量回执。历史记录缺少这些字段时，不能据此推断触发阶段。
+从 1.1.22 起，逐刀记录的 `trigger` 区分 `mid-turn`（轮中）和 `turn-end`（轮末）。轮中的 `stepEndSeq` 对应本次触发的步骤结束事件，可与 `spine-decisions.jsonl` 对照。判断是否影响当前任务，还要核对同轮是否有后续模型调用和用量回执。历史记录缺少这些字段时，不能据此推断触发阶段。
 
 POSIX 备份目录所在的文件系统须实际强制 0700/0600 权限。插件会读回目录及文件的权限，并在写正文前拒绝权限不符的备份。
 
