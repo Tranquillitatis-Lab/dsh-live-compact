@@ -22,7 +22,7 @@ import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
 import { DEFAULTS, engineConfig, forceCurrentModel, readSettings } from "./settings.js";
-import { attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
+import { attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, PRUNE_MARKER, prunedTextContradictsOriginal, rawExcerptText, rawName, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
 import {
   ensureShadowDir,
@@ -1287,13 +1287,13 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
   const spanPieces = (spanStart, spanEnd) => {
     const pieces = [];
     let pendingCommand = "";
-    const callSeqs = new Map();
+    const surfaceCalls = new Map();
     for (let index = 0; index < nodes.length; index += 1) {
       const event = session.eventAt(nodes[index]);
       const command = commandFromCall(event);
       if (command) pendingCommand = command;
       for (const block of event?.data?.message?.content || []) {
-        if (block?.type === "tool-call" && block.id) callSeqs.set(block.id, nodes[index]);
+        if (block?.type === "tool-call" && block.id) surfaceCalls.set(block.id, { seq: nodes[index], block });
       }
       if (index < spanStart || index > spanEnd) continue;
       // The host republishes these native snapshots when their surface nodes
@@ -1303,6 +1303,15 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
       const toolCallId = event?.data?.message?.toolCallId || "";
       const call = toolCallId ? context.calls?.get?.(toolCallId) : null;
       const isTool = event?.type === "tool/result";
+      const paired = toolCallId ? surfaceCalls.get(toolCallId) : undefined;
+      // The session-wide index keeps the first occurrence of a reused ID.
+      // Never attach its file label to a different call on the current surface.
+      let filePath;
+      if (context.midTurn && isTool && call?.filePath && paired?.block.name === call.name) {
+        const args = parseToolArguments(paired.block.arguments);
+        const target = args.file_path || args.path || args.filePath;
+        if (target === call.filePath) filePath = target;
+      }
       const looked = isTool && context.rawLookup && toolCallId ? (context.rawLookup(toolCallId) || { ok: false, toolCallId }) : null;
       const excerpt = isTool ? rawExcerptText(eventText(session, nodes[index]), looked) : { text: eventText(session, nodes[index]) };
       const text = excerpt.text;
@@ -1314,10 +1323,10 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
         isError: Boolean(event?.data?.message?.isError || event?.data?.isError),
         command: call?.command || (event?.type === "tool/result" ? pendingCommand : ""),
         name: call?.name || "",
-        filePath: context.midTurn && callSeqs.has(toolCallId) ? call?.filePath : undefined,
+        filePath,
         toolCallId,
         seq: nodes[index],
-        callSeq: toolCallId ? callSeqs.get(toolCallId) : undefined,
+        callSeq: paired?.seq,
         turn: Number.isInteger(event?.data?.turn) ? event.data.turn : call?.turn,
         backgroundStart: event?.type === "tool/result" && Boolean(backgroundJobId(text)),
         raw: looked ? (excerpt.raw?.ok ? excerpt.raw : { ok: false, toolCallId }) : undefined,
@@ -1334,7 +1343,11 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     }
     return bits.join("\n");
   };
-  const extras = { jobs: context.jobs || [], midTurn: context.midTurn === true };
+  const extras = {
+    jobs: context.jobs || [],
+    midTurn: context.midTurn === true,
+    cwd: context.midTurn === true ? session.header?.cwd : undefined,
+  };
   const items = nodes.map((seq, index) => {
     const event = session.eventAt(seq);
     const type = event?.type === "user/message" ? "user"

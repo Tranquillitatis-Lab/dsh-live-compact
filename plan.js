@@ -1359,10 +1359,27 @@ function spanTurnRange(spans) {
 
 // Only project a short, plain relative target from a structured file call.
 // Never paste free-form arguments, edit bodies or absolute paths into a card.
-function midTurnTarget(span) {
-  const path = span.filePath;
+function midTurnTarget(span, cwd) {
+  let path = span.filePath;
   if (!/^(read|write|edit|read_file|write_file|edit_file)$/.test(span.name) ||
-      typeof path !== "string" || path.length > 80 ||
+      typeof path !== "string") return "";
+  // Strip only a literal, component-bounded session directory. Never resolve
+  // traversal, infer a basename or fall back to the plugin process directory.
+  if (typeof cwd === "string" && cwd && path.startsWith(cwd)) {
+    const windows = /^[a-z]:\\/i.test(cwd);
+    const sep = windows ? "\\" : "/";
+    if ((windows || cwd.startsWith("/")) && path[cwd.length] === sep) {
+      const root = cwd.slice(windows ? 3 : 1);
+      if (/[\x00-\x1f\x7f]/.test(cwd) || root.includes(windows ? "/" : "\\") ||
+          root.split(sep).some(part => !part || part === "." || part === "..")) return "";
+      path = path.slice(cwd.length + 1);
+      if (windows) {
+        if (path.includes("/")) return "";
+        path = path.replaceAll("\\", "/");
+      }
+    }
+  }
+  if (path.length > 80 ||
       !/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*(?:\/[\p{L}\p{N}_-][\p{L}\p{N}_.-]*)*$/u.test(path) ||
       /(?:^|[\/._-])(?:credentials?|secrets?|passwords?|tokens?|id_rsa|id_ed25519|key|pem|p12|pfx|env)(?:[\/._-]|$)/i.test(path)) return "";
   return path;
@@ -1370,14 +1387,14 @@ function midTurnTarget(span) {
 
 // Keep the original evidence admission check and a separate pointer for
 // background, unknown or incomplete calls. Only fold a fully paired result.
-function midTurnEvidence(claims, ids) {
+function midTurnEvidence(claims, ids, cwd) {
   const evidence = [];
   const remaining = [];
   for (const span of claims) {
     if (sourceRole(span.role) !== "tool") continue;
     const paired = Number.isSafeInteger(span.callSeq) && Number.isSafeInteger(span.seq) &&
       span.callSeq >= 0 && span.callSeq < span.seq;
-    const target = paired && midTurnTarget(span);
+    const target = paired && midTurnTarget(span, cwd);
     const location = paired
       ? `${target ? " " + JSON.stringify(target) : ""} (seq ${span.callSeq} -> result ${span.seq})`
       : "";
@@ -1632,7 +1649,7 @@ export function buildCard(
 
   const ids = knownIds(claims);
   const { evidence, pointers } = extras?.midTurn
-    ? midTurnEvidence(claims, ids)
+    ? midTurnEvidence(claims, ids, extras.cwd)
     : { evidence: admitEvidence(evidenceLines(claims), ids), pointers: pointerLines(claims) };
   const jobs = jobCardLines(
     extras?.jobs || [],
