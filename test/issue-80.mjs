@@ -4225,6 +4225,14 @@ test("Round 16 invariants: shared meta repair re-verifies raw & publishes atomic
   }
 });
 
+// The writer still has the published file open. NTFS permits moving that
+// shared-delete handle aside, but not renaming over it. Both renames finish
+// inside the synchronous hook, before the writer can inspect the new inode.
+function displaceOpenMetadata(rename, peer, target) {
+  if (process.platform === "win32") rename(target, peer + ".displaced");
+  rename(peer, target);
+}
+
 test("Round 17 invariants: linkless fsync EIO keeps peer-pinned raw, concurrent meta renames succeed, stale owner takeover serialized via claim, empty raw recovers on both FS modes, lstat EIO & canRestoreHistorical stay retryable, warm-ok visible recovery catches root B", async (t) => {
   const h = runtime(t);
   const dir = join(h.root, "r17-invariants");
@@ -4290,10 +4298,10 @@ test("Round 17 invariants: linkless fsync EIO keeps peer-pinned raw, concurrent 
       const out = origRename2(src, dst);
       if (!displacedMeta2 && String(dst).endsWith(`${rawName("long")}.meta.json`)) {
         displacedMeta2 = true;
-        // Peer atomically renames an identical valid metaPath over ours before our post-rename fstat check.
+        // Peer publishes an identical valid metaPath in place of ours before our post-rename fstat check.
         const peerTmp = `${dst}.peer-tmp`;
         writeFileSync(peerTmp, readFileSync(dst), { mode: 0o600 });
-        origRename2(peerTmp, dst);
+        displaceOpenMetadata(origRename2, peerTmp, dst);
       }
       return out;
     });
@@ -4537,7 +4545,7 @@ test("Round 18 invariants: linkless partial-write keeps peer-pinned prefix, Wind
         displaced2 = true;
         const peerTmp = `${dst}.peer2`;
         writeFileSync(peerTmp, origRead2.call(fs, dst), { mode: 0o600 });
-        origRename2(peerTmp, dst);
+        displaceOpenMetadata(origRename2, peerTmp, dst);
       }
       return out;
     });
@@ -4885,7 +4893,7 @@ test("Round 19 invariants: linkless forbids prefix adoption & rolls back short w
         displaced2 = true;
         const peerTmp = `${dst}.peer-win`;
         writeFileSync(peerTmp, origRead2.call(fs, dst), { mode: 0o600 });
-        origRename2(peerTmp, dst);
+        displaceOpenMetadata(origRename2, peerTmp, dst);
       }
       return out;
     });
@@ -5239,7 +5247,7 @@ test("Round 20 invariants: replay detects visible duplicates, ordinary cut reche
         firstDisplace7 = true;
         const peer1 = `${dst}.peer-win1`;
         writeFileSync(peer1, origRead7.call(fs, dst), { mode: 0o600 });
-        origRename7(peer1, dst);
+        displaceOpenMetadata(origRename7, peer1, dst);
       }
       return out;
     });
@@ -5945,15 +5953,16 @@ test("Round 23 invariants: owned root refuses contradicting dead/orphan raw, kno
   const sDir6b = join(h6b.root, f6b.session.id);
   mkdirSync(sDir6b, { recursive: true, mode: 0o700 });
   const longText6b = f6b.session.eventAt(f6b.longRound[1]).data.message.content[0].text;
-  const origOpen6b2 = fs.openSync;
+  const lookup6b = process.platform === "win32" ? "lstatSync" : "openSync";
+  const origLookup6b = fs[lookup6b];
   let publishedAfterMiss6b = false;
-  const openM6b2 = t.mock.method(fs, "openSync", (p, ...rest) => {
+  const lookupM6b = t.mock.method(fs, lookup6b, (p, ...rest) => {
     try {
-      return origOpen6b2(p, ...rest);
+      return origLookup6b(p, ...rest);
     } catch (err) {
       if (!publishedAfterMiss6b && err?.code === "ENOENT" && String(p).endsWith(rawName("long"))) {
         publishedAfterMiss6b = true;
-        // Concurrent writer lands BOTH raw and meta right after openSync saw ENOENT!
+        // Concurrent writer lands BOTH raw and meta right after the first lookup saw ENOENT!
         captureOwnedToolResult({ dir: sDir6b, root: h6b.root, toolCallId: "long", text: longText6b });
       }
       throw err;
@@ -5963,7 +5972,7 @@ test("Round 23 invariants: owned root refuses contradicting dead/orphan raw, kno
   try {
     eng6b.recoverVisibleRaw(f6b.session);
   } finally {
-    openM6b2.mock.restore();
+    lookupM6b.mock.restore();
     syncBuiltinESMExports();
   }
   assert.equal(publishedAfterMiss6b, true);
@@ -6852,6 +6861,9 @@ test("Round 26 invariants: inode-bound .wxi blocks dead pre-open marker from rep
       unlinkSync(midLink4);
       fs.symlinkSync(realSub4, midLink4, "dir");
 
+      // The deliberate path substitution in 4a can trip the Windows ACL
+      // fuse. Test the independent failure below with a fresh permission cache.
+      resetShadowAccessState();
       // 4b: realpathSync.native error during snapshotAncestorChain must NOT be swallowed!
       const { engine: eng4b } = h4.engine({}, "local");
       const origReal4b = fs.realpathSync.native;

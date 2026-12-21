@@ -12,18 +12,24 @@ function checkAcl(path, inherited) {
   assert.equal(output.includes("(I)"), inherited);
   execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
     $ErrorActionPreference = 'Stop'
-    $item = Get-Item -LiteralPath $env:ACL_PROBE
-    $acl = Get-Acl -LiteralPath $item.FullName
+    $path = $env:ACL_PROBE
+    $volume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($path))
+    $section = [Security.AccessControl.AccessControlSections]::Access
+    if ([IO.Directory]::Exists($path)) {
+      $acl = [IO.Directory]::GetAccessControl($path, $section)
+    } else {
+      $acl = [IO.File]::GetAccessControl($path, $section)
+    }
     $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $expected = @($user, 'S-1-5-18', 'S-1-5-32-544')
+    $expected = [Collections.Generic.HashSet[string]]::new()
+    foreach ($sid in @($user, 'S-1-5-18', 'S-1-5-32-544')) { [void]$expected.Add($sid) }
     $inherited = $env:ACL_INHERITED -eq 'true'
-    if ([IO.DriveInfo]::new($item.PSDrive.Root).DriveFormat -ne 'NTFS' -or
+    if ($volume.DriveFormat -ne 'NTFS' -or
         $acl.AreAccessRulesProtected -eq $inherited -or $rules.Count -ne 3) { exit 1 }
     foreach ($r in $rules) {
       if ($r.IsInherited -ne $inherited -or $r.AccessControlType -ne 'Allow' -or
-          $r.FileSystemRights -ne 'FullControl' -or $r.IdentityReference.Value -notin $expected) { exit 1 }
-      $expected = @($expected | Where-Object { $_ -ne $r.IdentityReference.Value })
+          $r.FileSystemRights -ne 'FullControl' -or !$expected.Remove($r.IdentityReference.Value)) { exit 1 }
     }
     if ($expected.Count -ne 0) { exit 1 }
   `], { env: { ...process.env, ACL_PROBE: path, ACL_INHERITED: String(inherited) }, stdio: "inherit" });

@@ -63,6 +63,10 @@ def check(root, version):
             return
         if os.name == "nt":
             run(source, "node", "test/native-acl.mjs")
+            # Exercise NTFS publication and open-handle races before the full suite.
+            run(source, "node", "--test",
+                "--test-name-pattern=^Round (17|18|19|20|23|26) invariants|^two Node processes publish parseable cursors",
+                "test/issue-80.mjs", "test/shadow-lifecycle.mjs")
         run(source, NPM, "run", "test:gate")
         run(source, NPM, "run", "test:penro")
     package = root / "node_modules/dsh-live-compact"
