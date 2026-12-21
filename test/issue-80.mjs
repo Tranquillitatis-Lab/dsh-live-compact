@@ -4414,7 +4414,8 @@ test("Round 17 invariants: linkless fsync EIO keeps peer-pinned raw, concurrent 
     if (existsSync(lockFile)) unlinkSync(lockFile);
   }
 
-  // 5. readRawToolResult openSync EIO returns retryable unreadable-file AND canRestoreHistorical EIO schedules retry.
+  // 5. Exercise openSync EIO after the Windows pre-open lstat succeeds.
+  writeFileSync(join(dir, rawName("r17-lstat-eio")), "open probe", { mode: 0o600 });
   const origOpen5 = fs.openSync;
   let injectedOpen5 = false;
   const openM5 = t.mock.method(fs, "openSync", (p, ...args) => {
@@ -4630,20 +4631,21 @@ test("Round 18 invariants: linkless partial-write keeps peer-pinned prefix, Wind
   h5.capture(eng5, f5);
   let scheduledRetries5 = 0;
   eng5.scheduleMaintenanceRetry = () => { scheduledRetries5 += 1; };
-  const origLstat5 = fs.lstatSync;
+  const origOpen5 = fs.openSync;
   let injectedHistEio5 = false;
-  const lstatM5 = t.mock.method(fs, "lstatSync", (p, ...args) => {
-    if (!injectedHistEio5 && String(p).endsWith(rawName("long"))) {
+  const openM5 = t.mock.method(fs, "openSync", (p, ...args) => {
+    if (!injectedHistEio5 && String(p).endsWith(rawName("long")) &&
+        new Error().stack.includes("canRestoreHistorical")) {
       injectedHistEio5 = true;
       throw Object.assign(new Error("transient historical probe EIO"), { code: "EIO" });
     }
-    return origLstat5.call(fs, p, ...args);
+    return origOpen5.call(fs, p, ...args);
   });
   syncBuiltinESMExports();
   try {
     await eng5.finishTurn(f5.agent(), f5.session.snapshotEvents(), { skipCapture: true });
   } finally {
-    lstatM5.mock.restore();
+    openM5.mock.restore();
     syncBuiltinESMExports();
   }
   assert.equal(injectedHistEio5, true);
@@ -4944,20 +4946,21 @@ test("Round 19 invariants: linkless forbids prefix adoption & rolls back short w
   st5.rawCutRetryAttempts = 8; // Exhaust CAPTURE_RETRY_LIMIT!
   let scheduled5 = 0;
   eng5.scheduleMaintenanceRetry = () => { scheduled5 += 1; };
-  const origLstat5 = fs.lstatSync;
+  const origOpen5 = fs.openSync;
   let injected5 = false;
-  const lstatM5 = t.mock.method(fs, "lstatSync", (p, ...args) => {
-    if (!injected5 && String(p).endsWith(rawName("long"))) {
+  const openM5 = t.mock.method(fs, "openSync", (p, ...args) => {
+    if (!injected5 && String(p).endsWith(rawName("long")) &&
+        new Error().stack.includes("canRestoreHistorical")) {
       injected5 = true;
       throw Object.assign(new Error("exhausted-budget EIO"), { code: "EIO" });
     }
-    return origLstat5.call(fs, p, ...args);
+    return origOpen5.call(fs, p, ...args);
   });
   syncBuiltinESMExports();
   try {
     await eng5.finishTurn(f5.agent(), f5.session.snapshotEvents(), { skipCapture: true });
   } finally {
-    lstatM5.mock.restore();
+    openM5.mock.restore();
     syncBuiltinESMExports();
   }
   assert.equal(injected5, true);
