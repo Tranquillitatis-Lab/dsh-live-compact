@@ -53,7 +53,7 @@ function check(name, fn) {
     console.log(`pass ${name}`);
   } catch (error) {
     failures.push(`${name}: ${error.message}`);
-    console.error(`fail ${name}: ${error.message}`);
+    console.error(`fail ${name}: ${error.stack}`);
   }
 }
 
@@ -63,7 +63,7 @@ async function checkAsync(name, fn) {
     console.log(`pass ${name}`);
   } catch (error) {
     failures.push(`${name}: ${error.message}`);
-    console.error(`fail ${name}: ${error.message}`);
+    console.error(`fail ${name}: ${error.stack}`);
   }
 }
 
@@ -597,7 +597,7 @@ for (const item of writeCases) {
       );
       const protectedFiles = actions.filter((action) => action.kind === "file").map((action) => action.path);
       assert.equal(protectedFiles.every((path) => String(path).endsWith(".tmp")), true);
-      assert.equal(protectedFiles.every((path) => String(path).startsWith(`${realpathSync(root)}${sep}`)), true);
+      assert.equal(protectedFiles.every((path) => String(path).startsWith(`${realpathSync.native(root)}${sep}`)), true);
       if (item.name === "saveShadow") {
         const written = filesUnder(root).filter((file) => file.endsWith("p0-backup.txt"));
         assert.equal(written.length, 1);

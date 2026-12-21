@@ -7,6 +7,13 @@ on:
 permissions:
   contents: read
 
+# npm normalizes executable shebangs on Windows. Check out the actual Git
+# bytes everywhere so the tarball and installed CLI can be compared exactly.
+env:
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+
 jobs:
   gate-dsh02:
     strategy:

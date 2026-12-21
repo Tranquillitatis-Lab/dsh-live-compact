@@ -25,7 +25,10 @@ def peers(version):
     modules = """agent agent-preset-registry brand commands command-compact compaction
         compaction-tool-result-pruner compaction-basic llm session session-projection
         scope system-prompt tools token-meter""".split()
-    if version != "0.2.0-rc.2":
+    if version == "0.2.0-rc.2":
+        modules += """invariants typert-protocol util-values ptc-runtime sandbox sandbox-policy
+            user-approval settings attachment compaction-image-offload llm-retry timeout""".split()
+    else:
         modules += """attachment app-boot compaction-image-offload config-editor home-paths
             launch-environment llm-retry settings timeout typert-protocol user-approval""".split()
     if version.startswith("0.3."):
