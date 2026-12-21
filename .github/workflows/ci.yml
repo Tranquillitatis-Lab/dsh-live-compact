@@ -37,6 +37,11 @@ jobs:
       - if: runner.os == 'Linux'
         run: npm run test:cache
       - if: runner.os == 'Linux'
+        name: Install native shell for live-gate
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zsh
+      - if: runner.os == 'Linux'
         run: npm run test:live-gate
 
   compat-cordis41:
