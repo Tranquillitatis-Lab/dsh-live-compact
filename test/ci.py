@@ -61,10 +61,10 @@ def check(root, version):
         if compat:
             run(source, NPM, "run", "test:compat41")
             return
-        run(source, NPM, "run", "test:gate")
-        run(source, NPM, "run", "test:penro")
         if os.name == "nt":
             run(source, "node", "test/native-acl.mjs")
+        run(source, NPM, "run", "test:gate")
+        run(source, NPM, "run", "test:penro")
     package = root / "node_modules/dsh-live-compact"
     for item in pack["files"]:
         path = item["path"]
