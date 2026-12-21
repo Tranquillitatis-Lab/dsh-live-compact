@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
 
     const NS = "compaction-spine";
     const GROUPS = [
-      { id: "basic", keys: ["minTokens", "pointerTokens", "keepRounds"] },
+      { id: "basic", keys: ["localCut", "minTokens", "pointerTokens", "keepRounds"] },
       {
         id: "advanced",
         keys: [
@@ -46,6 +46,7 @@ window.__ModuleLoader__.load({
       },
     };
     const hybridFields = {
+      localCut: { ...FORCE_FIELD, field: "localCut" },
       ingressOffload: { ...FORCE_FIELD, field: "ingressOffload" },
       stageFold: { ...FORCE_FIELD, field: "stageFold" },
       foldConservatism: {
@@ -60,6 +61,7 @@ window.__ModuleLoader__.load({
       },
     };
     const LABELS = {
+      localCut: ["启用本地确定性小切", "true / false，默认 true；设 false 即原生 Penro Loop 模式"],
       ingressOffload: ["大结果入站归档", "true / false，默认 true"],
       ingressMinTokens: ["工具结果归档附加下限", "默认 0，由 Penro 动态计算"],
       stageFold: ["阶段折叠", "true / false，默认 true"],

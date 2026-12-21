@@ -48,16 +48,27 @@ const ENGINE_ENV = Object.freeze({
   retainTokens: "SPINE_RETAIN_TOKENS",
 });
 export const HYBRID_DEFAULTS = Object.freeze({
-  ingressOffload: true, ingressMinTokens: 0, stageFold: true, foldConservatism: "auto",
+  localCut: true, ingressOffload: true, ingressMinTokens: 0, stageFold: true, foldConservatism: "auto",
 });
 
+function bool(cfgVal, envVal, fallback) {
+  const value = plain(cfgVal);
+  if (typeof value === "boolean") return value;
+  if (typeof envVal === "string") {
+    if (/^(?:0|false|off|no)$/i.test(envVal.trim())) return false;
+    if (/^(?:1|true|on|yes)$/i.test(envVal.trim())) return true;
+  }
+  return fallback;
+}
+
 export function hybridSettings(config = {}, env = process.env) {
-  const floor = finite(config.ingressMinTokens) ?? finite(env.SPINE_INGRESS_MIN_TOKENS);
+  const floor = finite(config.ingressMinTokens) ?? finite(env?.SPINE_INGRESS_MIN_TOKENS);
   const mode = plain(config.foldConservatism);
   return {
-    ingressOffload: plain(config.ingressOffload) !== false,
+    localCut: bool(config.localCut, env?.SPINE_LOCAL_CUT, true),
+    ingressOffload: bool(config.ingressOffload, env?.SPINE_INGRESS_OFFLOAD, true),
     ingressMinTokens: Number.isSafeInteger(floor) && floor >= 0 ? floor : HYBRID_DEFAULTS.ingressMinTokens,
-    stageFold: plain(config.stageFold) !== false,
+    stageFold: bool(config.stageFold, env?.SPINE_STAGE_FOLD, true),
     foldConservatism: ["light", "standard"].includes(mode) || (Number.isFinite(mode) && mode > 0) ? mode : "auto",
   };
 }
@@ -130,6 +141,7 @@ export function configSchema(z, stockSchema) {
     forceCurrentModel: z.boolean().default(false)
       .description("强制官方大压缩跟随当前会话所选模型，覆盖专用摘要模型。开启后历史内容可能发送至新供应商。")
       .volatile(),
+    localCut: z.boolean().description("启用本地确定性小切（默认 true 为三层融合模式；设为 false 完全停用小切，完整体验原生 Penro Loop 动态归档与阶段折叠）。").volatile(),
     ingressOffload: z.boolean().description("在工具结果进入上下文前归档大型文本。").volatile(),
     ingressMinTokens: count(0).description("工具结果动态归档的附加下限；0（默认）表示完全由 Penro 信息流缓存经济学动态计算。").volatile(),
     stageFold: z.boolean().description("允许按缓存收益提示折叠已完成阶段。").volatile(),

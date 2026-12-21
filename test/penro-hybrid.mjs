@@ -141,8 +141,8 @@ function assertInvalidated(x) {
   }
 }
 
-test("hybrid: official pressure replacement invalidates usage and fold authorization", async (t) => {
-  const x = await setup(t, { auto: true });
+for (const mode of ["hybrid", "pure"]) test(`${mode}: official pressure replacement invalidates usage and fold authorization`, async (t) => {
+  const x = await setup(t, { auto: true, ...(mode === "pure" && { localCut: false }) });
   x.begin();
   x.round("large", "evidence example\n".repeat(57000));
   for (let n = 0; n < 4; n++) x.round("small" + n, "ok");
@@ -168,6 +168,18 @@ test("hybrid: official pressure replacement invalidates usage and fold authoriza
   assert.equal(p.justCompacted, true);
   assert.deepEqual([p.rentDone, p.rentActive, p.rentSummary, p.rentMixed], [0, 0, 0, 0]);
   assertInvalidated(x);
+  if (mode === "pure") {
+    const events = x.session.snapshotEvents();
+    assert.equal(events.filter(e => e.data.source?.kind === "spine-checkpoint").length, 0);
+    const start = events.findIndex(e => e.type === "compaction/start");
+    assert.ok(start >= 0);
+    assert.equal(events[start + 1].type, "compaction/summary");
+    assert.equal(events[start + 2].surfaceOp.op, "replace");
+    assert.equal(events[start + 3].type, "compaction/end");
+    x.round("after-pressure", "still working");
+    x.end();
+    if (e.answeredRoute != null) await (await persist(x)).reopen();
+  }
 });
 
 test("hybrid: local cut references the exact archive and raw call", async (t) => {
@@ -346,8 +358,8 @@ test("hybrid: single group fold, checkpoint floor and separate lifecycle account
   assert.equal(c.policy.est.prevLatest, undefined);
 });
 
-test("hybrid: branded transient notice, protected ranges and multi-level fold", async (t) => {
-  const x = await setup(t);
+for (const mode of ["hybrid", "pure"]) test(`${mode}: branded transient notice, protected ranges and multi-level fold`, async (t) => {
+  const x = await setup(t, { ...(mode === "pure" && { localCut: false }) });
   x.begin();
   for (let i = 0; i < 12; i++)
     x.round("work" + i, "alpha marker " + i + "\n" + "INFO ordinary record\n".repeat(1600));
@@ -720,4 +732,54 @@ test("hybrid: a failed post-fold measurement cannot bypass durable flush", async
   assert.equal(c.latestFromUsage, false);
   assert.equal(c.policy.est.prevLatest, undefined);
   if (x.engine.answeredRoute != null) await (await persist(x)).reopen();
+});
+
+for (const via of ["config", "env"]) test(`pure via ${via}: no captures or maintenance across three large turns`, async t => {
+  const previous = process.env.SPINE_LOCAL_CUT;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SPINE_LOCAL_CUT;
+    else process.env.SPINE_LOCAL_CUT = previous;
+  });
+  process.env.SPINE_LOCAL_CUT = via === "env" ? "0" : "1";
+  const x = await setup(t, { auto: true, ...(via === "config" && { localCut: false }) });
+  const { engine, agent, signal, session, ctx } = x;
+  const capture = t.mock.method(engine, "captureOne");
+  const schedule = t.mock.method(engine, "scheduleTurnEndMaintenance");
+  const maintenance = t.mock.method(agent, "runMaintenance");
+  const mid = t.mock.method(engine, "tryMidTurnCut");
+  const pressure = engine.answeredRoute != null && t.mock.method(engine, "compactPressure");
+  for (let turn = 1; turn <= 3; turn++) {
+    x.begin();
+    agent.status = "running";
+    const id = "trace" + turn;
+    const preview = await ingress(x, id, huge);
+    assert.ok(preview.content[0].text.includes("[shadow:ingress:" + id + "]"));
+    x.round(id, preview.content[0].text, "bash");
+    for (const target of [id, "ingress:" + id]) {
+      const r = await x.context({ action: "read", target, query: "first diagnostic" });
+      assert.equal(r.lines[0].line, 6301);
+    }
+    for (let i = 0; i < 8; i++) {
+      const event = x.round(id + "-" + i, "read evidence\n".repeat(1800), "read");
+      ctx.emit("session/event", session, event);
+    }
+    assert.ok(x.meter.measure(session).totalTokens > 48000);
+    const modelSelection = turn === 2 ? { provider: "fixture", model: "switched" } : agent.options;
+    const step = { agent, signal, turn, step: 10, messages: [], modelSelection };
+    await ctx.waterfall("agent/pre-step", step, async () => ({ kind: "enter" }));
+    if (pressure && turn === 2) assert.equal(pressure.mock.calls.at(-1).arguments[3], true);
+    assert.equal(mid.mock.callCount(), 0);
+    assert.equal(await engine.runDriverMaintenance(agent, signal, turn, session.seq - 1), false);
+    await engine.runTurnStoppingMaintenance(agent, signal, turn);
+    x.end();
+    ctx.emit("session/event", session, session.eventAt(session.seq - 1));
+    agent.status = "idle";
+    ctx.emit("agent/status", { agent, status: "idle" });
+    assert.equal(await engine.finishTurn(agent), false);
+    assert.equal(engine.pendingCaptures.size + engine.pendingCuts.size + engine.pendingCatchups.size, 0);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(schedule.mock.callCount() + capture.mock.callCount() + maintenance.mock.callCount(), 0);
+  assert.equal(session.snapshotEvents().some(e => e.data.source?.kind === "spine-checkpoint"), false);
+  if (engine.answeredRoute != null) await (await persist(x)).reopen();
 });

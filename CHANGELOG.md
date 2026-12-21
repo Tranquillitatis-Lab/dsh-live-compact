@@ -1,6 +1,8 @@
 # 版本变更
 
-## 1.2.0（本地候选版 r3）
+## 1.2.0（候选版）
+
+- 常用设置新增 `localCut`，默认开启三层融合。使用 `localCut: false` 或 `SPINE_LOCAL_CUT=0` 进入原生 Penro Loop 模式，停用轮中、轮末小切和小切后台捕获，保留动态归档、阶段折叠和官方大压缩。经典模式保留小切并关闭 `ingressOffload` 和 `stageFold`，两者也支持 `SPINE_INGRESS_OFFLOAD` 和 `SPINE_STAGE_FOLD`。
 
 - r3 使用 Penro 动态入口门槛和折叠决策，按实际模型用量学习摘要成本。区分本地小切、模型折叠与官方摘要，保留完整的已完成步骤和回读反馈。
 

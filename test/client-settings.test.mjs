@@ -42,7 +42,7 @@ class ContractModel {
   field(name) {
     assert.equal(this.names.has(name), true, `unknown field: ${String(name)}`);
     return { text: this.drafts.get(name) ?? String(this.scope.getSnapshot().value[name]),
-      overridden: this.drafts.has(name), invalid: this.drafts.has(name) && name === "forceCurrentModel" &&
+      overridden: this.drafts.has(name), invalid: this.drafts.has(name) && ["forceCurrentModel", "localCut"].includes(name) &&
         !this.specs.get(name).parse(this.drafts.get(name)) };
   }
   actions() {
@@ -63,7 +63,7 @@ class ContractModel {
     this.saving = true; this.publish();
     const ops = [...this.drafts].map(([name, text]) => {
       if (text === "") return { op: "unset", path: [name] };
-      if (name === "forceCurrentModel") {
+      if (["forceCurrentModel", "localCut"].includes(name)) {
         const parsed = this.specs.get(name).parse(text);
         return { op: "set", path: [name], value: parsed.value };
       }
@@ -98,7 +98,7 @@ if (upstream) {
 
 function harness({ writable = true, accept = true } = {}) {
   let snapshot = { status: "ready", writable, revision: 7, base: {}, user: {},
-    value: { takeoverPresets: true, forceCurrentModel: false, minTokens: 20000, pointerTokens: 40000, keepRounds: 3,
+    value: { takeoverPresets: true, forceCurrentModel: false, localCut: true, minTokens: 20000, pointerTokens: 40000, keepRounds: 3,
       chunkMin: 1000, chunkMax: 32000, keepRoundTokens: 32000, bigGate: 650000,
       cooldownMs: 0, thresholdRatio: 0.8, headroomTokens: 65536, retainTokens: 8192, compactionRetries: 0 } };
   const defaults = { ...snapshot.value };
@@ -181,7 +181,7 @@ function harness({ writable = true, accept = true } = {}) {
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 18);
+  assert.equal(ui.fields().length, 19);
   for (const name of ["ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism"]) {
     assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
   }
@@ -195,8 +195,8 @@ test("typing and numeric stepping echo through the model without a crash", () =>
   const ui = harness();
   const texts = ["25000", "25001", "25000", "", "20000", "21000"];
   for (const text of texts) {
-    ui.fields()[1].onEdit(text);
-    assert.equal(ui.fields()[1].text, text);
+    ui.fields()[2].onEdit(text);
+    assert.equal(ui.fields()[2].text, text);
   }
   assert.equal(ui.face.hooks.liveCompact.getSnapshot().dirty, true);
   assert.equal(ui.writes.length, 0, "typing must not write settings");
@@ -205,12 +205,12 @@ test("typing and numeric stepping echo through the model without a crash", () =>
 
 test("discard drops the draft and reset stages an unset", async () => {
   const ui = harness();
-  ui.fields()[1].onEdit("25000");
+  ui.fields()[2].onEdit("25000");
   ui.render().props.onDiscard();
-  assert.equal(ui.fields()[1].text, "20000");
-  ui.fields()[1].onEdit("25000");
+  assert.equal(ui.fields()[2].text, "20000");
+  ui.fields()[2].onEdit("25000");
   await ui.save();
-  ui.fields()[1].onReset();
+  ui.fields()[2].onReset();
   await ui.save();
   assert.deepEqual(ui.writes.at(-1).ops, [{ op: "unset", path: ["minTokens"] }]);
   assert.equal(ui.snapshot().value.minTokens, 20000);
@@ -219,7 +219,7 @@ test("discard drops the draft and reset stages an unset", async () => {
 
 test("save writes numeric ops at the starting revision and refreshes the page", async () => {
   const ui = harness();
-  ui.fields()[1].onEdit("25000");
+  ui.fields()[2].onEdit("25000");
   ui.fields().find((field) => field.id.endsWith("thresholdRatio")).onEdit("0.75");
   const pending = ui.save();
   assert.equal(ui.render().props.state.saving, true);
@@ -230,16 +230,16 @@ test("save writes numeric ops at the starting revision and refreshes the page", 
   ] }]);
   assert.equal(ui.render().props.state.saving, false);
   assert.equal(ui.render().props.state.dirty, false);
-  assert.equal(ui.fields()[1].text, "25000");
+  assert.equal(ui.fields()[2].text, "25000");
   ui.dispose();
 });
 
 test("host refusal preserves drafts and exposes save failure", async () => {
   const ui = harness({ accept: false });
-  ui.fields()[1].onEdit("25000");
+  ui.fields()[2].onEdit("25000");
   await ui.save();
   assert.equal(ui.render().props.state.failed, true);
-  assert.equal(ui.fields()[1].text, "25000");
+  assert.equal(ui.fields()[2].text, "25000");
   ui.dispose();
 });
 
@@ -279,5 +279,22 @@ test("forceCurrentModel is a boolean opt-in with validation and reset", async ()
   field().onReset();
   await ui.save();
   assert.equal(ui.snapshot().value.forceCurrentModel, false);
+  ui.dispose();
+});
+
+test("first common setting stores a boolean localCut override and resets it", async () => {
+  const ui = harness();
+  const field = () => ui.fields()[1];
+  assert.equal(field().id, "live-compact-localCut");
+  assert.equal(field().numeric, false);
+  assert.equal(field().text, "true");
+  field().onEdit("maybe");
+  assert.equal(field().invalid, true);
+  field().onEdit("false");
+  await ui.save();
+  assert.equal(ui.snapshot().value.localCut, false);
+  field().onReset();
+  await ui.save();
+  assert.equal(ui.snapshot().value.localCut, true);
   ui.dispose();
 });
