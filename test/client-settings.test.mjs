@@ -181,7 +181,10 @@ function harness({ writable = true, accept = true } = {}) {
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 14);
+  assert.equal(ui.fields().length, 18);
+  for (const name of ["ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism"]) {
+    assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
+  }
   assert.equal(ui.fields()[0].text, "true");
   assert.equal(ui.fields()[0].disabled, false);
   assert.equal(typeof ui.render("summary"), "string");

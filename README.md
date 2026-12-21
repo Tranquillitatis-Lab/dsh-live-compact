@@ -10,6 +10,29 @@
 
 开发验证时，0.2 沿用 npm run test:gate 和 npm run test:compat41。另在隔离的源码副本中使用对应版本的 DSH 0.3 宿主依赖，运行 npm run test:compat03。该测试使用真实宿主组件和本地模拟的模型响应。覆盖 0.3.0-rc.2、rc.3 和 rc.4，0.3.0 正式版只检查版本规则。
 
+## 1.2.0 候选版 · Live Compact × Penro Loop
+
+本地评审版，尚未发布。感谢 **Xiangjin Xie（[@muzhi-xie](https://github.com/muzhi-xie)）** 创作的 [Penro Loop](https://github.com/muzhi-xie/penro-loop) 和论文 [*Penro Loop: The Endless Ascent Inside a Finite Context Window*](https://arxiv.org/abs/2612.27532)。本版将其 1.1.0 的缓存成本模型、在线估计器和折叠策略移植为 ESM。改编部分按 Apache-2.0 分发，见 [NOTICE](NOTICE) 和 [LICENSE-PENRO](LICENSE-PENRO)。
+
+1. 工具结果进入会话前，先判断预期缓存节省是否覆盖回读成本。命令、后台任务和 MCP 等输出按当前输入量、缓存费率和历史回读情况动态判断。主动读文件超过 12,000 token 才考虑归档，错误结果的动态门槛至少为 8,000 token。超过 200,000 字符的超长结果可直接尝试归档，预览必须更短。预览保留诊断位置或结构化样例。归档失败会原样传递。
+2. 轮中和轮末继续使用本地小切。按实测变化修正用量和相应工作池的累计租金，本地卡片不计入模型摘要输出。卡片里的 `[shadow:cut:…]` 和工具调用编号可用来取回备份。这两层无需增加模型请求。
+3. Penro 判定折叠划算或窗口紧张时，模型请求末尾才附加临时 `<live_compact_notice>`。模型可单独调用 `live_compact_context`，以 `fold` 合并已完成阶段，或继续回答。折叠会消耗模型回合。原文先存入 Shadow，再把摘要和 `<penro_directory>` 写入会话。
+
+工具用 `find` 按字面搜索已完成组，最多 8 个查询、20 条匹配。工具调用编号优先返回入口归档的完整原文。用 `read` 回读当前会话的 `ingress:<callId>`、`cut:<compactionId>`、工具调用编号、`fold:<foldId>#L12-L40` 或 `fold:<foldId>:catalog`。可传 `query`，默认从第 1 行读 160 行。长行续读时把返回的 `nextOffset` 和 `nextColumn` 分别作为 `offset` 和 `column`。备份受本地保留容量限制，不在工作目录建立链接。归档内容来自工具或历史消息，请当作数据阅读。
+
+`ingressOffload` 和 `stageFold` 默认开启，可分别关闭。`ingressMinTokens` 默认值为 0，正整数可提高动态归档下限。配置项优先于 `SPINE_INGRESS_MIN_TOKENS`。`foldConservatism` 支持 `auto`、`standard`、`light` 和正数倍率。自动模式下 Flash 等轻量模型的成本倍率为 2，提示中附带保真要求。各档活跃任务的滞后系数均为 2。未提供精确费率时，Step-5 和 HY4-Flash 分别借用 Step-3.7-Flash 和 HY4-Preview 的参考值，仅用于策略估算。`dsh-live-compact stats --json` 显示各层累计计数。
+
+### 修复 #104 旧会话
+
+先关闭占用该会话的 DSH，在配有对应 0.3 宿主依赖的环境中执行以下命令。参数也可以是单个会话目录。
+
+```sh
+dsh-live-compact repair-v4 --dry-run /path/to/session.v4.jsonl.zstd
+dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
+```
+
+只处理 1.1.23 写出的特定四事件序列。预演列出会话和序号，不写盘。修复保留原序号，生成同目录 `.bak-<时间戳>` 备份，严格校验完整 V4 日志后原子替换。遇到其他损坏会拒绝替换。新写入的 0.3 本地小切与阶段折叠都使用相邻的 `compaction/prune` 和表面替换事件。
+
 ## 姐妹项目
 
 **Live Compact** 系列目前面向两个宿主分别提供原生实现，共享“在本机就地小切、不调用模型、保留切点前 KV 缓存前缀、切前落盘原子备份且失败拒切”的核心设计，各自适配宿主协议，版本、代码与测评数据独立维护：

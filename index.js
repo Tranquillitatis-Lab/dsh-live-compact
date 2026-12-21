@@ -12,6 +12,7 @@
  * message. Under 1000 tokens, skip. Do not walk back to manufacture a cut.
  * Above 650000, small cuts stop for the host gate.
  */
+import { installHybrid } from "./penro-host.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -22,7 +23,7 @@ import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
 import { DEFAULTS, engineConfig, forceCurrentModel, readSettings } from "./settings.js";
-import { attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
+import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, PRUNE_MARKER, prunedTextContradictsOriginal, rawExcerptText, rawName, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
 import {
   ensureShadowDir,
@@ -282,7 +283,7 @@ async function loadPiAiCatalog() {
 
 const { BasicCompactionEngine } = await loadBase();
 const { CompactionId, toolPairingBalancedAfter, toolPairingBalancedBefore } = await loadCompaction();
-const { createUserMessage } = await loadLlm();
+const { createUserMessage, isAgentLoopRequest, markAgentLoopRequest } = await loadLlm();
 
 const MARK = "Spine extract.";
 const SPINE_SOURCE_KIND = "spine-checkpoint";
@@ -909,7 +910,7 @@ function isCheckpoint(session, seq) {
   const kind = event?.data?.source?.kind;
   // 自己的卡片，以及已经写过的官方标记，都要停住。新卡片不再用官方标记。
   // Stop on our own cards and on older official markers. New cards do not use the official marker.
-  if (kind === SPINE_SOURCE_KIND || kind === "compact-checkpoint") return true;
+  if (isCheckpointKind(kind)) return true;
   // The legacy text marker is only meaningful on a user/message card and only
   // at the beginning of its text. A tool result or an ordinary sentence that
   // merely mentions the marker must not create a permanent cut boundary.
@@ -1987,7 +1988,10 @@ class LoneCheckpointCompactionError extends Error {
 }
 
 function loneCheckpoint(session, start, end) {
-  return start === end && session?.eventAt?.(start)?.data?.source?.kind === "compact-checkpoint";
+  if (start !== end) return false;
+  // #101 allows an ordinary Layer 2 extract to be summarized under pressure.
+  const kind = session?.eventAt?.(start)?.data?.source?.kind;
+  return kind === "compact-checkpoint" || kind === "spine-fold";
 }
 
 // The host uses plain Errors for these three outcomes. Never reinterpret a
@@ -2297,10 +2301,34 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         await retireAllShadowWorkers();
         this.clearSessionTables();
       });
+      const bindHybrid = () => {
+        if (this.disposed) return;
+        this.removeHybrid?.();
+        this.removeHybrid = undefined;
+        try {
+          this.removeHybrid = installHybrid(this, {
+            before: toolPairingBalancedBefore, after: toolPairingBalancedAfter,
+            createUserMessage, checkpoint: makeSpineCheckpoint, liveAgent: liveAgentOf,
+            isAgentLoopRequest, markAgentLoopRequest, visibleTodoUpdates, protectedTodoIndex,
+          });
+        } catch (error) {
+          ctx.logger?.warn?.("Live Compact tools unavailable: " + error.message);
+        }
+      };
+      bindHybrid();
+      ctx.on("internal/service", name => {
+        if (name === "tools" || name === "llm") bindHybrid();
+      });
       ctx.on("session/event", (session, event) => {
         try {
           if (this.standDown?.()) return;
           this.noteEvent(session, event);
+          const penro = this.sessionState.get(session.id)?.penro;
+          // Our checkpoint hooks apply the measured delta after append returns.
+          // A synchronous session/event must not discard the provider baseline first.
+          if (event.surfaceOp?.op === "replace" && !isCheckpointKind(event.data?.source?.kind))
+            penro?.onSurfaceChanged?.();
+          penro?.observe(event, session);
           if (event?.type === "turn/end" && isCuttableTurnEnd(event)) {
             const state = this.sessionState.get(sessionKey({ session }));
             const liveAgent = liveAgentOf(state);
@@ -3942,7 +3970,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       }
       const compactionId = CompactionId(randomUUID());
       const source = spineCheckpointSource(compactionId, card.rawPaths || [], card.shadowFile);
-      const buildCheckpointMessage = (blocks) => makeSpineCheckpoint(blocks, source);
+      const pointers = source.backupName && summarized.provider === "local" && summarized.model === "spine-extract"
+        ? checkpointPointers(compactionId, messages) : null;
+      const buildCheckpointMessage = (blocks) => makeSpineCheckpoint(pointers ? [...blocks, pointers] : blocks, source);
       const measureFramed = (message) => (typeof this.ctx.tokenMeter.estimateMessage === "function"
         ? this.ctx.tokenMeter.estimateMessage(message)
         : Math.ceil(JSON.stringify(message.content || []).length / 4) + 8);
@@ -4021,8 +4051,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       // DSH 0.3 invalidates all system sections on every official summary.
       // For model-free extracts use its adjacent prune/replace protocol instead.
       // Pricing for replay is heuristic, not the route-adjusted pressure price.
-      const localPrune = this.answeredRoute != null &&
-        summarized.provider === "local" && summarized.model === "spine-extract";
+      const deterministic = summarized.provider === "local" && summarized.model === "spine-extract";
+      const localPrune = this.answeredRoute != null && deterministic;
       const shadowedTokenCount = localPrune ? shadowedSeqs.reduce((sum, seq) => {
         const message = session.deriveEventMessage(session.eventAt(seq));
         const cost = message == null ? 0 : this.ctx.tokenMeter.estimateMessage(message);
@@ -4037,8 +4067,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       let started = false;
       let ended = false;
       try {
-        const startEvent = session.append("compaction/start", lifecycle);
-        started = true;
+        const beforeSurfaceTokens = Number.isFinite(options.totalTokens) ? options.totalTokens
+          : deterministic && state?.penro ? this.ctx.tokenMeter.measure(session).totalTokens : undefined;
+        const startEvent = localPrune ? null : session.append("compaction/start", lifecycle);
+        started = !localPrune;
         const priceEvent = localPrune ? session.append("compaction/prune", price) : session.append("compaction/summary", {
           compactionId,
           summary,
@@ -4049,9 +4081,23 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         });
         session.append("user/message", checkpointMessage, {
           surfaceOp: { op: "replace", startSeq: chunk.start, endSeq: chunk.end },
-          sourceEventSeqs: [startEvent.seq, priceEvent.seq, ...shadowedSeqs],
+          sourceEventSeqs: localPrune ? [priceEvent.seq, ...shadowedSeqs] : [startEvent.seq, priceEvent.seq, ...shadowedSeqs],
         });
         replaced = true;
+        try {
+          if (deterministic) {
+            state?.penro?.onLocalPrune?.({
+              beforeTokens: beforeSurfaceTokens, afterTokens: this.ctx.tokenMeter.measure(session).totalTokens,
+              chunkStart: chunk.start, chunkEnd: chunk.end, removedTokens: chunk.tokens, summaryTokens: framedTokens,
+            }, session);
+          } else {
+            state?.penro?.onNativeCompacted?.(session);
+          }
+        } catch {
+          // Estimator feedback must never prevent a committed replacement from flushing.
+          state?.penro?.onSurfaceChanged?.();
+          this.ctx.logger?.warn?.("Live Compact could not measure the replacement");
+        }
         // Once the surface changes, a failed flush cannot undo the rewrite.
         if (budget) {
           budget.after = options.totalTokens - chunk.tokens + framedTokens;
@@ -4062,8 +4108,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           state.cardRawPaths = [...new Set([...(state.cardRawPaths || []), ...(card.rawPaths || [])])];
           state.cardRawPathsStructured = true;
         }
-        session.append("compaction/end", lifecycle);
-        ended = true;
+        if (started) {
+          session.append("compaction/end", lifecycle);
+          ended = true;
+        }
         await this.ctx.sessions.flush(session);
         flushed = true;
         if (state) {
@@ -4080,7 +4128,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const message = error instanceof Error ? error.message : String(error);
         if (started && !ended) {
           try {
-            session.append("compaction/end", replaced ? lifecycle : { ...lifecycle, error: message });
+            session.append("compaction/end", { ...lifecycle, error: message });
           } catch {}
         }
         if (!replaced) throw error;
@@ -4152,15 +4200,29 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
   }
 
+  // Detached host sessions need not emit session/event. A failed flush can
+  // still leave the replacement visible, so check the generation in finally.
+  async commitOfficialRegion(start, end, agent, signal) {
+    const { session } = agent;
+    const generation = session.surface.contentGeneration;
+    try {
+      return await super.compactRegion(start, end, agent, signal);
+    } finally {
+      if (generation !== session.surface.contentGeneration) {
+        this.sessionState.get(session.id)?.penro?.onNativeCompacted?.(session);
+      }
+    }
+  }
+
   async compactRegion(start, end, agent, signal) {
     const context = this.pressureContexts.get(signal);
-    if (!context) return super.compactRegion(start, end, agent, signal);
+    if (!context) return this.commitOfficialRegion(start, end, agent, signal);
     signal.throwIfAborted();
     const { session } = agent;
     const nodes = session.surface.nodes;
     context.retained = nodes[nodes.indexOf(end) + 1];
     if (loneCheckpoint(session, start, end)) throw new LoneCheckpointCompactionError();
-    context.lastResult = await super.compactRegion(start, end, agent, signal);
+    context.lastResult = await this.commitOfficialRegion(start, end, agent, signal);
     return context.lastResult;
   }
 
@@ -4193,7 +4255,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       if (range) {
         signal.throwIfAborted();
         try {
-          context.lastResult = await super.compactRegion(range.start, range.end, agent, signal);
+          context.lastResult = await this.commitOfficialRegion(range.start, range.end, agent, signal);
         } catch (failure) {
           signal.throwIfAborted();
           if (this.officialSummaryFailures.has(failure) || !noShrink(failure)) throw failure;
@@ -5705,6 +5767,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   clearSessionTables() {
     this.disposed = true;
+    this.removeHybrid?.();
     for (const task of this.pendingCatchups.values()) {
       if (task?.retryTimer) {
         clearTimeout(task.retryTimer);
