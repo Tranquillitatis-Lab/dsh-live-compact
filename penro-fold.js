@@ -27,7 +27,8 @@ const content = (m) =>
 const groupId = (kind, seq) => (kind === "summary" ? "x" : "r") + String(seq).padStart(6, "0");
 
 // The suffix boundary keeps js/json/jsonl and c/cpp distinct.
-const FILE_REF_RE = /(?<![A-Za-z0-9_./-])[A-Za-z0-9_./-]+\.(?:js|jsx|ts|tsx|mjs|cjs|py|c|cc|cpp|h|hpp|rs|go|java|json|jsonl|yml|yaml|toml|md|csv|txt|sh|html|css)\b/g;
+// Preserve drive letters and 8.3 components so vault checks see the full path.
+const FILE_REF_RE = /(?<![A-Za-z0-9_./~-])(?:[A-Za-z]:)?[A-Za-z0-9_./~-]+\.(?:js|jsx|ts|tsx|mjs|cjs|py|c|cc|cpp|h|hpp|rs|go|java|json|jsonl|yml|yaml|toml|md|csv|txt|sh|html|css)\b/g;
 
 function inputOf(call) {
   try {

@@ -558,6 +558,24 @@ test("hybrid: turn expiration, per-step path reuse, and vault isolation", async 
   assert.equal(policy.est.archiveMisses, 0);
 });
 
+test("hybrid: Windows drive and 8.3 names preserve vault boundaries in reuse samples", async (t) => {
+  const x = await setup(t);
+  x.begin();
+  x.notice();
+  const controller = x.controller();
+  const previous = process.env.SPINE_SHADOW_DIR;
+  try {
+    const root = "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\hybrid\\shadow";
+    process.env.SPINE_SHADOW_DIR = root;
+    const args = { command: "cat " + root + "\\secret.txt C:\\src\\RUNNER~1\\visible.go" };
+    const call = { type: "tool-call", name: "bash", arguments: JSON.stringify(args) };
+    controller.observe({ type: "assistant/message", data: { message: { content: [call] } } }, x.session);
+    assert.deepEqual([...controller.lastRead.keys()], ["C:/src/RUNNER~1/visible.go"]);
+  } finally {
+    process.env.SPINE_SHADOW_DIR = previous;
+  }
+});
+
 test("hybrid: step zero and heuristic-to-provider transition add no artificial burst", async (t) => {
   const x = await setup(t);
   x.begin();
