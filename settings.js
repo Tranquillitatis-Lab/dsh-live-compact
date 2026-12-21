@@ -141,7 +141,7 @@ export function configSchema(z, stockSchema) {
     forceCurrentModel: z.boolean().default(false)
       .description("强制官方大压缩跟随当前会话所选模型，覆盖专用摘要模型。开启后历史内容可能发送至新供应商。")
       .volatile(),
-    localCut: z.boolean().description("启用本地确定性小切（默认 true 为三层融合模式；设为 false 完全停用小切，完整体验原生 Penro Loop 动态归档与阶段折叠）。").volatile(),
+    localCut: z.boolean().description("启用本地确定性小切。默认 true（三层融合）适合前端调试、高频命令和测试循环，默认从 20K token 起在本地修剪旧工具轮，无需模型摘要。跨多轮重构、排障或调研需要保留更多原文时，设为 false（原生 Penro Loop），停用轮中和轮末小切，保留动态归档和阶段折叠。").volatile(),
     ingressOffload: z.boolean().description("在工具结果进入上下文前归档大型文本。").volatile(),
     ingressMinTokens: count(0).description("工具结果动态归档的附加下限；0（默认）表示完全由 Penro 信息流缓存经济学动态计算。").volatile(),
     stageFold: z.boolean().description("允许按缓存收益提示折叠已完成阶段。").volatile(),

@@ -154,8 +154,8 @@ function harness({ writable = true, accept = true } = {}) {
   vm.runInNewContext(readFileSync(new URL("../client.js", import.meta.url), "utf8"), { window });
   bundle.apply(ctx);
   const face = entry.inject();
-  const render = (view = "page") => Page({ ...face, view,
-    t: (key) => dictionaries.liveCompact.zh[key] ?? key,
+  const render = (view = "page", locale = "zh") => Page({ ...face, view,
+    t: (key) => dictionaries.liveCompact[locale][key] ?? key,
     useLiveCompact: (select) => select(face.hooks.liveCompact.getSnapshot()) });
   const fields = () => {
     const result = [];
@@ -279,6 +279,24 @@ test("forceCurrentModel is a boolean opt-in with validation and reset", async ()
   field().onReset();
   await ui.save();
   assert.equal(ui.snapshot().value.forceCurrentModel, false);
+  ui.dispose();
+});
+
+test("localCut scenario guidance follows its field in both locales", () => {
+  const ui = harness();
+  for (const [locale, hybrid, pure] of [
+    ["zh", /默认 true.*前端 UI.*20K/, /设为 false.*架构重构.*排障/],
+    ["en", /Default true.*UI\/test loops/, /Set false.*architectural refactors.*investigations/],
+  ]) {
+    const { children } = ui.render("page", locale);
+    const index = children.findIndex(node => node.props.id === "live-compact-localCut");
+    assert.ok(index >= 0);
+    const hint = children[index + 1];
+    assert.equal(hint.type, "p");
+    assert.match(hint.children[0], hybrid);
+    assert.match(hint.children[0], pure);
+    assert.equal(children[index + 2].props.id, "live-compact-minTokens");
+  }
   ui.dispose();
 });
 

@@ -81,6 +81,7 @@ window.__ModuleLoader__.load({
     };
 
     const zh = {
+      localCutHint: "默认 true（三层融合）：适合前端 UI 构建调试、高频命令/测试循环与轻量 Flash 模型，20K 起零模型自动修剪旧工具轮，零摘要开销。设为 false（原生 Penro Loop 模式）：适合跨多轮深度架构重构、长链排障调研或希望保留更多前序推理原文的场景，完全由 Penro 信息流缓存经济学动态决定入站归档与阶段折叠。",
       forceCurrentModel: "大压缩强制跟随当前模型",
       forceHint: "填 true 可覆盖专用摘要模型，历史内容将发送给当前所选模型的供应商。默认 false，未指定摘要模型时也会跟随会话切换。",
       forceInvalid: "请填 true 或 false，留空恢复默认。",
@@ -100,6 +101,7 @@ window.__ModuleLoader__.load({
       unavailableHost: "宿主没有提供这一项配置",
     };
     const en = {
+      localCutHint: "Default true (3-layer hybrid): best for iterative UI/test loops and lightweight Flash models, trimming older tool rounds locally with zero LLM summary turns. Set false (Pure Penro Loop mode): best for multi-turn architectural refactors, deep investigations, or preserving longer raw reasoning chains under Penro's dynamic KV-cache economics.",
       forceCurrentModel: "Force compaction to use the selected model",
       forceHint: "Enter true to override a dedicated summary model and send history to the selected provider. Default false follows switches when no summary model is pinned.",
       forceInvalid: "Enter true or false, or leave blank to reset.",
@@ -123,9 +125,9 @@ window.__ModuleLoader__.load({
       const { t } = props;
       const state = props.useLiveCompact((snapshot) => snapshot);
       if (props.view === "summary") return t("summary");
-      const section = (group) => group.keys.map((name) => {
+      const section = (group) => group.keys.flatMap((name) => {
         const [label, hint] = LABELS[name];
-        return h(SettingsValueField, {
+        const field = h(SettingsValueField, {
           key: name,
           id: `live-compact-${name}`,
           label,
@@ -139,6 +141,9 @@ window.__ModuleLoader__.load({
           onEdit: (text) => props.edit(name, text),
           onReset: () => props.resetField(name),
         });
+        return name === "localCut"
+          ? [field, h("p", { key: "localCutHint" }, t("localCutHint"))]
+          : [field];
       });
       return h(SettingsForm, {
         state,
