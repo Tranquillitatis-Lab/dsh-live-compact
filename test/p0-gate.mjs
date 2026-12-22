@@ -458,9 +458,9 @@ await checkAsync("p0-12 commitSelectedSpan writes a path-free spine checkpoint",
 });
 
 check("p0-1 card text does not receive the backup path", () => {
-  const path = "/Users/lynn/.dsh/compaction-spine/shadow/cut-1.txt";
+  const path = "/home/test-user/.dsh/compaction-spine/shadow/cut-1.txt";
   const card = attachBackupHint({ ok: true, text: "卡片正文没有路径。" }, path);
-  assert.equal(card.text.includes("/Users/lynn"), false);
+  assert.equal(card.text.includes("/home/test-user"), false);
   assert.equal(card.text.includes("compaction-spine"), false);
   assert.equal(card.text.includes(path), false);
   assert.equal(withoutFullBackupClaim(card.text, path).includes(path), false);
