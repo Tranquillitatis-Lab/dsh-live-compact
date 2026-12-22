@@ -8,6 +8,8 @@
  * Open background jobs do not delay the cut; the card records that they were still running.
  */
 
+import { validArchiveId } from "./penro-ids.js";
+
 const MARK = "Spine extract.";
 const KEEP_BUDGET = 8000;
 const TEXTUAL = new Set(["text", "input_text", "output_text"]);
@@ -1192,7 +1194,7 @@ export function checkpointPointers(compactionId, messages) {
   const pointers = new Set(["[shadow:cut:" + compactionId + "]"]);
   for (const message of messages) {
     const id = message.toolCallId;
-    if (!id || !/^[A-Za-z0-9_@.-]{1,240}$/.test(id) || id.includes("..")) continue;
+    if (!validArchiveId("ingress", id)) continue;
     const pointer = "[shadow:ingress:" + id + "]";
     if (messageText(message).includes(pointer)) pointers.add(pointer);
   }

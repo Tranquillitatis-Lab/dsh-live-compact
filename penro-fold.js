@@ -3,6 +3,7 @@
 import { recordHybridStats, shadowDirectory } from "./shadow.js";
 import { randomUUID } from "node:crypto";
 import { archive, loadArchive, readArchive } from "./penro-vault.js";
+import { validArchiveId } from "./penro-ids.js";
 import { fidelityContract } from "./penro-presets.js";
 import { isCheckpointKind } from "./plan.js";
 import { hybridSettings } from "./settings.js";
@@ -471,8 +472,8 @@ function directory(session, groups, target, estimate) {
       } else if (source.backupName) inherited.add("- [shadow:cut:" + source.compactionId + "]");
     }
     const body = content(m);
-    for (const match of body.matchAll(/\[shadow:(ingress|cut):([A-Za-z0-9_@.-]+)\]/g))
-      inherited.add("- " + match[0]);
+    for (const match of body.matchAll(/\[shadow:(ingress|cut):([^\]\s]+)\]/g))
+      if (validArchiveId(match[1], match[2])) inherited.add("- " + match[0]);
     const label = m.role + (m.toolCallId ? " " + m.toolCallId : "");
     for (const line of [label, ...body.split("\n")]) {
       // Split pathological single-line JSON at code-point boundaries. The

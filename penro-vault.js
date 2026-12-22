@@ -15,9 +15,10 @@ import {
   ensureShadowDir,
 } from "./shadow.js";
 import { readRawToolResult } from "./raw.js";
+import { validArchiveId, validId } from "./penro-ids.js";
 
 const digest = (value) => createHash("sha256").update(value).digest("hex");
-export const validId = (id) => typeof id === "string" && /^[A-Za-z0-9_@.-]{1,240}$/.test(id) && !id.includes("..");
+export { validId };
 const denied = () => {
   throw Error("Unknown or unavailable session archive");
 };
@@ -28,7 +29,7 @@ function location(session, target) {
   const root = shadowDirectory();
   const dir = sessionDir(root, sid);
   const [kind, id] = target.split(":");
-  if (!validId(id)) denied();
+  if (!validArchiveId(kind, id)) denied();
   const name =
     kind === "ingress"
       ? "ingress-" + digest(JSON.stringify([sid, id]))
@@ -112,9 +113,10 @@ export function loadArchive(session, target) {
 }
 
 function lookup(session, target) {
-  const match = /^(?:(ingress|cut|fold):)?([A-Za-z0-9_@.-]+)(:catalog)?$/.exec(target);
-  if (!match || !validId(match[2]) || !validId(session.id)) denied();
+  const match = /^(?:(ingress|cut|fold):)?([^:]+)(:catalog)?$/.exec(target);
+  if (!match || !validId(session.id)) denied();
   const [, kind, id, catalog] = match;
+  if (!validArchiveId(kind ?? "ingress", id)) denied();
   if (catalog && kind !== "fold") denied();
   if (kind === "ingress" || kind === "fold") {
     const data = loadArchive(session, kind + ":" + id);

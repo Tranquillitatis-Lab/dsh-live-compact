@@ -76,6 +76,41 @@ test("hybrid: ingress is reversible, session scoped, and fails open", async (t) 
   assert.equal(x.engine.stateFor(x.agent).ingressOffloadCount, 3);
 });
 
+test("hybrid: Responses call IDs survive ingress, local cut pointers and fold catalogs", async (t) => {
+  const x = await setup(t);
+  x.begin();
+  const id = "call_example|fc_first";
+  const pointer = `[shadow:ingress:${id}]`;
+  const read = (target) => x.context({ action: "read", target });
+  for (const bad of ["|fc_first", "call_example|", "call_a|fc_b|extra", "call_a|fc_..", "a|" + "b".repeat(239)])
+    assert.equal((await ingress(x, bad, huge)).content, undefined);
+  for (const callId of ["plain", id, "call_example|fc_second"]) {
+    const text = huge.replace("first diagnostic", callId);
+    const output = await ingress(x, callId, text, "run_code");
+    assert.ok(output.content, `missing preview for ${callId}`);
+    const preview = output.content[0].text;
+    assert.ok(preview.includes(`[shadow:ingress:${callId}]`));
+    await assert.rejects(read(callId));
+    x.round(callId, preview, "run_code");
+    for (const target of [callId, "ingress:" + callId])
+      assert.equal((await read(target + "#L6301")).lines[0].text, "Error: " + callId);
+  }
+  const { checkpointPointers } = await import("../plan.js");
+  const message = { toolCallId: id, content: [block(pointer + " [shadow:ingress:other|fc_second]")] };
+  assert.equal(checkpointPointers("cut1", [message]).text, "[shadow:cut:cut1]\n" + pointer);
+  x.round("evidence", "PTC evidence\n".repeat(8000));
+  x.end();
+  x.begin("next phase");
+  x.notice({ contextWindow: 12000 });
+  const ids = [...x.controller().grant.spans.keys()];
+  const outer = outerCall(x);
+  const { folded } = await x.context({ action: "fold",
+    changes: [{ start_id: ids[0], end_id: ids.at(-1), text: "Completed stage." }] }, outer.exec);
+  outer.finish();
+  assert.ok((await read(folded[0] + ":catalog")).lines.some((row) => row.text === "- " + pointer));
+  assert.equal((await read(id + "#L6301")).lines[0].text, "Error: " + id);
+});
+
 function observeUsage(x, usage) {
   x.controller().observe({ type: "assistant/message", data: { usage } }, x.session);
 }
