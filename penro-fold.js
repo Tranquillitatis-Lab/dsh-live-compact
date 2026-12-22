@@ -15,6 +15,8 @@ import {
   validateDeletionBoundary,
 } from "./penro-policy.js";
 
+export const MAX_FOLD_CHANGES = 8;
+
 const cue = (s) => s.replace(/\s+/g, " ").replace(/[<>]/g, "").trim().slice(0, 95);
 const checkpoint = (m) => isCheckpointKind(m?.source?.kind);
 const calls = (m) => m?.content?.filter((b) => b.type === "tool-call") ?? [];
@@ -349,13 +351,16 @@ export class PenroSessionController {
       previous = g;
     }
     const headroom = Math.max(0, Math.round((this.policy.cfg.usableWindow - (this.latest || measured)) / 1000));
-    const target = Math.max(1, Math.round(decision.removableTokens / 1000));
+    const shown = ranges.slice(0, MAX_FOLD_CHANGES);
+    const shownTokens = shown.reduce((sum, range) => sum + range.tokens, 0);
+    const target = Math.max(1, Math.round(Math.min(decision.removableTokens, shownTokens) / 1000));
     const guidance = [
       decision.urgent && "Low headroom (~" + headroom + "K before limit). Fold now.",
       decision.foldOnlyAuthorized && "Merge redundant summaries (x*) into one current-state summary.",
       !decision.urgent && !decision.foldOnlyAuthorized &&
         "Aim to save ~" + target + "K net; skip if finishing soon or too little is obsolete.",
       "Protected tail: " + (decision.protectedTailStartId ?? "latest request and recent tools") + ".",
+      `Submit 1–${MAX_FOLD_CHANGES} changes in one call. Keep separate ranges separate.`,
       ptcOnly(this.engine, agent)
         ? "Call run_code alone with only await tools.live_compact_context({action:'fold',changes:[{start_id,end_id,text}]}). Use tools.live_compact_context({action:'find',queries:[...]}) to inspect groups."
         : "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
@@ -363,7 +368,7 @@ export class PenroSessionController {
     ].filter(Boolean).join("\n");
     const render = (map) => "<live_compact_notice>Completed ranges: " + map + ".\n" + guidance + "</live_compact_notice>";
     const entries = [];
-    for (const { first, last, tokens } of ranges) {
+    for (const { first, last, tokens } of shown) {
       const ids = first === last ? first.id : first.id + ".." + last.id;
       const title = rangeTitle(first);
       const entry = ids + " (" + tokens + " tokens, " + first.kind + (title ? ": " + title : "") + ")";
@@ -516,7 +521,8 @@ async function commit(controller, groups, changes, exec, outer) {
   const { engine, pairing, grant, estimate } = controller;
   const { agent } = exec,
     { session } = agent;
-  if (!Array.isArray(changes) || !changes.length || changes.length > 8) throw Error("Expected 1–8 changes");
+  if (!Array.isArray(changes) || !changes.length || changes.length > MAX_FOLD_CHANGES)
+    throw Error(`Expected 1–${MAX_FOLD_CHANGES} changes`);
   const used = new Set();
   const plans = changes.map(({ start_id, end_id, text }) => {
     const targetEndId = end_id ?? start_id;

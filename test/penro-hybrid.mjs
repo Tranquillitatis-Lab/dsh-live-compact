@@ -363,6 +363,32 @@ test("hybrid: single group fold, checkpoint floor and separate lifecycle account
   assert.equal(c.policy.est.prevLatest, undefined);
 });
 
+test("hybrid: all ranges advertised by a long notice fit one fold (#110)", async (t) => {
+  const x = await setup(t);
+  for (let i = 0; i < 12; i++) {
+    x.begin("phase " + i);
+    x.round("work" + i);
+    x.end();
+  }
+  x.begin("next phase");
+  const req = x.notice({ contextWindow: 12000 });
+  const text = req.messages.at(-1).content[0].text;
+  const eligible = [...x.controller().grant.spans.keys()];
+  assert.ok(eligible.length > 8, "fixture must exercise more than eight disjoint ranges");
+  const ids = [...text.split("\n")[0].matchAll(/(r\d+) \(\d+ tokens/g)].map((m) => m[1]);
+  assert.deepEqual(ids, eligible.slice(0, 8));
+  assert.match(text, /1–8 changes/);
+  assert.equal(x.tool().parameters.properties.changes.maxItems, 8);
+  const outer = outerCall(x);
+  const fold = (list) => x.context({
+    action: "fold", changes: list.map((start_id) => ({ start_id, text: "Completed " + start_id })),
+  }, outer.exec);
+  await assert.rejects(fold(eligible.slice(0, 9)), /Expected 1–8 changes/);
+  const { folded } = await fold(ids);
+  outer.finish();
+  assert.equal(folded.length, 8);
+});
+
 for (const mode of ["hybrid", "pure"]) test(`${mode}: branded transient notice, protected ranges and multi-level fold`, async (t) => {
   const x = await setup(t, { ...(mode === "pure" && { localCut: false }) });
   x.begin();
