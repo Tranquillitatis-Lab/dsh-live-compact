@@ -814,6 +814,72 @@ test("hybrid: both prior steps and the entire priced active tail reach policy", 
   }
 });
 
+test("hybrid: one fresh fold notice after find or invalid arguments (#106)", async (t) => {
+  for (const scenario of ["find", "invalid", "limit", "ignored", "later-work", "new-user",
+    "new-model", "new-provider", "new-window", "changed", "withdrawn", "again"]) {
+    await t.test(scenario, async (t) => {
+      const x = await setup(t);
+      const opts = { model: "glm-5.3-flash", priceRates: [1, 1, 1] };
+      x.begin();
+      x.notice(opts);
+      x.round("brief", "information\n".repeat(1500));
+      x.end();
+      x.begin();
+      observeUsage(x, { inputTokens: 13000 });
+      for (let i = 0; i < 30 && !x.notice(opts).messages.length; i++) x.round("carry" + i, "ok");
+      const c = x.controller(), original = c.grant;
+      assert.equal(original.decision.mode, "done");
+      const [id] = original.spans.keys();
+      const valid = { start_id: id, text: "Completed stage." };
+      const outer = outerCall(x, { name: "run_code" });
+      const nested = ({ exec }) => ({ parent: {}, rootCallId: exec.callId, callId: exec.callId + ":ptc:1" });
+      if (scenario === "invalid" || scenario === "limit") {
+        const changes = scenario === "limit" ? Array(9).fill(valid) : [{ ...valid, text: " " }];
+        await assert.rejects(x.context({ action: "fold", changes }, nested(outer)), /Expected 1|Invalid fold/);
+      } else if (scenario !== "ignored") {
+        const { matches } = await x.context({ action: "find", queries: ["information"] }, nested(outer));
+        assert.equal(matches[0].id, id);
+      }
+      outer.finish();
+      if (scenario === "later-work") x.round("another", "ok");
+      if (scenario === "new-user") { x.end(); x.begin("different task"); }
+      if (scenario === "new-model") opts.model = "different-flash";
+      if (scenario === "new-provider") opts.provider = "different-provider";
+      if (scenario === "new-window") opts.contextWindow = 250000;
+      if (scenario === "changed") c.onSurfaceChanged();
+      if (scenario === "withdrawn") {
+        const decide = c.policy.decide.bind(c.policy);
+        c.policy.decide = (...args) => ({ ...decide(...args), authorizedIds: [] });
+      }
+      const before = x.session.seq;
+      const sent = x.notice(opts);
+      assert.equal(x.session.seq, before);
+      if (!["find", "invalid", "limit", "again"].includes(scenario)) {
+        assert.equal(sent.messages.length, 0);
+        assert.equal(c.grant, null);
+        return;
+      }
+      assert.equal(sent.messages.length, 1);
+      assert.ok(sent.messages[0].content[0].text.includes(id));
+      assert.notEqual(c.grant, original);
+      assert.deepEqual(c.grant.spans, original.spans);
+      const retry = outerCall(x, { name: "run_code" });
+      if (scenario === "again") {
+        await x.context({ action: "find", queries: ["information"] }, nested(retry));
+        retry.finish();
+        assert.equal(x.notice(opts).messages.length, 0);
+        assert.equal(c.grant, null);
+      } else {
+        const result = await x.context({ action: "fold", changes: [valid] }, nested(retry));
+        assert.equal(result.folded.length, 1);
+        retry.finish();
+        assert.equal(c.grant, null);
+        if (x.engine.answeredRoute != null) await (await persist(x)).reopen();
+      }
+    });
+  }
+});
+
 test("hybrid: small completed Flash turn emits the first earned notice with fidelity contract", async (t) => {
   const x = await setup(t);
   const opts = { model: "glm-5.3-flash", priceRates: [1, 1, 1] };

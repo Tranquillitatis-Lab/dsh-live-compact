@@ -325,6 +325,7 @@ export class PenroSessionController {
     if (this.requestSeq === session.seq && this.requestGeneration === session.surface.contentGeneration)
       return this.grant?.notice;
     const groups = groupsOf(this.engine, session, this.pairing);
+    const prior = this.requestGeneration === session.surface.contentGeneration ? this.grant : null;
     this.grant = null;
     this.requestSeq = session.seq;
     this.requestGeneration = session.surface.contentGeneration;
@@ -332,10 +333,20 @@ export class PenroSessionController {
     const user = groups.findLast((g) => g.kind === "user")?.start;
     const measured = this.engine.ctx.tokenMeter.measure(session).totalTokens;
     const decision = this.policy.decide(groups, this.latest || measured);
-    if (!decision.shouldNotify) return;
-    const allowed = new Set(decision.authorizedIds);
+    const retry = !decision.shouldNotify;
+    if (retry) {
+      // A find or a rejected argument list can consume the step that earned
+      // a notice. Offer one more step, never the old grant or a larger scope.
+      const last = groups.at(-1);
+      if (!prior || prior.retry || !last?.complete || last.start !== prior.retryStep ||
+          prior.user !== user || prior.session.deref() !== session ||
+          prior.provider !== options.provider || prior.window !== this.contextWindow) return;
+    }
+    const allowed = new Set(retry ? decision.authorizedIds.filter((id) => prior.spans.has(id)) : decision.authorizedIds);
     const eligible = groups.filter((g) => g.complete && g.kind !== "user" && allowed.has(g.id));
     if (!eligible.length) return;
+    if (retry && (eligible.length !== prior.spans.size ||
+        eligible.some((g) => prior.spans.get(g.id) !== g.seqs.join(",")))) return;
     const ranges = [];
     let previous;
     for (const g of groups) {
@@ -353,7 +364,8 @@ export class PenroSessionController {
     const headroom = Math.max(0, Math.round((this.policy.cfg.usableWindow - (this.latest || measured)) / 1000));
     const shown = ranges.slice(0, MAX_FOLD_CHANGES);
     const shownTokens = shown.reduce((sum, range) => sum + range.tokens, 0);
-    const target = Math.max(1, Math.round(Math.min(decision.removableTokens, shownTokens) / 1000));
+    const removable = retry ? prior.decision.removableTokens : decision.removableTokens;
+    const target = Math.max(1, Math.round(Math.min(removable, shownTokens) / 1000));
     const guidance = [
       decision.urgent && "Low headroom (~" + headroom + "K before limit). Fold now.",
       decision.foldOnlyAuthorized && "Merge redundant summaries (x*) into one current-state summary.",
@@ -378,6 +390,9 @@ export class PenroSessionController {
     const notice = render(entries.join(", "));
     this.grant = {
       decision,
+      retry,
+      provider: options.provider,
+      window: this.contextWindow,
       user,
       notice,
       allowed,
@@ -419,6 +434,10 @@ export class PenroSessionController {
           matches.push({ id: g.id, tokens: g.tokens, cue: cue(text.slice(Math.max(0, index - 35), index + 90)) });
         if (matches.length === 20) break;
       }
+      const active = groups.at(-1);
+      const outer = calls(active?.messages[0]);
+      if (this.grant && outer.length === 1 && outer[0].id === (exec.rootCallId || exec.callId))
+        this.grant.retryStep = active.start;
       return { matches };
     }
     if (!["fold", "replace"].includes(args.action) || !hybridSettings(this.engine.liveConfig).stageFold)
@@ -521,15 +540,19 @@ async function commit(controller, groups, changes, exec, outer) {
   const { engine, pairing, grant, estimate } = controller;
   const { agent } = exec,
     { session } = agent;
-  if (!Array.isArray(changes) || !changes.length || changes.length > MAX_FOLD_CHANGES)
+  if (!Array.isArray(changes) || !changes.length || changes.length > MAX_FOLD_CHANGES) {
+    grant.retryStep = outer.seq;
     throw Error(`Expected 1–${MAX_FOLD_CHANGES} changes`);
+  }
   const used = new Set();
   const plans = changes.map(({ start_id, end_id, text }) => {
     const targetEndId = end_id ?? start_id;
     const i = groups.findIndex((g) => g.id === start_id),
       j = groups.findIndex((g) => g.id === targetEndId);
-    if (i < 0 || j < i || typeof text !== "string" || !text.trim() || text.length > 32000)
+    if (i < 0 || j < i || typeof text !== "string" || !text.trim() || text.length > 32000) {
+      grant.retryStep = outer.seq;
       throw Error("Invalid fold range or summary");
+    }
     const span = groups.slice(i, j + 1);
     for (const g of span) {
       if (used.has(g.id) || !g.complete || g.end >= outer.seq || grant.spans.get(g.id) !== g.seqs.join(","))
