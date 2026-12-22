@@ -12,7 +12,7 @@
  * message. Under 1000 tokens, skip. Do not walk back to manufacture a cut.
  * Above 650000, small cuts stop for the host gate.
  */
-import { installHybrid } from "./penro-host.js";
+import { installHybrid, owns } from "./penro-host.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -193,6 +193,61 @@ function isReprojectedHostContext(source) {
       && exactKeys(entry, ["name", "description"])
       && typeof entry.name === "string" && entry.name.length > 0
       && typeof entry.description === "string");
+}
+
+// Adapted from dsh-context-cache, Copyright (c) 2026 Carvyo (MIT, see LICENSE).
+// Only move complete first-step injections. The looser cut-boundary classifier
+// also accepts notices and deltas, which must never be moved across a task.
+const nonempty = (s) => typeof s === "string" && s.length > 0;
+function initialContextKind(message) {
+  if (message.role !== "user" || !Array.isArray(message.content) || !message.content.length ||
+      !message.content.every((part) => part?.type === "text" && nonempty(part.text))) return;
+  const source = message.source;
+  switch (source?.kind) {
+    case "agent-instructions":
+      if (source.form === "instructions" && source.baseline === true && nonempty(source.baselineIdentity) &&
+          Array.isArray(source.changes) && source.changes.length &&
+          source.changes.every((c) => c?.action === "set" && nonempty(c.path) && nonempty(c.digest))) return source.kind;
+      break;
+    case "skill-catalog":
+      if (!source.update && !source.incomplete && isReprojectedHostContext(source) && source.entries.length) return source.kind;
+      break;
+    case "runtime-context":
+    case "time-context":
+      if (source.form === "snapshot" && validSnapshotSections(source.sections)) return source.kind;
+  }
+}
+
+function orderFirstStep(engine, event, decision) {
+  try {
+    if (decision?.kind !== "enter" || event.signal?.aborted || !owns(engine, event.agent)) return decision;
+    const session = event.agent.session;
+    if (session.header?.isSeeded !== false || session.inheritedEventCount !== 0 ||
+        session.surface?.nodes?.length !== 0 || session.requestHeader() !== undefined) return decision;
+    const input = decision.messages;
+    const task = event.messages?.[0];
+    const source = task?.source;
+    if (!Array.isArray(event.messages) || event.messages.length !== 1 || task?.role !== "user" || !nonempty(task.id) ||
+        !Array.isArray(input) || input[0] !== task || input.length < 2 || input.length > 5) return decision;
+    if (source?.kind !== "user" &&
+        !(source?.kind === "agent-message" && source.form === "relay" && nonempty(source.senderSessionId))) return decision;
+    const blocks = new Map();
+    const ids = new Set([task.id]);
+    for (const message of input.slice(1)) {
+      const kind = initialContextKind(message);
+      if (!kind || blocks.has(kind) || !nonempty(message.id) || ids.has(message.id)) return decision;
+      blocks.set(kind, message);
+      ids.add(message.id);
+    }
+    const prefix = [blocks.get("agent-instructions"), blocks.get("skill-catalog")].filter(Boolean);
+    if (!prefix.length) return decision;
+    // Keep task and snapshots in host order. Other pre-step listeners can
+    // append the time snapshot after this listener returns.
+    return { ...decision, messages: [...prefix, ...input.filter((m) => !prefix.includes(m))] };
+  } catch {
+    // Unrecognized host shapes must not prevent an already admitted step.
+    return decision;
+  }
 }
 
 function catalogExportTarget(value) {
@@ -2403,14 +2458,20 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const { agent, signal } = event;
         await this.waitForMaintenance(agent, signal);
         if (typeof next !== "function") return;
-        if (!hybridSettings(this.liveConfig).localCut || process.env.SPINE_MID_TURN === "0" || !this.config.auto || !signal || signal.aborted ||
-            agent.status !== "running" || this.standDown()) return next();
+        const settings = hybridSettings(this.liveConfig);
+        // Order the admitted batch once, even in pure Penro mode. Let downstream
+        // errors propagate and never mutate the claimed inbox or committed history.
+        const admit = settings.firstStepPrefix && event.turn === 1 && event.step === 1
+          ? async () => orderFirstStep(this, event, await next())
+          : next;
+        if (!settings.localCut || process.env.SPINE_MID_TURN === "0" || !this.config.auto || !signal || signal.aborted ||
+            agent.status !== "running" || this.standDown()) return admit();
         const state = this.stateFor(agent);
-        if (state.warming || state.stepCheck) return next();
+        if (state.warming || state.stepCheck) return admit();
         const check = { signal, revision: agent.session.seq, cleared: false };
         state.stepCheck = check;
         try {
-          const decision = await next();
+          const decision = await admit();
           if (decision?.kind === "enter" && check.cleared) {
             try {
               await this.tryMidTurnCut(event, check.revision);

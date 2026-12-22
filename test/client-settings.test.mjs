@@ -6,6 +6,7 @@ import vm from "node:vm";
 
 // Optional local integration run against the matching host's unmodified model.
 const upstream = process.env.DSH_SETTINGS_MODEL_SOURCE;
+const booleanFields = ["forceCurrentModel", "localCut", "firstStepPrefix"];
 function createSnapshotStore(initial) {
   let state = initial;
   const listeners = new Set();
@@ -42,7 +43,7 @@ class ContractModel {
   field(name) {
     assert.equal(this.names.has(name), true, `unknown field: ${String(name)}`);
     return { text: this.drafts.get(name) ?? String(this.scope.getSnapshot().value[name]),
-      overridden: this.drafts.has(name), invalid: this.drafts.has(name) && ["forceCurrentModel", "localCut"].includes(name) &&
+      overridden: this.drafts.has(name), invalid: this.drafts.has(name) && booleanFields.includes(name) &&
         !this.specs.get(name).parse(this.drafts.get(name)) };
   }
   actions() {
@@ -63,7 +64,7 @@ class ContractModel {
     this.saving = true; this.publish();
     const ops = [...this.drafts].map(([name, text]) => {
       if (text === "") return { op: "unset", path: [name] };
-      if (["forceCurrentModel", "localCut"].includes(name)) {
+      if (booleanFields.includes(name)) {
         const parsed = this.specs.get(name).parse(text);
         return { op: "set", path: [name], value: parsed.value };
       }
@@ -98,7 +99,7 @@ if (upstream) {
 
 function harness({ writable = true, accept = true } = {}) {
   let snapshot = { status: "ready", writable, revision: 7, base: {}, user: {},
-    value: { takeoverPresets: true, forceCurrentModel: false, localCut: true, minTokens: 20000, pointerTokens: 40000, keepRounds: 3,
+    value: { takeoverPresets: true, forceCurrentModel: false, firstStepPrefix: false, localCut: true, minTokens: 20000, pointerTokens: 40000, keepRounds: 3,
       chunkMin: 1000, chunkMax: 32000, keepRoundTokens: 32000, bigGate: 650000,
       cooldownMs: 0, thresholdRatio: 0.8, headroomTokens: 65536, retainTokens: 8192, compactionRetries: 0 } };
   const defaults = { ...snapshot.value };
@@ -181,7 +182,7 @@ function harness({ writable = true, accept = true } = {}) {
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 19);
+  assert.equal(ui.fields().length, 20);
   for (const name of ["ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism"]) {
     assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
   }
@@ -266,19 +267,19 @@ test("read-only host disables fields and disposing releases its subscription", (
   assert.equal(ui.listeners.size, 0);
 });
 
-test("forceCurrentModel is a boolean opt-in with validation and reset", async () => {
+for (const name of ["forceCurrentModel", "firstStepPrefix"]) test(name + " is a boolean opt-in with validation and reset", async () => {
   const ui = harness();
-  const field = () => ui.fields().find(entry => entry.id === "live-compact-forceCurrentModel");
+  const field = () => ui.fields().find(entry => entry.id === "live-compact-" + name);
   assert.equal(field().text, "false");
   assert.equal(field().numeric, false);
   field().onEdit("other");
   assert.equal(field().invalid, true);
   field().onEdit("true");
   await ui.save();
-  assert.equal(ui.snapshot().value.forceCurrentModel, true);
+  assert.equal(ui.snapshot().value[name], true);
   field().onReset();
   await ui.save();
-  assert.equal(ui.snapshot().value.forceCurrentModel, false);
+  assert.equal(ui.snapshot().value[name], false);
   ui.dispose();
 });
 

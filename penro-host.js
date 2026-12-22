@@ -33,7 +33,7 @@ const parameters = {
   },
 };
 
-function owns(engine, agent) {
+export function owns(engine, agent) {
   if (!agent?.session?.id || engine.disposed || engine.standDown()) return false;
   const active = agent.ctx?.get?.("compaction") ?? agent.ctx?.compaction;
   return original(active) === original(engine);

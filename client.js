@@ -12,6 +12,7 @@ window.__ModuleLoader__.load({
       {
         id: "advanced",
         keys: [
+          "firstStepPrefix",
           "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism",
           "chunkMin", "chunkMax", "keepRoundTokens", "bigGate", "cooldownMs",
           "thresholdRatio", "headroomTokens", "retainTokens", "compactionRetries",
@@ -46,6 +47,7 @@ window.__ModuleLoader__.load({
       },
     };
     const hybridFields = {
+      firstStepPrefix: { ...FORCE_FIELD, field: "firstStepPrefix" },
       localCut: { ...FORCE_FIELD, field: "localCut" },
       ingressOffload: { ...FORCE_FIELD, field: "ingressOffload" },
       stageFold: { ...FORCE_FIELD, field: "stageFold" },
@@ -61,6 +63,7 @@ window.__ModuleLoader__.load({
       },
     };
     const LABELS = {
+      firstStepPrefix: ["首轮前缀优化", "true / false，默认 false。将工作区指令、技能目录排在任务前，改变新会话和独立子代理首轮的保存顺序。"],
       localCut: ["启用本地确定性小切", "true / false，默认 true；设 false 即原生 Penro Loop 模式"],
       ingressOffload: ["大结果入站归档", "true / false，默认 true"],
       ingressMinTokens: ["工具结果归档附加下限", "默认 0，由 Penro 动态计算"],
