@@ -28,7 +28,7 @@ const groupId = (kind, seq) => (kind === "summary" ? "x" : "r") + String(seq).pa
 
 // The suffix boundary keeps js/json/jsonl and c/cpp distinct.
 // Preserve drive letters and 8.3 components so vault checks see the full path.
-const FILE_REF_RE = /(?<![A-Za-z0-9_./~-])(?:[A-Za-z]:)?[A-Za-z0-9_./~-]+\.(?:js|jsx|ts|tsx|mjs|cjs|py|c|cc|cpp|h|hpp|rs|go|java|json|jsonl|yml|yaml|toml|md|csv|txt|sh|html|css)\b/g;
+const FILE_REF_RE = /(?<![\p{L}\p{M}\p{N}_./~-])(?:[A-Za-z]:)?[\p{L}\p{M}\p{N}_./~-]+\.(?:js|jsx|ts|tsx|mjs|cjs|py|c|cc|cpp|h|hpp|rs|go|java|json|jsonl|yml|yaml|toml|md|csv|txt|sh|html|css)\b/gu;
 
 function inputOf(call) {
   try {
@@ -42,19 +42,37 @@ function stepFiles(message) {
   const paths = new Set();
   const root = shadowDirectory().replace(/\\+/g, "/").toLowerCase();
   const isVault = (path) => path.toLowerCase().includes(root) || /compaction-spine|spine-shadow/i.test(path);
+  const add = (value) => {
+    if (typeof value !== "string" || !value || value.length > 4096) return;
+    const path = value.replace(/\\+/g, "/");
+    if (!isVault(path)) paths.add(path);
+  };
+  // Mask the whole root before tokenizing; a space in an unquoted temp
+  // directory must not leave a path suffix that looks like a new file.
+  const vaultRoot = new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+  const scan = (raw, shell = false) => {
+    const normalized = raw.replace(/\\+/g, "/").replace(vaultRoot, "spine-shadow");
+    const rest = !shell ? normalized : normalized.replace(/"([^"\r\n]+)"|'([^'\r\n]+)'/g, (whole, double, single) => {
+      const path = double ?? single;
+      if (!/\.[^./\s]+$/.test(path)) return whole;
+      add(path);
+      return " ";
+    });
+    for (const path of rest.match(FILE_REF_RE) ?? []) add(path);
+  };
   for (const call of calls(message)) {
     if (call.name === "live_compact_context") continue;
     const input = inputOf(call);
-    const raw = typeof call.arguments === "string" ? call.arguments : JSON.stringify(input ?? {});
-    const normalized = raw.replace(/\\+/g, "/");
-    for (const path of normalized.match(FILE_REF_RE) ?? []) {
-      if (path.length <= 4096 && !isVault(path)) paths.add(path);
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      scan(typeof call.arguments === "string" ? call.arguments : JSON.stringify(input ?? {}));
+      continue;
     }
-    const direct = input?.path ?? input?.file_path;
-    if (typeof direct === "string" && direct && direct.length <= 4096 && !/\.[^./\\]+$/.test(direct)) {
-      const path = direct.replace(/\\+/g, "/");
-      if (!isVault(path)) paths.add(path);
-    }
+    // Never run the heuristic over a path field a second time.
+    const { path, file_path, filePath, command, ...other } = input;
+    for (const direct of [path, file_path, filePath]) add(direct);
+    if (typeof command === "string") scan(command, true);
+    else if (command != null) scan(JSON.stringify(command));
+    if (Object.keys(other).length) scan(JSON.stringify(other));
   }
   return paths;
 }

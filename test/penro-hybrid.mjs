@@ -718,6 +718,38 @@ test("hybrid: turn expiration, per-step path reuse, and vault isolation", async 
   assert.equal(policy.est.archiveMisses, 0);
 });
 
+test("hybrid: reuse keeps complete paths and excludes custom shadow roots (#115)", async (t) => {
+  const x = await setup(t);
+  x.begin();
+  x.notice();
+  const c = x.controller();
+  const root = process.env.SPINE_SHADOW_DIR;
+  t.after(() => { process.env.SPINE_SHADOW_DIR = root; });
+  const step = (args, name = "read") => c.observe({ type: "assistant/message", data: { message: {
+    content: [{ type: "tool-call", name, arguments: JSON.stringify(args) }],
+  } } }, x.session);
+  const tau = c.policy.getReuseTau();
+  step({ path: "C:/项目甲/src/example.ts".replaceAll("/", "\\") });
+  step({ file_path: "C:/项目乙/src/example.ts" }, "edit");
+  assert.equal(c.policy.getReuseTau(), tau);
+  step({ path: "甲/含 空格(1)/几何.cpp" });
+  step({ path: "src/config (old)/Makefile" });
+  assert.deepEqual([...c.lastRead.keys()], [
+    "C:/项目甲/src/example.ts", "C:/项目乙/src/example.ts", "甲/含 空格(1)/几何.cpp", "src/config (old)/Makefile",
+  ]);
+  step({ file_path: "C:/项目甲/src/example.ts" });
+  assert.notEqual(c.policy.getReuseTau(), tau);
+  for (const folder of ["cache area", "项目甲", "cache(v1)"]) {
+    c.lastRead.clear();
+    const vault = process.env.SPINE_SHADOW_DIR = `C:/demo/${folder}/shadow`;
+    step({ path: vault + "/secret.txt" });
+    step({ command: `cat "${vault}/secret.txt" visible.go` }, "bash");
+    step({ command: `cat ${vault}/secret.txt unquoted.ts` }, "bash");
+    step({ command: `cat 'src/中文 (a)/test.py' "other path.js"` }, "bash");
+    assert.deepEqual([...c.lastRead.keys()], ["visible.go", "unquoted.ts", "src/中文 (a)/test.py", "other path.js"]);
+  }
+});
+
 test("hybrid: Windows drive and 8.3 names preserve vault boundaries in reuse samples", async (t) => {
   const x = await setup(t);
   x.begin();
