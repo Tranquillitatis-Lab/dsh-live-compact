@@ -512,13 +512,21 @@ function directory(session, groups, target, estimate) {
   };
 }
 
+// Two completed todo_write calls can each protect the other when checked
+// separately. Test the final visible list against the union of all changes.
+function revivesTodo(updates, nodes, used) {
+  const removed = (update) => used.has(groupId("work", nodes[update.index]));
+  if (!updates.length || !removed(updates[0])) return false;
+  return updates[0].open || updates.find((update) => !removed(update))?.open === true;
+}
+
 async function commit(controller, groups, changes, exec, outer) {
   const { engine, pairing, grant, estimate } = controller;
   const { agent } = exec,
     { session } = agent;
   if (!Array.isArray(changes) || !changes.length || changes.length > 8) throw Error("Expected 1–8 changes");
   const used = new Set();
-  const plans = changes.map(({ start_id, end_id, text }) => {
+  const plans = changes.map(({ start_id, end_id, text }, index) => {
     const targetEndId = end_id ?? start_id;
     const i = groups.findIndex((g) => g.id === start_id),
       j = groups.findIndex((g) => g.id === targetEndId);
@@ -536,9 +544,12 @@ async function commit(controller, groups, changes, exec, outer) {
     const verify = () => {
       const nodes = session.surface.nodes;
       const at = nodes.indexOf(start);
+      const updates = pairing.visibleTodoUpdates(session, nodes);
+      if (changes.length > 1 && index === changes.length - 1 && revivesTodo(updates, nodes, used))
+        throw Error("Combined fold would remove or revive an open todo list");
       if (
         at < 0 ||
-        pairing.protectedTodoIndex(pairing.visibleTodoUpdates(session, nodes), at, at + seqs.length - 1) >= 0 ||
+        pairing.protectedTodoIndex(updates, at, at + seqs.length - 1) >= 0 ||
         !seqs.every((seq, k) => nodes[at + k] === seq) ||
         !pairing.before(session, start) ||
         !pairing.after(session, end)

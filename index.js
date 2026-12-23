@@ -330,6 +330,12 @@ function midTurnSkipReason(chunk, total, framed, spent) {
 }
 
 function makeSpineCheckpoint(blocks, source) {
+  // The first block is part of the V4 repair contract. Drop only the
+  // duplicate heading in the card projection, not the stored summary.
+  const first = blocks[0];
+  if (source.kind === SPINE_SOURCE_KIND && first?.type === "text" && first.text.startsWith(`${MARK}\n`)) {
+    blocks = [{ ...first, text: first.text.slice(MARK.length) }, ...blocks.slice(1)];
+  }
   return createUserMessage({
     content: [{ type: "text", text: `${CHECKPOINT_PREAMBLE}\n\n${MARK}` }, ...blocks],
     source,

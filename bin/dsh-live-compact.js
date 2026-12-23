@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readCutStats } from "../shadow.js";
+import { readCutStats, reviewCutBatches } from "../shadow.js";
 
 const pkg = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8"));
 const arg = process.argv[2];
@@ -17,6 +17,19 @@ if (arg === "repair-v4") {
   }
 } else if (arg === "stats") {
   const dir = process.env.SPINE_SHADOW_DIR || join(process.env.DSH_HOME || join(homedir(), ".dsh"), "compaction-spine", "shadow");
+  if (process.argv.includes("--review")) {
+    const report = reviewCutBatches(dir);
+    if (process.argv.includes("--json")) console.log(JSON.stringify(report));
+    else {
+      console.log("Recent cut log: rewriteHeavy = batches with estimated rewrite > saving (tokens, not cost)");
+      for (const key of ["mid-turn", "turn-end", "unknown"]) {
+        const r = report[key];
+        console.log(`${key} batches=${r.batches} cuts=${r.cuts} saved=${r.savedTokens} rewrite=${r.rewriteTokens} rewriteHeavy=${r.rewriteHeavy}`);
+      }
+      console.log(`skippedRows=${report.skippedRows}`);
+    }
+    process.exit(0);
+  }
   const stats = { ingressOffloadCount: 0, ingressSavedTokens: 0, stageFoldCount: 0, recallCount: 0, ...readCutStats(dir) };
   if (process.argv.includes("--json")) {
     console.log(JSON.stringify(stats));

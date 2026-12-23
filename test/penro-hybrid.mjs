@@ -218,6 +218,9 @@ test("hybrid: local cut references the exact archive and raw call", async (t) =>
   await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
   const card = x.session.snapshotEvents().find((e) => e.data.source?.kind === "spine-checkpoint");
   assert.ok(card);
+  const rendered = card.data.content.map((part) => part.text).join("");
+  assert.ok(card.data.content[0].text.endsWith("\n\nSpine extract."));
+  assert.ok(!rendered.includes("Spine extract.Spine extract."));
   const delta = x.meter.measure(x.session).totalTokens - before;
   assert.ok(delta < 0);
   assert.equal(c.latest, 97000 + delta);
@@ -455,6 +458,62 @@ test("hybrid: active service, stand-down, disabled settings and teardown", async
   x.engine.clearSessionTables();
   assert.equal(x.tool(), null);
   assert.equal((await ingress(x, "retired", huge)).content, undefined);
+});
+
+test("quality: disjoint fold changes cannot jointly revive an open todo (#114)", async (t) => {
+  for (const [action, order] of [["fold", [1, 2]], ["replace", [2, 1]]]) {
+    const x = await setup(t);
+    x.begin();
+    for (const [i, status] of ["pending", "completed", "completed"].entries()) {
+      x.round("list-" + i, "record\n".repeat(2500), "todo_write", {
+        todos: [{ content: "task", status }],
+      });
+    }
+    x.end();
+    x.begin("continue");
+    x.notice({ contextWindow: 3000 });
+    const ids = [...x.controller().grant.spans.keys()];
+    assert.equal(ids.length, 3);
+    const outer = outerCall(x);
+    const before = x.session.seq;
+    const nodes = [...x.session.surface.nodes];
+    const fold = (items) => x.context({ action, changes: items.map((i) => ({
+      start_id: ids[i], text: "Completed tasks",
+    })) }, outer.exec);
+    await assert.rejects(fold(order), /todo/);
+    assert.equal(x.session.seq, before);
+    assert.deepEqual(x.session.surface.nodes, nodes);
+    const dir = sessionDir(shadowDirectory(), x.session.id);
+    assert.ok(!fs.existsSync(dir) || !fs.readdirSync(dir).some((name) => name.startsWith("fold-")));
+    // Removing the older two updates keeps the newest completed list visible.
+    assert.equal((await fold([0, 1])).folded.length, 2);
+    outer.finish();
+    x.end();
+    if (x.engine.answeredRoute != null) await (await persist(x)).reopen();
+  }
+});
+
+test("quality: keep genuine user constraints despite echoes; compact only exact repeated highlights", async () => {
+  const { buildCard, pointerOnlyText } = await import("../plan.js");
+  const line = "必须保留原始版本。";
+  const edit = "改为保留第二版。";
+  const user = (seq, text) => ({ seq, text, role: "user", source: { kind: "user" } });
+  const users = [user(1, line), user(2, line), user(3, edit), user(4, line)];
+  const card = buildCard("", line, users);
+  assert.equal(card.ok, true);
+  const highlights = card.text.split("Kept lines:\n").at(-1).split("\n工具证据:")[0];
+  assert.deepEqual(highlights.split("\n"), [line, edit, line].map((s) => "- [user] " + s));
+  for (const text of [card.text, pointerOnlyText(users)]) {
+    const quoted = text.split("\n").filter((s) => s.startsWith("seq "));
+    assert.deepEqual(quoted, users.map((u) => `seq ${u.seq}: ${JSON.stringify(u.text)}`));
+  }
+  const mixed = buildCard("", "", [user(5, line), { role: "tool", text: line, seq: 7, toolCallId: "cmd" }]);
+  assert.ok(mixed.text.includes("- [user] " + line));
+  assert.ok(mixed.text.includes("- [tool] " + line));
+  const distinct = buildCard("", "", [user(6, "first\n" + line), user(7, line + "\nsecond")]);
+  assert.equal(distinct.text.split("- [user] " + line).length - 1, 2);
+  const notice = { role: "user", pluginNotice: true, text: line, seq: 8 };
+  assert.ok(!buildCard("", "", [notice]).text.includes("- [user] " + line));
 });
 
 test("hybrid: archive failure, active todo and sibling calls cannot change a surface", async (t) => {
@@ -932,4 +991,51 @@ for (const via of ["config", "env"]) test(`pure via ${via}: no captures or maint
   assert.equal(schedule.mock.callCount() + capture.mock.callCount() + maintenance.mock.callCount(), 0);
   assert.equal(session.snapshotEvents().some(e => e.data.source?.kind === "spine-checkpoint"), false);
   if (engine.answeredRoute != null) await (await persist(x)).reopen();
+});
+
+test("quality: stats --review counts each retained batch once without exposing its contents", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { CUTS_NAME, flushDrainStats } = await import("../shadow.js");
+  const x = await setup(t);
+  const dir = join(x.root, "isolated-review");
+  const stats = (...args) => execFileSync(process.execPath, ["bin/dsh-live-compact.js", "stats", ...args], {
+    encoding: "utf8", env: { ...process.env, SPINE_SHADOW_DIR: dir },
+  });
+  const review = () => JSON.parse(stats("--review", "--json"));
+  assert.equal(review()["turn-end"].batches, 0);
+  assert.equal(fs.existsSync(dir), false);
+  fs.mkdirSync(dir);
+  const file = join(dir, CUTS_NAME);
+  const sid = "private-session";
+  const cut = (saved, afterPrefix) => ({ kind: "cut", saved, afterPrefix });
+  // 180 - 80 = 100 rewritten, smaller than the 120 saved by the batch.
+  flushDrainStats(dir, [cut(40, 180), cut(80, 105)], { sid, trigger: "turn-end", drain: true });
+  flushDrainStats(dir, [cut(20, 400)], { sid, trigger: "turn-end" });
+  flushDrainStats(dir, [cut(50, 50)], { sid, trigger: "mid-turn", stepEndSeq: 50 });
+  flushDrainStats(dir, [cut(60, 0)], { sid });
+  const original = fs.readFileSync(file, "utf8");
+  const regular = stats("--json");
+  const report = review();
+  assert.deepEqual(report["turn-end"], { batches: 2, cuts: 3, savedTokens: 140, rewriteTokens: 500, rewriteHeavy: 1 });
+  assert.deepEqual(report["mid-turn"], { batches: 1, cuts: 1, savedTokens: 50, rewriteTokens: 50, rewriteHeavy: 0 });
+  assert.equal(report.unknown.savedTokens, 60);
+  assert.equal(report.skippedRows, 0);
+  assert.ok(!JSON.stringify(report).includes(sid));
+  const plain = stats("--review");
+  assert.match(plain, /turn-end.*batches=2.*rewriteHeavy=1/);
+  assert.ok(!plain.includes(sid) && !plain.includes("$"));
+  assert.equal(stats("--json"), regular);
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  const [head, tail] = original.split("\n");
+  const record = (change) => JSON.stringify({ ...JSON.parse(tail), ...change });
+  // Rotation can leave a partial first batch. Broken or mismatched runs are not merged.
+  fs.writeFileSync(file, [tail, head, record({ sid: "other" }), head, record({ pass: 2 }),
+    head, record({ rewriteCharged: 3 }), "not JSON", record({ pass: 0, saved: -1 }), original].join("\n"));
+  const recovered = review();
+  assert.deepEqual(recovered["turn-end"], report["turn-end"]);
+  assert.equal(recovered.skippedRows, 9);
+  fs.writeFileSync(file, head + "\n" + tail.slice(0, 32));
+  assert.equal(review()["turn-end"].batches, 0, "do not count a torn multi-pass batch");
+  fs.writeFileSync(file, head + "\n" + "x".repeat(1024 * 1024) + "\n" + original);
+  assert.deepEqual(review(), report, "only the bounded suffix is reviewed");
 });
