@@ -76,6 +76,129 @@ test("hybrid: ingress is reversible, session scoped, and fails open", async (t) 
   assert.equal(x.engine.stateFor(x.agent).ingressOffloadCount, 3);
 });
 
+async function forkFixture(t, x, id, origin = "rewind", at = x.session.seq - 1) {
+  const { buildForkCreation } = await import("@deepseek-ai/dsh-session-data");
+  const fork = buildForkCreation(x.session, id, {
+    at, meta: origin ? { origin, parentSession: x.session.id } : {},
+  });
+  const child = await setup(t, { localCut: false }, {
+    header: fork.header, events: fork.options.seed, inheritedEventCount: fork.options.inheritedEventCount,
+  }, shadowDirectory());
+  const service = child.engine.hostService.bind(child.engine);
+  const source = x.session;
+  child.engine.hostService = (key) => {
+    if (key === "sessions") return { get: (sid) => sid === source.id ? source : undefined, list: () => [source] };
+    return service(key);
+  };
+  return child;
+}
+
+test("V4: inherited archives require the exact seeded event and stop at the fork boundary", async (t) => {
+  const x = await setup(t);
+  if (x.engine.answeredRoute == null) return t.skip("requires V4 fork data");
+  x.begin();
+  const id = "call_owned|fc_part";
+  const preview = (await ingress(x, id, huge)).content[0].text;
+  x.round(id, preview);
+  x.round("ordinary", "exact visible result");
+  x.end();
+  x.capture();
+  const boundary = x.session.seq - 1;
+  x.begin();
+  const later = (await ingress(x, "later", huge + "AFTER_BOUNDARY")).content[0].text;
+  x.round("later", later);
+  x.end();
+  const child = await forkFixture(t, x, "rewind-owner", "rewind", boundary);
+  const read = (target) => child.context({ action: "read", target });
+  assert.equal((await read(`ingress:${id}#L6301`)).lines[0].text, "Error: first diagnostic");
+  assert.equal((await read(id + "#L6301")).lines[0].text, "Error: first diagnostic");
+  assert.equal((await read("ordinary")).lines[0].text, "exact visible result");
+  child.begin("[shadow:ingress:later]");
+  child.round("example", later);
+  await assert.rejects(read("ingress:later"));
+  await assert.rejects(read("later"));
+  await assert.rejects(read(`ingress:${id}:catalog`));
+  const plain = await forkFixture(t, x, "ordinary-fork", null, boundary);
+  const page = await plain.context({ action: "read", target: `ingress:${id}#L6301` });
+  assert.equal(page.lines[0].text, "Error: first diagnostic");
+  const available = plain.engine.hostService.bind(plain.engine);
+  plain.engine.hostService = (name) => name === "sessions" ? { list: () => [] } : available(name);
+  await assert.rejects(plain.context({ action: "read", target: id }), /Inherited archive unavailable/);
+  const service = child.engine.hostService.bind(child.engine);
+  const storage = await persist(x);
+  const reader = await storage.backend().open(x.session.id, "read");
+  let restored;
+  try { restored = (await reader.read()).events; } finally { await reader.close(); }
+  const opens = [];
+  child.engine.hostService = (name) => name === "sessions" ? { get: () => undefined } :
+    name === "sessionData" ? { open: async (sid, options) => {
+      opens.push([sid, options.mode]);
+      return { header: x.session.header, inheritedEventCount: 0, seq: restored.length,
+        readEvents: async (from, to) => restored.slice(from, to) };
+    } } : service(name);
+  assert.equal((await read(id + "#L6301")).lines[0].text, "Error: first diagnostic");
+  assert.deepEqual(opens, [[x.session.id, "read"]]);
+  child.engine.hostService = (name) => name === "sessions" ? { get: () => ({
+    header: x.session.header, inheritedEventCount: 0,
+    readEvents: async (from, to) => (await x.session.readEvents(from, to)).map((e) => ({ ...e, time: e.time + 1 })),
+  }) } : service(name);
+  await assert.rejects(read(id));
+  child.engine.hostService = service;
+  child.end();
+  const grandchild = await forkFixture(t, child, "rewind-twice");
+  const chain = new Map([[child.session.id, child.session], [x.session.id, x.session]]);
+  grandchild.engine.hostService = (key) => key === "sessions" ? { get: (sid) => chain.get(sid) } : service(key);
+  assert.equal((await grandchild.context({ action: "read", target: id + "#L6301" })).lines[0].text, "Error: first diagnostic");
+  const subagent = await forkFixture(t, x, "subagent-copy", "subagent", boundary);
+  await assert.rejects(subagent.context({ action: "read", target: id }), /Inherited archive unavailable/);
+  const reused = await forkFixture(t, x, "fork-reused", "rewind", boundary);
+  reused.begin();
+  reused.round(id, "A different child result");
+  await assert.rejects(reused.context({ action: "read", target: id }), /Inherited archive unavailable/);
+  const dir = sessionDir(shadowDirectory(), x.session.id);
+  const file = fs.readdirSync(dir).find((s) => s.startsWith("ingress-") && s.endsWith(".raw") && fs.readFileSync(join(dir, s), "utf8") === huge);
+  assert.ok(file);
+  fs.appendFileSync(join(dir, file), "!");
+  await assert.rejects(read(`ingress:${id}`), /Inherited archive unavailable/);
+  fs.unlinkSync(join(dir, file.replace(/.raw$/, ".json")));
+  await assert.rejects(read(id), /Inherited archive unavailable/);
+});
+
+test("V4: inherited folds and catalogs remain navigable after a child refold", async (t) => {
+  const x = await setup(t, { localCut: false });
+  if (x.engine.answeredRoute == null) return t.skip("requires V4 fork data");
+  x.begin();
+  for (let i = 0; i < 12; i++) x.round("work" + i, "seed evidence " + i + "\n" + "ok evidence\n".repeat(1700));
+  x.end();
+  x.begin("next phase");
+  for (let i = 0; i < 3; i++) x.round("tail" + i, "protected");
+  x.notice({ contextWindow: 40000 });
+  const { matches } = await x.context({ action: "find", queries: ["seed evidence"] });
+  const outer = outerCall(x);
+  const { folded } = await x.context({ action: "fold", changes: [
+    { start_id: matches[0].id, end_id: matches[5].id, text: "Decision A. " + "evidence ".repeat(650) },
+    { start_id: matches[6].id, end_id: matches[11].id, text: "Decision B. " + "details ".repeat(650) },
+  ] }, outer.exec);
+  outer.finish();
+  x.end();
+  const child = await forkFixture(t, x, "child-stage", "side");
+  const read = (target) => child.context({ action: "read", target });
+  for (const target of [folded[0], folded[0] + ":catalog"])
+    assert.deepEqual(await read(target), await x.context({ action: "read", target }));
+  child.begin("continue");
+  for (let i = 0; i < 3; i++) child.round("new" + i, "protected");
+  child.notice({ contextWindow: 1500 });
+  const { matches: [a, b] } = await child.context({ action: "find", queries: ["Decision A", "Decision B"] });
+  const next = outerCall(child);
+  const nested = await child.context({ action: "replace", changes: [
+    { start_id: a.id, end_id: b.id, text: "Combined decisions." },
+  ] }, next.exec);
+  next.finish();
+  assert.ok((await read(nested.folded[0] + ":catalog")).lines.some((l) => l.text.endsWith(folded[0] + ":catalog")));
+  assert.deepEqual(await read(folded[1]), await x.context({ action: "read", target: folded[1] }));
+  await assert.rejects(x.context({ action: "read", target: nested.folded[0] }));
+});
+
 test("hybrid: Responses call IDs survive ingress, local cut pointers and fold catalogs", async (t) => {
   const x = await setup(t);
   x.begin();
@@ -315,6 +438,12 @@ test("hybrid: local cut references the exact archive and raw call", async (t) =>
     .find((e) => e.type === "tool/result" && e.data.message.toolCallId.startsWith("local")).data
     .message.toolCallId;
   assert.equal((await x.context({ action: "read", target: id })).lines[0].text, "INFO healthy response");
+  if (x.engine.answeredRoute != null) {
+    const child = await forkFixture(t, x, "inherited-cut");
+    const args = { action: "read", target, offset: 2, limit: 5 };
+    assert.deepEqual(await child.context(args), await x.context(args));
+    assert.equal((await child.context({ action: "read", target: "huge#L6301" })).lines[0].text, "Error: first diagnostic");
+  }
 });
 
 function assertTiming(x, folds) {

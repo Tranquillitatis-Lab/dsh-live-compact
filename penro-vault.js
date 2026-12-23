@@ -107,10 +107,22 @@ export function archive(engine, agent, target, text, extra = {}) {
   });
 }
 
+// Expose only the proven event to the normal pager, never the source session
+// or any part of its log after the fork. This marker is not a tool argument.
+const inheritedEvent = Symbol("inherited event");
+
 export function loadArchive(session, target) {
   const { root, dir, sid, file, meta } = location(session, target);
   const record = JSON.parse(readPrivate(root, dir, meta));
   if (record.sid !== sid || record.target !== target) denied();
+  const event = session[inheritedEvent];
+  if (event && target.startsWith("ingress:")) {
+    const message = event.data.message;
+    const preview = message.content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+    // Older, unbound ingress files cannot prove which repeated call they belong to.
+    if (!Number.isSafeInteger(record.resultFrom) || record.resultFrom < 0 || record.resultFrom > event.seq ||
+        record.previewSha256 !== digest(preview)) denied();
+  }
   const text = readPrivate(root, dir, file);
   if (record.bytes !== Buffer.byteLength(text) || record.sha256 !== digest(text)) denied();
   return { record, text };
@@ -166,10 +178,16 @@ function lookup(session, target) {
     includeText: true,
   });
   if (!raw.ok || raw.text !== original) denied();
+  if (session[inheritedEvent] && original.includes(`[shadow:${ingress}]\n[Live Compact ingress preview:`)) denied();
   return raw.text;
 }
 
-export function readArchive(session, args, estimate) {
+export function readArchive(session, args, estimate, origin) {
+  if (origin) {
+    if (origin.target !== args.target) denied();
+    const { id, event } = origin;
+    session = { id, [inheritedEvent]: event, snapshotEvents: () => [event] };
+  }
   const { target, query, limit = 160, column = 0 } = args;
   if (
     typeof target !== "string" ||

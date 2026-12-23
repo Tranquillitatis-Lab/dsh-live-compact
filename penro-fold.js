@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { archive, loadArchive, readArchive } from "./penro-vault.js";
 import { validArchiveId } from "./penro-ids.js";
+import { inheritedSource } from "./penro-inheritance.js";
 import { fidelityContract } from "./penro-presets.js";
 import { isCheckpointKind } from "./plan.js";
 import { hybridSettings } from "./settings.js";
@@ -428,7 +429,15 @@ export class PenroSessionController {
     exec.signal?.throwIfAborted();
     if (this.sealed(exec)) throw Error("Fold must be called alone");
     if (args.action === "read") {
-      const page = readArchive(session, args, this.estimate);
+      const origin = session.inheritedEventCount
+        ? await inheritedSource(this.engine, session, args.target, exec.signal) : undefined;
+      let page;
+      try {
+        page = readArchive(session, args, this.estimate, origin);
+      } catch (error) {
+        if (!origin) throw error;
+        throw Error("Inherited archive unavailable: missing or unverifiable original, or invalid read range");
+      }
       const base = args.target.split("#")[0];
       const ingressKey = base.startsWith("ingress:") ? base : "ingress:" + base;
       if (base.startsWith("ingress:") || this.pending.has(ingressKey)) this.recordReread(ingressKey);
@@ -507,10 +516,15 @@ function directory(session, groups, target, estimate) {
     size = 0;
   }
   const messages = groups.flatMap((g) => g.messages);
-  for (const m of messages) {
+  const seqs = groups.flatMap((g) => g.seqs);
+  for (const [index, m] of messages.entries()) {
     if (checkpoint(m)) {
       const source = m.source;
-      if (source.foldId) {
+      if (source.foldId && seqs[index] < session.inheritedEventCount) {
+        // Never open a parent directory during commit. An explicit read must
+        // prove ownership of this exact checkpoint, even after it is folded.
+        inherited.add("- Inherited stage (source required) → fold:" + source.foldId + ":catalog");
+      } else if (source.foldId) {
         const old = loadArchive(session, "fold:" + source.foldId);
         inherited.add("- Earlier stage → fold:" + source.foldId);
         for (const entry of old.record.catalog.split("\n")) inherited.add(entry);
