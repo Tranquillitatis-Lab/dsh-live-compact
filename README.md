@@ -447,6 +447,17 @@ dsh plugin --profile web add dsh-live-compact@1.1.15
 
 被切掉的原文会写到 `~/.dsh/compaction-spine/shadow`。Unix 权限为目录 0700 / 文件 0600；Windows 新建/修正后的备份允许当前用户、SYSTEM、Administrators，历史文件及缓存限制见上面的 ACL 说明。上限 256MB。快满时删最老的备份。卡片里的序号是会话日志的事件号。要在当前会话的备份里找一行，用 `import { searchShadow } from "dsh-live-compact/shadow-search"`。插件自己不会去搜。
 
+**按批观察下一次请求（可选）**：仅在 `SPINE_OBSERVE_CUTS=1` 时，按会话将每批已提交小切之前和之后的相邻模型用量配对。每个 Shadow 根只保留 `spine-cut-usage.jsonl` 末尾 1 MiB 的完整记录；写入批次类型、刀数、节省/重写估算和数字用量，不记录消息、会话 ID、模型或价格。等待下一次请求的状态只在内存中，重启、无后续请求及写入失败都可能导致缺样。
+
+```text
+dsh-live-compact economics --json
+dsh-live-compact economics --prices=2,0.5,2.5,6 --calls=8
+```
+
+- 分别看轮中和轮末的配对覆盖率和缓存命中率（缓存读取 / 全部输入，按 token 加权）。换提供方或模型、再次替换内容、交叠批次、失败尝试、中断、缺失或矛盾的用量不会借用后面的请求；未报缓存读取时仅在总量能对平时按零处理。缓存写入缺省按 DSH 口径为零。
+- 可为整个样本指定一组假设单价（未缓存输入、缓存读取、缓存写入、输出，美元/百万 token）。前后请求的估价来自各自报告的用量，受新消息等因素影响，差额不能归因于小切。混合模型请分开采样或只看用量。
+- 回本情景另算：假定每次后续请求都少读 `saved` 个缓存 token，后缀只重写一次，额外成本按 `rewrite × max(0, max(未缓存价, 写入价) − 读取价)` 算。`--calls` 默认 1。报告整组回本次数、指定次数下回本的批次和预计净额；不含回读、上下文再次变化或阶梯计费。仅用于对照，不调整小切、折叠或紧急窗口策略。
+
 `spine-maintenance.jsonl` 在已有 shadow 目录记录轮末维护状态。同一个 `operation` 对应一次尝试，`deferred` 表示补抓未结束，`completed` 的 `cuts` 是该次提交的小切数。宿主拒绝模型压力预算时，配置原因会写入 `spine-decisions.jsonl`。
 
 `dsh-live-compact stats` 中的 `saved` 是小切前后减少的 token，`rewrite` 是需要重写的后缀估算。两者都不能直接换算成计费节省。每个 shadow 根的 `spine-cuts.jsonl` 最多保留 1 MiB 最近的完整逐刀记录，累计计数在 `spine-stats.json`。

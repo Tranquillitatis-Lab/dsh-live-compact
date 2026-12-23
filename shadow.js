@@ -3026,6 +3026,40 @@ function appendBoundedLog(file, body, maxBytes) {
   replaceLog(file, observed, retained, incoming);
 }
 
+const USAGE_FILE = "spine-cut-usage.jsonl";
+
+export function appendCutUsage(dir, batch) {
+  try {
+    if (!existsSync(dir)) return;
+    const root = ensureShadowDirIdentity(dir);
+    withCutStatsLock(dir, () => {
+      if (root && directoryIdentity(dir) === root)
+        appendBoundedLog(join(dir, USAGE_FILE), JSON.stringify(batch) + "\n", CUTS_LOG_MAX_BYTES);
+    });
+  } catch { /* Best effort; a metrics failure must never stop a turn. */ }
+}
+
+export function readCutUsage(dir) {
+  const file = join(dir, USAGE_FILE);
+  let before;
+  try { before = lstatSync(file, { bigint: true }); } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+  verifyLogFile(file, before);
+  const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+  try {
+    verifyLogFile(file, fstatSync(fd, { bigint: true }));
+    const size = Number(before.size);
+    if (!Number.isSafeInteger(size)) throw Error("Invalid usage log size");
+    const bytes = logSuffix(fd, size, CUTS_LOG_MAX_BYTES);
+    verifyLogFile(file, before);
+    return bytes.length ? bytes.toString("utf8").slice(0, -1).split("\n") : [];
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function appendMaintenanceStatus(dir, record) {
   try {
     if (!existsSync(dir)) return false;

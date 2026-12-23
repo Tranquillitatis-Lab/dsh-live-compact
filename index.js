@@ -21,6 +21,7 @@ import { setImmediate as scheduleImmediate } from "node:timers";
 import { Worker } from "node:worker_threads";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { observeBatch, observeUsage } from "./penro-economics.js";
 import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
 import { DEFAULTS, engineConfig, forceCurrentModel, hybridSettings, readSettings } from "./settings.js";
 import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
@@ -2325,7 +2326,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         try {
           if (this.standDown?.()) return;
           this.noteEvent(session, event);
-          const penro = this.sessionState.get(session.id)?.penro;
+          const state = this.sessionState.get(session.id);
+          observeUsage(state, session, event);
+          const penro = state?.penro;
           // Our checkpoint hooks apply the measured delta after append returns.
           // A synchronous session/event must not discard the provider baseline first.
           if (event.surfaceOp?.op === "replace" && !isCheckpointKind(event.data?.source?.kind))
@@ -3607,9 +3610,11 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             if (midTurn || !drain) break;
           }
           if (observation) observation.cuts = drainNotes.filter((note) => note.kind === "cut" && note.saved > 0).length;
-          if (drainNotes.length) flushDrainStats(shadowDirectory(), drainNotes, {
-            sid: state.key, drain, trigger: midTurn ? "mid-turn" : "turn-end", stepEndSeq: options.stepEndSeq,
-          });
+          if (drainNotes.length) {
+            const trigger = midTurn ? "mid-turn" : "turn-end";
+            flushDrainStats(shadowDirectory(), drainNotes, { sid: state.key, drain, trigger, stepEndSeq: options.stepEndSeq });
+            observeBatch(state, agent.session, drainNotes, trigger);
+          }
           if (!midTurn) {
             state.turnBase = measurement.totalTokens;
             state.maxTurnGrowth = 0;
