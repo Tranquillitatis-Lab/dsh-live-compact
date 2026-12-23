@@ -1379,7 +1379,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
         seq: nodes[index],
         callSeq: paired?.seq,
         turn: Number.isInteger(event?.data?.turn) ? event.data.turn : call?.turn,
-        backgroundStart: event?.type === "tool/result" && Boolean(backgroundJobId(text)),
+        backgroundStart: isTool && Boolean(backgroundJobId(text, paired?.block.name ?? call?.name)),
         raw: looked ? (excerpt.raw?.ok ? excerpt.raw : { ok: false, toolCallId }) : undefined,
       });
       if (event?.type === "tool/result") pendingCommand = "";

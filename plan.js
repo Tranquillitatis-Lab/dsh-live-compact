@@ -343,9 +343,16 @@ export function callJobId(raw) {
   return String(args.job_id || args.jobId || "");
 }
 
-export function backgroundJobId(text) {
-  const match = String(text || "").match(/(?:started|moved to) background job ([A-Za-z0-9_.:-]+)/);
-  return match ? match[1] : "";
+// Compatibility fallback for old sessions without job events. Match DSH’s
+// complete start response or terminal promotion marker, not arbitrary prose.
+const jobTools = new Set(["bash", "pwsh", "shell", "terminal_send"]);
+export function backgroundJobId(text, name) {
+  if (name && !jobTools.has(name)) return "";
+  const raw = String(text || "").trimEnd().replace(/\r?\n\[hint: description omitted; include a short summary next time\]$/, "");
+  const direct = /^started background job ([A-Za-z0-9_.:-]+)$/.exec(raw);
+  if (direct) return direct[1];
+  const promoted = /(?:^|\n)\[still running after \d+ms; moved to background job ([A-Za-z0-9_.:-]+)\]$/.exec(raw);
+  return promoted?.[1] ?? "";
 }
 
 export function readResultLabel(name, filePath, turn) {
@@ -382,6 +389,16 @@ export function indexToolCalls(events) {
 export function collectJobs(events) {
   const calls = indexToolCalls(events);
   const jobs = new Map();
+  // Prefer real lifecycle events regardless of delivery order. A settlement
+  // alone can still use a matching legacy start to recover its original turn.
+  const registered = new Set(), recordedCalls = new Map();
+  for (const event of events || []) {
+    if (event?.type !== "job/registered" && event?.type !== "job/settled") continue;
+    const data = event.data;
+    if (!data?.jobId) continue;
+    if (event.type === "job/registered") registered.add(data.jobId);
+    if (data.toolCall?.callId) recordedCalls.set(data.toolCall.callId, data.jobId);
+  }
   let turn = 0;
   for (const event of events || []) {
     const data = event?.data || {};
@@ -415,8 +432,10 @@ export function collectJobs(events) {
     const message = data.message || {};
     const call = calls.get(message.toolCallId);
     const text = messageText(message);
-    const started = backgroundJobId(text);
-    if (started && !jobs.has(started)) {
+    const failed = message.isError || data.isError || data.error;
+    const expected = recordedCalls.get(message.toolCallId);
+    const started = !failed && backgroundJobId(text, call?.name);
+    if (started && (!expected || expected === started) && !registered.has(started) && !jobs.has(started)) {
       jobs.set(started, {
         jobId: started,
         label: call?.command || "",
@@ -427,7 +446,7 @@ export function collectJobs(events) {
       });
     }
     const killer = call?.name === "job_kill" || call?.name === "KillShell";
-    if (!killer || message.isError || data.isError || data.error || isToolFailure(text, false)) continue;
+    if (!killer || failed || isToolFailure(text, false)) continue;
     const killed = call.jobId || backgroundJobId(text);
     if (!killed || !jobs.has(killed)) continue;
     const prev = jobs.get(killed);
@@ -465,7 +484,7 @@ export function toolEvidenceLine(span) {
 
 function formatToolEvidence(span, location = "") {
   if (!span?.toolCallId || span.known === false) return "";
-  if (span.backgroundStart || backgroundJobId(span.text)) return "";
+  if (!span.isError && (span.backgroundStart || backgroundJobId(span.text, span.name))) return "";
   const cmd = String(span.command || span.name || "tool").split("\n")[0].trim().slice(0, 80) || "tool";
   const turn = span.turn ?? "?";
   const failed = Boolean(span.isError) || isToolFailure(span.text, false);

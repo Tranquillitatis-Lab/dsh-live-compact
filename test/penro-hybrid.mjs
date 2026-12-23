@@ -690,6 +690,59 @@ test("hybrid: dynamic tool ingress, exact read/error boundaries and request pric
   assert.ok((await ingress(x, "longer", "x".repeat(200001))).content);
 });
 
+test("job evidence: examples cannot start jobs or hide completed tool evidence", async () => {
+  const { backgroundJobId, buildCard, collectJobs, jobCardLines, toolEvidenceLine } = await import("../plan.js");
+  const started = "started background job bash-9";
+  const promoted = "[still running after 1000ms; moved to background job pwsh-91]";
+  const hint = "[hint: description omitted; include a short summary next time]";
+  const pair = (name, text, isError = false) => [
+    { type: "tool/call", data: { callId: "id", name, turn: 3, arguments: "{}" } },
+    { type: "tool/result", data: { message: { role: "tool", toolCallId: "id", content: [block(text)], isError } } },
+  ];
+  for (const [name, text, isError = false] of [
+    ["run_code", `Example from unit test: "${started}"`],
+    ["bash", `notes:\n${started}\nmore notes`],
+    ["pwsh", `Example: ${promoted}`],
+    ["bash", `${promoted}\n[exit code: 1]`],
+    ["bash", `${started} (example)`],
+    ["read", started],
+    ["grep", promoted],
+    ["bash", started, true],
+  ]) {
+    const records = collectJobs(pair(name, text, isError));
+    assert.deepEqual(records, [], text);
+    assert.deepEqual(jobCardLines(records, { startTurn: 4, endTurn: 4 }), []);
+    const span = { role: "tool", name, text, isError, turn: 3, toolCallId: "id" };
+    const evidence = toolEvidenceLine(span);
+    assert.ok(evidence.includes("[id]"));
+    assert.ok(buildCard(text, "", [span], { jobs: records }).text.includes(evidence));
+  }
+  assert.equal(backgroundJobId(`Example from unit test: "${started}"`), "");
+  assert.equal(backgroundJobId(started + "\n"), "bash-9");
+  assert.equal(backgroundJobId(promoted), "pwsh-91");
+  for (const [name, text, id] of [
+    ["bash", started, "bash-9"],
+    ["terminal_send", started, "bash-9"],
+    ["pwsh", `${started}\r\n${hint}\r\n`, "bash-9"],
+    ["pwsh", `partial output\n${promoted}\n${hint}`, "pwsh-91"],
+  ]) {
+    const jobs = collectJobs(pair(name, text));
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].jobId, id);
+    assert.equal(jobs[0].open, true);
+    assert.equal(toolEvidenceLine({ name, text, toolCallId: "id" }), "");
+  }
+  const registered = { type: "job/registered", data: { jobId: "real", toolCall: { callId: "id" }, turn: 3 } };
+  const settled = { type: "job/settled", data: { ...registered.data, turn: 4, status: "failed" } };
+  // Old logs may contain a start result and a settlement but no registration.
+  const legacy = collectJobs([...pair("bash", started), { ...settled, data: { ...settled.data, jobId: "bash-9" } }]);
+  assert.deepEqual(legacy.map((j) => [j.startTurn, j.endTurn, j.status]), [[3, 4, "failed"]]);
+  for (const input of [[registered, ...pair("bash", started), settled], [...pair("bash", started), registered, settled]]) {
+    const jobs = collectJobs(input);
+    assert.deepEqual(jobs.map((j) => [j.jobId, j.open, j.status]), [["real", false, "failed"]]);
+  }
+});
+
 test("hybrid: turn expiration, per-step path reuse, and vault isolation", async (t) => {
   const x = await setup(t);
   x.begin();
