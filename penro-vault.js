@@ -45,6 +45,27 @@ function location(session, target) {
   };
 }
 
+// Build the first level from the current surface. Never discover archive IDs
+// by scanning Shadow or by following strings in user/tool content.
+function visibleIndex(session) {
+  const rows = [];
+  for (const seq of session.surface.nodes) {
+    const event = session.eventAt(seq);
+    if (event?.type !== "user/message") continue;
+    const { source, content } = event.data;
+    let target;
+    if (source?.kind === "spine-fold" && /^[a-f0-9-]{36}$/.test(source.foldId))
+      target = `fold:${source.foldId}:catalog`;
+    else if (source?.kind === "spine-checkpoint" && validId(source.compactionId) &&
+        /^cut-[0-9]+-[a-f0-9]{8}[.]txt$/.test(source.backupName))
+      target = "cut:" + source.compactionId;
+    else continue;
+    const title = (content?.[1]?.text ?? "").slice(0, 96).replace(/[<>→]/g, " ").replace(/\s+/g, " ").trim();
+    rows.push(`x${String(seq).padStart(6, "0")} ${title.toWellFormed()} → ${target}`);
+  }
+  return rows.join("\n") || "No visible Live Compact checkpoints.";
+}
+
 function readPrivate(root, dir, path) {
   for (const folder of [root, dir]) {
     if (!fs.lstatSync(folder).isDirectory()) denied();
@@ -114,27 +135,6 @@ export function loadArchive(session, target) {
   const text = readPrivate(root, dir, file);
   if (record.bytes !== Buffer.byteLength(text) || record.sha256 !== digest(text)) denied();
   return { record, text };
-}
-
-// Build the first level from the current surface. Never discover archive IDs
-// by scanning Shadow or by following strings in user/tool content.
-function visibleIndex(session) {
-  const rows = [];
-  for (const seq of session.surface.nodes) {
-    const event = session.eventAt(seq);
-    if (event?.type !== "user/message") continue;
-    const { source, content } = event.data;
-    let target;
-    if (source?.kind === "spine-fold" && /^[a-f0-9-]{36}$/.test(source.foldId))
-      target = `fold:${source.foldId}:catalog`;
-    else if (source?.kind === "spine-checkpoint" && validId(source.compactionId) &&
-        /^cut-[0-9]+-[a-f0-9]{8}[.]txt$/.test(source.backupName))
-      target = "cut:" + source.compactionId;
-    else continue;
-    const title = (content?.[1]?.text ?? "").slice(0, 96).replace(/[<>→]/g, " ").replace(/\s+/g, " ").trim();
-    rows.push(`x${String(seq).padStart(6, "0")} ${title.toWellFormed()} → ${target}`);
-  }
-  return rows.join("\n") || "No visible Live Compact checkpoints.";
 }
 
 function lookup(session, target) {
