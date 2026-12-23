@@ -253,6 +253,67 @@ test("local cuts: only repeat settled jobs touching this cut, even within a turn
   assert.equal(killed[0].startSeq, 2);
 });
 
+test("hybrid: schedule only isolated low-gain turn-end cuts (#133)", async (t) => {
+  async function run(t, {
+    floor = 2000, window = 256000, more = false, growth = 0, route = "fixture", config = {}, shortTail = false,
+  } = {}) {
+    const x = await setup(t, { turnEndMinGain: floor, ...config });
+    x.agent.options.maxTokens = 8192;
+    x.begin("prior context\n".repeat(shortTail ? 16000 : 11000));
+    x.round("small", "ok\n".repeat(1500));
+    if (more) x.round("more", "large log line\n".repeat(9000));
+    for (let i = 0; i < 3; i++) x.round("recent" + i, shortTail ? "ok" : "recent data\n".repeat(6500));
+    x.end();
+    x.capture();
+    x.session.requestContext = () => ({ ...x.agent.options, provider: route, contextWindow: window });
+    const state = x.engine.stateFor(x.agent);
+    state.turnBase = x.meter.measure(x.session).totalTokens - growth;
+    const before = [...x.session.surface.nodes];
+    const save = t.mock.method(x.engine, "saveShadowBodyAsync");
+    const done = await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
+    assert.equal(done, true);
+    const rows = fs.readFileSync(join(shadowDirectory(), "spine-decisions.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    return { x, state, before, rows, writes: save.mock.callCount(), cuts: rows.filter((r) => r.result === "committed") };
+  }
+
+  await t.test("default path: a legal but expensive small cut still commits", async (t) => {
+    const { cuts, writes } = await run(t, { floor: 0 });
+    assert.equal(cuts.length, 1);
+    assert.equal(writes, 1);
+    assert.ok(cuts[0].tokens >= 1000 && cuts[0].saved > 0 && cuts[0].saved < 2000);
+  });
+  await t.test("room to wait: keep the original without a cut backup or a retry", async (t) => {
+    const { x, state, before, rows, writes, cuts } = await run(t);
+    assert.equal(writes, 0);
+    assert.equal(cuts.length, 0);
+    assert.equal(state.approvedCard, null);
+    assert.deepEqual([...x.session.surface.nodes], before);
+    assert.ok(!fs.existsSync(join(shadowDirectory(), "spine-cuts.jsonl")));
+    const skip = rows.find((r) => r.trigger === "turn-end" && r.reason === "turn-end-low-gain");
+    assert.equal(skip.phase, "cut-skip");
+    assert.ok(skip.estimatedSaved > 0 && skip.estimatedSaved < 2000);
+    assert.ok(skip.estimatedRewrite > skip.estimatedSaved);
+  });
+  await t.test("a second span can amortize the same suffix", async (t) => {
+    const { cuts } = await run(t, { more: true });
+    assert.equal(cuts.length, 2);
+    assert.ok(cuts[0].saved < 2000 && cuts[1].saved > 2000);
+  });
+  for (const [name, options] of [
+    ["near pressure", { window: 160000 }],
+    ["route pressure override", { config: {
+      modelPolicies: [{ provider: "fixture", model: "gpt-5.4", thresholdRatio: 0.35 }],
+    } }],
+    ["projected pressure", { growth: 90000 }],
+    ["unknown window", { window: null }],
+    ["changed route", { route: "different" }],
+    ["sufficient gain", { floor: 100 }],
+    ["small gain covers a short suffix", { shortTail: true }],
+  ]) await t.test(name, async (t) => {
+    assert.equal((await run(t, options)).cuts.length, 1);
+  });
+});
+
 test("hybrid: local cut references the exact archive and raw call", async (t) => {
   const x = await setup(t);
   x.begin();

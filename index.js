@@ -349,7 +349,7 @@ const URGENT_TOKENS = 48000;
 // The pre-step hook runs before every request. Bound both planning frequency
 // and the cached suffix we can invalidate, without permanently disabling
 // compaction in a long turn once an initial burst has used up the budget.
-const MID_TURN_SKIPPED = Symbol("mid-turn-skipped");
+const CUT_SKIPPED = Symbol("cut-skipped");
 const TODO_SPLIT = Symbol("todo-split");
 const MID_TURN_WINDOW = 48;
 const MID_TURN_STEP_GAP = 4;
@@ -382,6 +382,30 @@ function midTurnSkipReason(chunk, total, framed, spent) {
   if (chunk[TODO_SPLIT] && total < URGENT_TOKENS + MID_TURN_PREFIX_FLOOR &&
       saved - rewrite < framed) return "todo-rewrite-margin";
   return null;
+}
+
+// A small first cut can expose a much larger second one. Only consider a
+// pause when the unprotected tail cannot fill another ordinary chunk.
+function turnEndGainFloor(session, config, settings, total, growth, tailBeyondKept) {
+  const floor = settings.turnEndMinGain;
+  if (!(floor > 0 && tailBeyondKept >= 0 && tailBeyondKept < settings.chunkMin)) return 0;
+  let route, context;
+  try {
+    route = session.requestHeader?.()?.config;
+    context = session.requestContext?.();
+  } catch { return 0; }
+  if (!route?.provider || !route.model || !sameRoute(route, context)) return 0;
+  const window = context.contextWindow;
+  const reserve = route.maxTokens;
+  if (!Number.isSafeInteger(window) || window <= 0 || !Number.isSafeInteger(reserve) || reserve < 0) return 0;
+
+  // Mirror the host pressure line for this exact route. Unknown capacity or
+  // output reservation must not make the plugin delay a potentially useful cut.
+  const policy = config.modelPolicies?.find((entry) => sameRoute(entry, route));
+  const ratio = policy?.thresholdRatio ?? config.thresholdRatio;
+  const headroom = policy?.headroomTokens ?? config.headroomTokens;
+  const limit = Math.floor(Math.min(window * ratio, window - reserve - headroom, settings.bigGate));
+  return total + Math.max(growth, floor) < limit ? floor : 0;
 }
 
 function makeSpineCheckpoint(blocks, source) {
@@ -3614,8 +3638,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               const committed = await this.commitSelectedSpan(agent, chunk, op, {
                 drain, turn: options.stoppingTurn, totalTokens: before, stepEndSeq: options.stepEndSeq,
                 midTurnBudget: budget,
+                turnEndMinGain: !midTurn && pass === 0 && resolved.engine === "cloud"
+                  ? turnEndGainFloor(agent.session, this.config, settings, before, state.maxTurnGrowth, tailBeyondKept) : 0,
               });
-              if (committed === MID_TURN_SKIPPED || !hybridSettings(this.liveConfig).localCut) break;
+              if (committed === CUT_SKIPPED || !hybridSettings(this.liveConfig).localCut) break;
               if (committed === false) {
                 if (this.standDown?.()) {
                   stoodDown = true;
@@ -3960,6 +3986,25 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const liveCompact = { card, pendingCut: true, backupWritten: false };
     let backupOwnedByCommit = false;
     const state = typeof this.stateFor === "function" ? this.stateFor(agent) : null;
+    const compactionId = CompactionId(randomUUID());
+    const source = spineCheckpointSource(compactionId, card.rawPaths || [], card.shadowFile);
+    const localPointers = source.backupName ? checkpointPointers(compactionId, messages) : null;
+    if (options.turnEndMinGain > 0) {
+      const blocks = [{ type: "text", text: card.text }];
+      if (localPointers) blocks.push(localPointers);
+      const framed = this.ctx.tokenMeter.estimateMessage?.(makeSpineCheckpoint(blocks, source));
+      const estimatedSaved = chunk.tokens - framed;
+      const estimatedRewrite = Math.max(0, options.totalTokens - estimatedSaved - chunk.prefix);
+      if (Number.isSafeInteger(framed) && framed > 0 && estimatedSaved > 0 &&
+          estimatedSaved < options.turnEndMinGain && estimatedRewrite > estimatedSaved) {
+        state.approvedCard = null;
+        this.recordDecision(state, {
+          phase: "cut-skip", trigger: "turn-end", reason: "turn-end-low-gain",
+          totalTokens: options.totalTokens, tokens: chunk.tokens, estimatedSaved, estimatedRewrite, drain: options.drain,
+        });
+        return CUT_SKIPPED;
+      }
+    }
     let pendingRegistered = false;
     if (writtenShadowFile) {
       pendingRegistered = registerLivePendingBackup(writtenShadowFile);
@@ -4055,10 +4100,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               current.sha256 !== earlier.sha256 || current.bytes !== earlier.bytes) return false;
         }
       }
-      const compactionId = CompactionId(randomUUID());
-      const source = spineCheckpointSource(compactionId, card.rawPaths || [], card.shadowFile);
-      const pointers = source.backupName && summarized.provider === "local" && summarized.model === "spine-extract"
-        ? checkpointPointers(compactionId, messages) : null;
+      const pointers = summarized.provider === "local" && summarized.model === "spine-extract" ? localPointers : null;
       const buildCheckpointMessage = (blocks) => makeSpineCheckpoint(pointers ? [...blocks, pointers] : blocks, source);
       const measureFramed = (message) => (typeof this.ctx.tokenMeter.estimateMessage === "function"
         ? this.ctx.tokenMeter.estimateMessage(message)
@@ -4122,7 +4164,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             phase: "cut-skip", trigger: "mid-turn", stepEndSeq: options.stepEndSeq,
             reason, totalTokens: options.totalTokens, tokens: chunk.tokens, rewriteSpent: budget.spent,
           });
-          return MID_TURN_SKIPPED;
+          return CUT_SKIPPED;
         }
       }
       if (typeof framedTokens === "number" && framedTokens >= chunk.tokens) {
