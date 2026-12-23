@@ -253,18 +253,20 @@ test("local cuts: only repeat settled jobs touching this cut, even within a turn
   assert.equal(killed[0].startSeq, 2);
 });
 
-test("hybrid: schedule only isolated low-gain turn-end cuts (#133)", async (t) => {
+test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
   async function run(t, {
-    floor = 2000, window = 256000, more = false, growth = 0, route = "fixture", config = {}, shortTail = false,
+    floor = 2000, window = 256000, growth = 0, route = "fixture", config = {}, shortTail = false,
+    work = (x) => x.round("small", "ok\n".repeat(1500)), pending = false,
   } = {}) {
     const x = await setup(t, { turnEndMinGain: floor, ...config });
     x.agent.options.maxTokens = 8192;
     x.begin("prior context\n".repeat(shortTail ? 16000 : 11000));
-    x.round("small", "ok\n".repeat(1500));
-    if (more) x.round("more", "large log line\n".repeat(9000));
+    work(x);
     for (let i = 0; i < 3; i++) x.round("recent" + i, shortTail ? "ok" : "recent data\n".repeat(6500));
     x.end();
     x.capture();
+    if (pending === "event") x.append("model/selection", { provider: route, model: "new-model" });
+    else if (pending) x.agent.model = { current: () => ({ provider: route, model: "new-model" }) };
     x.session.requestContext = () => ({ ...x.agent.options, provider: route, contextWindow: window });
     const state = x.engine.stateFor(x.agent);
     state.turnBase = x.meter.measure(x.session).totalTokens - growth;
@@ -295,11 +297,81 @@ test("hybrid: schedule only isolated low-gain turn-end cuts (#133)", async (t) =
     assert.ok(skip.estimatedRewrite > skip.estimatedSaved);
   });
   await t.test("a second span can amortize the same suffix", async (t) => {
-    const { cuts } = await run(t, { more: true });
+    const { cuts } = await run(t, { work(x) {
+      x.round("small", "ok\n".repeat(1500));
+      x.round("more", "large log line\n".repeat(9000));
+    } });
     assert.equal(cuts.length, 2);
     assert.ok(cuts[0].saved < 2000 && cuts[1].saved > 2000);
   });
+  const smallPair = {
+    config: { chunkMax: 1300 },
+    work(x) {
+      x.round("one", "ok\n".repeat(1500));
+      x.round("two", "ok\n".repeat(1500));
+    },
+  };
+  await t.test("price both small windows once before opening a drain", async (t) => {
+    const { rows, writes, before, x } = await run(t, { ...smallPair, floor: 2100 });
+    const skip = rows.find((row) => row.reason === "turn-end-low-gain");
+    assert.equal(writes, 0);
+    assert.deepEqual([...x.session.surface.nodes], before);
+    assert.equal(skip.plannedCuts, 2);
+    assert.ok(skip.estimatedSaved > skip.tokens && skip.estimatedSaved < 2100);
+    assert.ok(skip.estimatedRewrite > 50000 && skip.estimatedRewrite < 65000);
+  });
+  await t.test("a qualifying batch is not vetoed again on its last cut", async (t) => {
+    const { cuts, writes } = await run(t, { ...smallPair, floor: 1500 });
+    assert.equal(writes, 2);
+    assert.equal(cuts.length, 2);
+    assert.ok(cuts.every((row) => row.saved < 1500));
+    assert.ok(cuts[0].saved + cuts[1].saved >= 1500);
+  });
+  await t.test("partial packing keeps the stock drain instead of double counting a split window", async (t) => {
+    const { cuts } = await run(t, {
+      floor: 6000, config: { chunkMax: 3300 },
+      work(x) {
+        for (let i = 0; i < 5; i++) x.round("pack" + i, "ok\n".repeat(1450));
+      },
+    });
+    assert.equal(cuts.length, 3);
+    assert.equal(cuts[0].tokens, cuts[1].tokens);
+    assert.ok(cuts[0].tokens > cuts[2].tokens);
+  });
+  const alternatives = {
+    shortTail: true,
+    work(x) {
+      x.round("old", "other\n".repeat(3200));
+      x.round("long", "long log line\n".repeat(3700), "read");
+    },
+  };
+  async function checkOpening(t, floor, stop, retainOld) {
+    const { x, cuts } = await run(t, { ...alternatives, floor, config: { keepRoundTokens: stop } });
+    assert.equal(cuts.length, 1);
+    assert.ok(cuts[0].after <= stop);
+    const visible = x.session.surface.nodes.map((n) => x.session.eventAt(n).data.message?.toolCallId);
+    assert.equal(visible.includes("old"), retainOld);
+    assert.ok(!visible.includes("long"));
+    assert.ok(visible.includes("recent2"));
+    return cuts[0].after;
+  }
+  await t.test("preserve more prefix if both legal candidates reach the stop line", async (t) => {
+    await checkOpening(t, 2000, 62000, true);
+  });
+  await t.test("charge the read pointer at the stop boundary", async (t) => {
+    // Measure the actual card; marker and pointer lengths vary across releases.
+    const afterRead = await checkOpening(t, 2000, 62000, true);
+    await checkOpening(t, 2000, afterRead - 1, false);
+  });
+  await t.test("do not fence off older work if the long read alone falls short", async (t) => {
+    await checkOpening(t, 2000, 60000, false);
+  });
+  await t.test("leave the original ranking alone when disabled", async (t) => {
+    await checkOpening(t, 0, 62000, false);
+  });
   for (const [name, options] of [
+    ["pending model selection before request header changes", { pending: true }],
+    ["headless selection without an agent model reader", { pending: "event" }],
     ["near pressure", { window: 160000 }],
     ["route pressure override", { config: {
       modelPolicies: [{ provider: "fixture", model: "gpt-5.4", thresholdRatio: 0.35 }],
