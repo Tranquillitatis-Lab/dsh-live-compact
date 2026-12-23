@@ -246,6 +246,59 @@ test("hybrid: local cut references the exact archive and raw call", async (t) =>
   assert.equal((await x.context({ action: "read", target: id })).lines[0].text, "INFO healthy response");
 });
 
+test("a rewind can refold inherited summaries without opening parent archives", async (t) => {
+  const x = await setup(t, { localCut: false });
+  if (x.engine.answeredRoute == null) return t.skip("requires a V4 session-data host");
+  const { buildForkCreation } = await import("@deepseek-ai/dsh-session-data");
+  x.begin();
+  for (let i = 0; i < 12; i++) x.round("work" + i, "seed evidence " + i + "\n" + "ok evidence\n".repeat(1700));
+  x.end();
+  x.begin("next phase");
+  for (let i = 0; i < 3; i++) x.round("tail" + i, "protected");
+  x.notice({ contextWindow: 40000 });
+  const { matches } = await x.context({ action: "find", queries: ["seed evidence"] });
+  const outer = outerCall(x);
+  const { folded } = await x.context({ action: "fold", changes: [
+    { start_id: matches[0].id, end_id: matches[5].id, text: "Decision: keep CSV. " + "evidence ".repeat(650) },
+    { start_id: matches[6].id, end_id: matches[11].id, text: "Decision: use UTC. " + "details ".repeat(650) },
+  ] }, outer.exec);
+  outer.finish();
+  const preview = (await ingress(x, "archived", huge)).content[0].text;
+  x.round("archived", preview);
+  x.end();
+  const fork = buildForkCreation(x.session, "rewind-test", {
+    at: x.session.seq - 1, meta: { origin: "rewind", parentSession: x.session.id },
+  });
+  const child = await setup(t, { localCut: false }, {
+    header: fork.header, events: fork.options.seed, inheritedEventCount: fork.options.inheritedEventCount,
+  }, shadowDirectory());
+  child.begin("continue");
+  for (let i = 0; i < 3; i++) child.round("new" + i, "protected");
+  child.notice({ contextWindow: 1500 });
+  const read = (target) => child.context({ action: "read", target });
+  await assert.rejects(read(folded[0]), /Inherited.*summary/);
+  await assert.rejects(read("ingress:archived"), /Inherited.*preview/);
+  const { matches: [a, b] } = await child.context({ action: "find", queries: ["Decision: keep", "Decision: use"] });
+  const next = outerCall(child);
+  const result = await child.context({ action: "replace", changes: [
+    { start_id: a.id, end_id: b.id, text: "Phase complete." },
+  ] }, next.exec);
+  next.finish();
+  const catalog = await read(result.folded[0] + ":catalog");
+  const pointers = catalog.lines.filter((l) => l.text.includes("Inherited summary only"));
+  assert.equal(pointers.length, 2);
+  const prior = await read(pointers[0].text.split(" → ").at(-1));
+  assert.ok(prior.lines.some((l) => l.text.includes("Decision: keep CSV")));
+  assert.ok(!prior.lines.some((l) => l.text.includes("Decision: use UTC")));
+  assert.ok(!prior.lines.some((l) => l.text === "ok evidence"));
+  child.end();
+  const reopened = await setup(t, { localCut: false }, {
+    header: child.session.header, events: [...child.session.snapshotEvents()],
+    inheritedEventCount: child.session.inheritedEventCount,
+  }, shadowDirectory());
+  assert.deepEqual(await reopened.context({ action: "read", target: prior.target }), prior);
+});
+
 function assertTiming(x, folds) {
   const events = x.session.snapshotEvents();
   const decisions = fs
@@ -419,6 +472,11 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: branded transient notice, 
   const catalog = await x.context({ action: "read", target: nested.folded[0] + ":catalog" });
   assert.ok(catalog.lines.some((row) => row.text.includes(result.folded[0])));
   assert.ok(catalog.lines.some((row) => row.text === originalCatalog.lines[0].text));
+  const links = catalog.lines.filter((row) => row.text.startsWith("- Prior summary"));
+  assert.equal(links.length, 2);
+  const evidence = await x.context({ action: "read", target: links[0].text.split(" → ").at(-1) });
+  assert.ok(evidence.lines.some((row) => row.text.includes("first milestone")));
+  assert.ok(!evidence.lines.some((row) => row.text.includes("second milestone")));
   const combined = x.session.snapshotEvents().find((e) => e.data.source?.foldId === nested.folded[0].slice(5));
   const directory = combined.data.content
     .map((b) => b.text)

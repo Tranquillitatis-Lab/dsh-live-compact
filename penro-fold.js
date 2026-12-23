@@ -157,6 +157,24 @@ function soloCall(controller, groups, exec) {
   return { outerId, seq: active.start, nested };
 }
 
+// Inherited nodes are evidence of visible text, not permission to open
+// another session directory. Never substitute a preview for missing raw data.
+function inheritedCopy(session, target) {
+  if (!session.inheritedEventCount) return;
+  const [kind, id] = target.split(":");
+  for (const seq of session.surface.nodes) {
+    if (seq >= session.inheritedEventCount) continue;
+    const e = session.eventAt(seq);
+    const source = e.data.source;
+    if (e.type === "user/message" &&
+        ((kind === "fold" && source?.kind === "spine-fold" && source.foldId === id) ||
+         (kind === "cut" && source?.kind === "spine-checkpoint" && source.compactionId === id)))
+      return "summary";
+    if (e.type === "tool/result" && kind === "ingress" && e.data.message.toolCallId === id &&
+        content(session.deriveEventMessage(e)).includes(`[shadow:ingress:${id}]`)) return "preview";
+  }
+}
+
 export class PenroSessionController {
   pending = new Map();
   sealedOuterIds = new Set();
@@ -386,7 +404,14 @@ export class PenroSessionController {
     exec.signal?.throwIfAborted();
     if (this.sealed(exec)) throw Error("Fold must be called alone");
     if (args.action === "read") {
-      const page = readArchive(session, args, this.estimate);
+      let page;
+      try {
+        page = readArchive(session, args, this.estimate);
+      } catch (error) {
+        const copy = error.code === "ENOENT" && inheritedCopy(session, args.target.split("#")[0]);
+        if (copy) throw Error(`Inherited ${copy} only; source archive unavailable in this session.`);
+        throw error;
+      }
       const base = args.target.split("#")[0];
       const ingressKey = base.startsWith("ingress:") ? base : "ingress:" + base;
       if (base.startsWith("ingress:") || this.pending.has(ingressKey)) this.recordReread(ingressKey);
@@ -438,7 +463,8 @@ export class PenroSessionController {
 
 function directory(session, groups, target, estimate) {
   const spans = [],
-    inherited = new Set(),
+    references = new Set(),
+    detached = new Set(),
     lines = [];
   let first = 1,
     size = 0,
@@ -461,8 +487,14 @@ function directory(session, groups, target, estimate) {
     size = 0;
   }
   const messages = groups.flatMap((g) => g.messages);
-  for (const m of messages) {
-    if (checkpoint(m)) {
+  const seqs = groups.flatMap((g) => g.seqs);
+  const prior = [];
+  for (const [index, m] of messages.entries()) {
+    const seeded = seqs[index] < session.inheritedEventCount;
+    const inherited = seeded ? detached : references;
+    const summary = checkpoint(m);
+    const fromLine = lines.length + 2; // Skip the role label.
+    if (summary && !seeded) {
       const source = m.source;
       if (source.foldId) {
         const old = loadArchive(session, "fold:" + source.foldId);
@@ -491,9 +523,14 @@ function directory(session, groups, target, estimate) {
         rest = rest.slice(length);
       } while (rest.length);
     }
+    if (summary || (seeded && m.role === "tool" && body.includes(`[shadow:ingress:${m.toolCallId}]`))) {
+      const kind = seeded ? `Inherited ${summary ? "summary" : "preview"} only` : "Prior summary (verify decisions)";
+      prior.push(`- ${kind} → ${target}#L${fromLine}-L${lines.length}`);
+    }
   }
   flush();
-  const entries = [...inherited, ...spans];
+  if (detached.size) prior.push(`- ${detached.size} source-session archive references omitted`);
+  const entries = [...prior, ...references, ...spans];
   const catalog = entries.join("\n");
   let inline = catalog;
   if (estimate(catalog) > 800) {

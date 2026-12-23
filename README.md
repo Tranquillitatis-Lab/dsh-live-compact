@@ -120,6 +120,8 @@ Billion Context 关闭了宿主兜底，仍会调用自己的 `compress`。两�
 
 `ingressOffload` 和 `stageFold` 默认开启，可分别关闭。`ingressMinTokens` 默认值为 0，正整数可提高动态归档下限。配置项优先于 `SPINE_INGRESS_MIN_TOKENS`。`foldConservatism` 支持 `auto`、`standard`、`light` 和正数倍率。自动模式下 Flash 等轻量模型的成本倍率为 2，提示中附带保真要求。各档活跃任务的滞后系数均为 2。未提供精确费率时，Step-5 和 HY4-Flash 分别借用 Step-3.7-Flash 和 HY4-Preview 的参考值，仅用于策略估算。`dsh-live-compact stats --json` 显示各层累计计数。
 
+合并旧阶段时，目录中的 `Prior summary` 指向本次归档内上一份摘要的确切行范围，可核对旧决策、依据及后续更正。分叉或回退只继承宿主标记的事件前缀，不自动获得父会话的备份。子会话缺少原件时会说明只继承了摘要或预览；再次折叠会把现有文本放入子会话自己的归档，目录明确标注 `Inherited … only`。不会将预览当作原件返回。
+
 ### 修复 #104 旧会话
 
 如果 [#104](https://github.com/Tranquillitatis-Lab/dsh-live-compact/issues/104) 导致 1.1.23 的旧会话无法重新打开，**先关闭占用该会话的 DSH**。在配有对应 DSH 0.3 宿主依赖的环境中，先执行第一条命令预演，核对会话和序号后再执行第二条。参数也可以是单个会话目录。
