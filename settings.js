@@ -51,7 +51,7 @@ const ENGINE_ENV = Object.freeze({
 });
 export const HYBRID_DEFAULTS = Object.freeze({
   firstStepPrefix: false,
-  localCut: true, ingressOffload: true, ingressMinTokens: 0, stageFold: true, foldConservatism: "auto",
+  localCut: true, ingressOffload: true, ingressMinTokens: 0, stageFold: true, foldConservatism: "auto", engineMode: "auto",
 });
 
 function bool(cfgVal, envVal, fallback) {
@@ -67,6 +67,7 @@ function bool(cfgVal, envVal, fallback) {
 export function hybridSettings(config = {}, env = process.env) {
   const floor = finite(config.ingressMinTokens) ?? finite(env?.SPINE_INGRESS_MIN_TOKENS);
   const mode = plain(config.foldConservatism);
+  const engineMode = String(plain(config.engineMode) ?? env?.SPINE_ENGINE_MODE ?? "auto").trim().toLowerCase();
   return {
     firstStepPrefix: bool(config.firstStepPrefix, env?.SPINE_FIRST_STEP_PREFIX, HYBRID_DEFAULTS.firstStepPrefix),
     localCut: bool(config.localCut, env?.SPINE_LOCAL_CUT, true),
@@ -74,6 +75,7 @@ export function hybridSettings(config = {}, env = process.env) {
     ingressMinTokens: Number.isSafeInteger(floor) && floor >= 0 ? floor : HYBRID_DEFAULTS.ingressMinTokens,
     stageFold: bool(config.stageFold, env?.SPINE_STAGE_FOLD, true),
     foldConservatism: ["light", "standard"].includes(mode) || (Number.isFinite(mode) && mode > 0) ? mode : "auto",
+    engineMode: ["auto", "cloud", "local"].includes(engineMode) ? engineMode : "auto",
   };
 }
 
@@ -153,6 +155,8 @@ export function configSchema(z, stockSchema) {
     stageFold: z.boolean().description("允许按缓存收益提示折叠已完成阶段。").volatile(),
     foldConservatism: z.union([z.const("auto"), z.const("light"), z.const("standard"), z.number().min(0.001)])
       .description("折叠策略 auto、light、standard 或正数倍率。").volatile(),
+    engineMode: z.union([z.const("auto"), z.const("cloud"), z.const("local")])
+      .description("引擎位置。auto 按地址判断；本地反向代理访问云端模型时可显式填 cloud。").volatile(),
     minTokens: count(0)
       .description("轮后小切的起点，上下文到这个 token 数才切一刀。")
       .volatile(),

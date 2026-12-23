@@ -4654,6 +4654,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   engineFor(agent) {
+    const mode = hybridSettings(this.liveConfig).engineMode;
+    if (mode !== "auto") return { engine: mode, source: "config" };
     return resolveEngine(this.providerRoute(agent));
   }
 

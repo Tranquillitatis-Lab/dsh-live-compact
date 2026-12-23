@@ -139,6 +139,12 @@ test("turn-end gain is opt-in; an explicit zero overrides the environment", () =
   assert.equal("turnEndMinGain" in engineConfig({ turnEndMinGain: 2000 }), false);
 });
 
+test("engineMode distinguishes a local proxy from the actual inference location", () => {
+  assert.equal(hybridSettings(Entry.Config({ engineMode: "cloud" }), {}).engineMode, "cloud");
+  assert.equal(hybridSettings(Entry.Config({}), { SPINE_ENGINE_MODE: "local" }).engineMode, "local");
+  assert.equal(hybridSettings(Entry.Config({ engineMode: "invalid" }), { SPINE_ENGINE_MODE: "invalid" }).engineMode, "auto");
+});
+
 test("blank and nonnumeric env values fall back safely through actual schema", () => {
   for (const value of ["", " \t ", "invalid"]) {
     const env = Object.fromEntries(Object.values(ENV).map((key) => [key, value]));

@@ -13,7 +13,7 @@ window.__ModuleLoader__.load({
         id: "advanced",
         keys: [
           "firstStepPrefix",
-          "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism",
+          "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode",
           "chunkMin", "chunkMax", "turnEndMinGain", "keepRoundTokens", "bigGate", "cooldownMs",
           "thresholdRatio", "headroomTokens", "retainTokens", "compactionRetries",
         ],
@@ -61,6 +61,15 @@ window.__ModuleLoader__.load({
           if (Number.isFinite(Number(value)) && Number(value) > 0) return { kind: "set", value: Number(value) };
         },
       },
+      engineMode: {
+        field: "engineMode",
+        format: (value) => typeof value === "string" ? value : "",
+        parse(text) {
+          const value = text.trim().toLowerCase();
+          if (!value) return { kind: "clear" };
+          if (["auto", "cloud", "local"].includes(value)) return { kind: "set", value };
+        },
+      },
     };
     const LABELS = {
       firstStepPrefix: ["首轮前缀优化", "留空默认 false；可填 true / false"],
@@ -69,6 +78,7 @@ window.__ModuleLoader__.load({
       ingressMinTokens: ["工具结果归档附加下限", "默认 0，由 Penro 动态计算"],
       stageFold: ["阶段折叠", "留空默认 true；可填 true / false"],
       foldConservatism: ["折叠保守程度", "留空默认 auto；可填 auto / light / standard 或正数倍率"],
+      engineMode: ["实际推理位置", "留空默认 auto；本地反向代理访问云端模型时可填 cloud，也可填 local"],
       minTokens: ["起切 token 数", "默认 20000"],
       pointerTokens: ["大结果只留指针", "0 = 跟随一刀上限"],
       keepRounds: ["保留原文轮数", "至少 1 轮，默认 3"],
