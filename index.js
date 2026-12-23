@@ -2527,9 +2527,23 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const backupPaths = [];
     let sawSpineCard = false;
     let hasLegacy = false;
-    for (const seq of session.surface.nodes) {
+    // A visible stage fold can replace an earlier fold or a local cut. Trace
+    // the recorded prune edges, never strings copied from model/tool output.
+    const references = new Set(session.surface.nodes);
+    for (const seq of references) {
       const event = session.eventAt?.(seq);
       const source = event?.type === "user/message" ? event.data?.source : null;
+      if (source?.kind === "spine-fold" && event.surfaceOp?.op === "replace" && seq > 0) {
+        const price = session.eventAt(seq - 1);
+        const refs = event.sourceEventSeqs;
+        const children = price?.type === "compaction/prune" && price.data?.shadowedSeqs;
+        if (Array.isArray(children) && Array.isArray(refs) && refs[0] === seq - 1 &&
+            refs.length === children.length + 1 && children.every((n, i) =>
+              Number.isSafeInteger(n) && n >= 0 && n < seq - 1 && n === refs[i + 1])) {
+          for (const child of children) references.add(child);
+        }
+        continue;
+      }
       if (source?.kind !== SPINE_SOURCE_KIND) continue;
       sawSpineCard = true;
       const backup = source.backupName;

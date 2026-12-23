@@ -823,6 +823,112 @@ test("hybrid: small completed Flash turn emits the first earned notice with fide
   assert.fail("small completed work should amortize the fold");
 });
 
+test("Shadow admission checks protected bytes and metadata before eviction (#114)", async (t) => {
+  const { archive, loadArchive } = await import("../penro-vault.js");
+  const { listShadowEntries } = await import("../shadow.js");
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+  });
+  for (const mode of ["body", "metadata", "live", "fits"]) {
+    await t.test(mode, async (t) => {
+      const x = await setup(t);
+      const root = shadowDirectory();
+      const engine = { stateFor() {}, shadowProtection() { return {}; } };
+      const a = { session: { id: "previous" } };
+      const b = { session: { id: "current" } };
+      process.env.SPINE_SHADOW_MAX_BYTES = "100000";
+      const text = "a".repeat(76000);
+      archive(engine, a, "ingress:old", text);
+      archive(engine, b, "ingress:keep", "b".repeat(10000));
+      if (mode !== "live") fs.unlinkSync(join(sessionDir(root, a.session.id), "owner"));
+      const list = () => listShadowEntries(root).map((f) => [f.path, f.size]).sort();
+      const before = list();
+      const bytes = mode === "body" ? 95000 : mode === "metadata" ? 89750 : 80000;
+      const incoming = "c".repeat(bytes);
+      const save = () => archive(engine, b, "ingress:next", incoming);
+      if (mode === "fits") {
+        save();
+        assert.equal(loadArchive(b.session, "ingress:next").text, incoming);
+        assert.equal(list().length, 4);
+      } else {
+        assert.throws(save, /shadow backup is full|unavailable session archive/);
+        assert.deepEqual(list(), before);
+        assert.equal(loadArchive(a.session, "ingress:old").text, text);
+      }
+      assert.equal(loadArchive(b.session, "ingress:keep").text.length, 10000);
+    });
+  }
+});
+
+test("hybrid: nested folds retain verified cut files through rotation and restore (#114)", async (t) => {
+  const { saveShadowTransaction, listShadowEntries, rotateShadow } = await import("../shadow.js");
+  const x = await setup(t);
+  const root = shadowDirectory(), sessionKey = x.session.id;
+  const dir = sessionDir(root, sessionKey);
+  const files = [];
+  x.begin();
+  for (let i = 1; i <= 4; i++) {
+    const backupName = `cut-${i}-aaaaaaaa.txt`;
+    const file = join(dir, backupName);
+    const body = `# spine-session ${sessionKey}\noriginal-${i}`;
+    assert.ok(saveShadowTransaction({ shadow: root, sessionKey, cap: 1000000, file, body, required: true }).ok);
+    files.push(file);
+    const source = { kind: "spine-checkpoint", compactionId: "c" + i, backupName };
+    const message = createUserMessage({ source, content: [block("warning"), block("details ".repeat(1500))] });
+    x.append("user/message", message, { surfaceOp: "append" });
+  }
+  x.end();
+  x.begin("later task");
+  x.notice({ contextWindow: 3000 });
+  const ids = [...x.controller().grant.spans.keys()];
+  assert.equal(ids.length, 4);
+  const first = outerCall(x);
+  await x.context({ action: "fold", changes: [0, 2].map((n) => ({
+    start_id: ids[n], end_id: ids[n + 1], text: "milestone " + n + " [shadow:cut:unverified] " + "notes ".repeat(400),
+  })) }, first.exec);
+  first.finish();
+  x.round("trigger", "active work");
+  x.notice({ contextWindow: 1500 });
+  const { matches } = await x.context({ action: "find", queries: ["milestone"] });
+  assert.equal(matches.length, 2);
+  const second = outerCall(x);
+  const result = await x.context({ action: "fold", changes: [{
+    start_id: matches[0].id, end_id: matches[1].id, text: "combined",
+  }] }, second.exec);
+  second.finish();
+  const catalog = await x.context({ action: "read", target: result.folded[0] + ":catalog" });
+  assert.ok(catalog.lines.some(({ text }) => text.includes("[shadow:cut:c1]")));
+  const state = { key: sessionKey }; // No cached lastCardPath or pre-fold state.
+  const protection = x.engine.shadowProtection(state, x.session);
+  assert.deepEqual(new Set(state.checkpointBackupPaths), new Set(files));
+  const cap = listShadowEntries(root).reduce((n, f) => n + f.size, 0);
+  rotateShadow({ dir: root, sessionKey, cap, incomingBytes: 1, protectPaths: protection.protectPaths });
+  for (let i = 1; i <= 4; i++) {
+    const read = await x.context({ action: "read", target: "cut:c" + i });
+    assert.equal(read.lines[0].text, "original-" + i);
+  }
+  x.end();
+  if (x.engine.answeredRoute != null) await (await persist(x)).reopen();
+});
+
+test("Shadow reclaims both members even if one file meets the low-water target (#114)", async (t) => {
+  const { archive } = await import("../penro-vault.js");
+  const { listShadowEntries, rotateShadow } = await import("../shadow.js");
+  await setup(t);
+  const root = shadowDirectory();
+  const session = { id: "old" };
+  archive({ stateFor() {}, shadowProtection() { return {}; } }, { session }, "ingress:old", "a".repeat(76000));
+  fs.unlinkSync(join(sessionDir(root, session.id), "owner"));
+  const files = listShadowEntries(root);
+  assert.equal(files.length, 2);
+  fs.utimesSync(files.find((f) => f.name.endsWith(".raw")).path, 1, 1);
+  const result = rotateShadow({ dir: root, sessionKey: "new", cap: 100000, incomingBytes: 30000 });
+  assert.equal(result.ok, true);
+  assert.deepEqual(listShadowEntries(root), []);
+});
+
 test("hybrid: summary-only decision and completed-pool prune preserve other rents", async (t) => {
   const x = await setup(t);
   x.begin();

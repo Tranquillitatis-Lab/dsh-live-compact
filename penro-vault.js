@@ -79,19 +79,22 @@ export function archive(engine, agent, target, text, extra = {}) {
   ensureShadowDir(root);
   ensureShadowDir(dir);
   return withShadowRoot(root, () => {
-    const save = (path, body) => {
+    const save = (path, body, reserveBytes = 0) => {
       const result = saveShadowTransaction({
         ...protection,
         shadow: root,
         sessionKey: sid,
         file: path,
         body,
+        reserveBytes,
         required: true,
         cap,
       });
       if (!result.ok) denied();
     };
-    save(file, text);
+    // Admit both files under the same root lock before the first eviction.
+    if (fs.existsSync(file) || fs.existsSync(meta)) denied();
+    save(file, text, Buffer.byteLength(record));
     const identity = shadowFileIdentity(file);
     try {
       save(meta, record);
