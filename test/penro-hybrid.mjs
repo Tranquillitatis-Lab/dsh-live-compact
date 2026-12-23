@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createUserMessage, isAgentLoopRequest } from "@deepseek-ai/dsh-llm";
 import { fidelityContract, POLICY_PRIORS } from "../penro-policy.js";
 import { isCheckpoint } from "../index.js";
+import Engine from "../index.js";
 import { setup, persist, outerCall } from "./helpers/hybrid.mjs";
 import { sessionDir, shadowDirectory } from "../shadow.js";
 
@@ -15,6 +16,46 @@ async function ingress(x, callId, text, name = "bash", extra = {}) {
   return await x.tools.ctx.waterfall("tools/post-execute", exec, result, async () => ({ kind: "accept" }));
 }
 const huge = "info ok\n".repeat(6300) + "Error: first diagnostic\n" + "tail stack\n".repeat(6500);
+
+test("hybrid: separate engines admit one mid-turn maintenance per session step", async (t) => {
+  const x = await setup(t);
+  const otherScope = x.ctx.isolate("duplicate-maintenance");
+  const other = new Engine(otherScope, { auto: false, retainTokens: 100 });
+  await other.answeredRoute;
+  other.engineFor = () => ({ engine: "cloud", source: "fixture" });
+  x.engine.standDown = other.standDown = () => false;
+  t.after(async () => otherScope.fiber.dispose());
+  x.begin();
+  let step = 0;
+  while (x.meter.measure(x.session).totalTokens < 52000 && step < 48)
+    x.round("concurrent" + step++);
+  assert.ok(x.meter.measure(x.session).totalTokens >= 48000);
+  x.agent.status = "running";
+  x.agent.inbox = { nextStep: [], nextTurn: [] };
+  let release;
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const calls = [];
+  x.engine.runDriverMaintenance = async (...args) => { calls.push("first"); entered(); await blocked; };
+  other.runDriverMaintenance = async () => { calls.push("other"); };
+  const request = { agent: x.agent, signal: x.signal, turn: 1, step: step + 1, messages: [] };
+  const revision = x.session.seq;
+  const firstTask = x.engine.tryMidTurnCut(request, revision);
+  try {
+    await started;
+    await other.tryMidTurnCut(request, revision);
+    assert.deepEqual(calls, ["first"]);
+  } finally {
+    release();
+    await firstTask;
+  }
+  await other.tryMidTurnCut(request, revision);
+  assert.deepEqual(calls, ["first"], "a completed step cannot be scheduled twice");
+  x.round("later-complete-step");
+  await other.tryMidTurnCut({ ...request, step: step + 2 }, x.session.seq);
+  assert.deepEqual(calls, ["first", "other"], "a later completed step remains eligible");
+});
 
 test("hybrid: ingress is reversible, session scoped, and fails open", async (t) => {
   const x = await setup(t);
