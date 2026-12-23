@@ -5925,6 +5925,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       error.code = "ESHADOWACCESS";
       throw error;
     }
+    // Local checkpoints promise a readable cut. The general oversize exception
+    // would rotate unrelated backups and publish a file readPrivate rejects.
+    if (required && rotationIO.markPendingCut && Buffer.byteLength(body) > shadowMaxBytes())
+      throw new Error("spine: cut exceeds shadow read limit; leaving the span");
     this.inflightSessionSaves ||= new Map();
     const saveKey = warnKey || DEFAULT_KEY;
     this.inflightSessionSaves.set(saveKey, (this.inflightSessionSaves.get(saveKey) || 0) + 1);

@@ -113,6 +113,67 @@ test("hybrid: count prompt and cached input, reserve output only in the policy w
   }
 });
 
+test("hybrid: appended input drives fold pressure without replacing the usage anchor", async (t) => {
+  const x = await setup(t);
+  x.begin();
+  x.notice();
+  x.round("earlier", "earlier work\n".repeat(3800));
+  for (let n = 0; n < 4; n++) x.round("tail" + n, "ok");
+  observeUsage(x, { inputTokens: 60000 });
+  const generation = x.session.surface.contentGeneration;
+  x.end();
+  x.begin("new instructions\n".repeat(36000));
+  assert.equal(x.session.surface.contentGeneration, generation);
+  const measured = x.meter.measure(x.session).totalTokens;
+  assert.ok(measured > 100000);
+  const text = x.notice({ contextWindow: 116384 }).messages.at(-1)?.content[0].text;
+  assert.match(text ?? "", /Low headroom .~0K before limit/);
+  assert.equal(x.controller().latest, 60000);
+});
+
+test("hybrid: refuse an unreadable local cut before rotating or replacing anything", async (t) => {
+  const x = await setup(t);
+  const root = shadowDirectory();
+  const dir = sessionDir(root, x.session.id);
+  x.begin();
+  for (let n = 0; n < 14; n++) x.round("local" + n);
+  x.end();
+  x.capture();
+  const before = [...x.session.surface.nodes];
+  const cap = process.env.SPINE_SHADOW_MAX_BYTES;
+  t.after(() => {
+    if (cap == null) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = cap;
+  });
+  process.env.SPINE_SHADOW_MAX_BYTES = "4096";
+  await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
+  assert.deepEqual([...x.session.surface.nodes], before);
+  assert.deepEqual(fs.readdirSync(dir).filter((name) => name.startsWith("cut-")), []);
+});
+
+test("hybrid: repeated call IDs require a matching result sequence", async (t) => {
+  const x = await setup(t);
+  x.begin();
+  const large = "ONLY_A\n" + huge;
+  const preview = (await ingress(x, "same", large)).content[0].text;
+  const a = x.round("same", preview);
+  const b = x.round("same", "ONLY_B\n第二行");
+  const echo = x.round("same", preview);
+  x.round("other", "NOT_THE_SAME");
+  x.end();
+  const read = (target) => x.context({ action: "read", target });
+  await assert.rejects(read("same"), new RegExp(`same#S${a.seq}.*same#S${b.seq}`));
+  assert.equal((await read(`same#S${a.seq}#L6302`)).lines[0].text, "Error: first diagnostic");
+  assert.equal((await read(`same#S${b.seq}`)).lines[0].text, "ONLY_B");
+  assert.equal((await read(`same#S${b.seq}#L2`)).lines[0].text, "第二行");
+  assert.equal((await read(`same#S${echo.seq}`)).totalLines, preview.split("\n").length);
+  assert.equal((await read("ingress:same")).lines[0].text, "ONLY_A");
+  await assert.rejects(read(`same#S${b.seq + 1}`));
+  await assert.rejects(read(`other#S${a.seq}`));
+  await assert.rejects(read(`ingress:same#S${b.seq}`));
+  if (x.engine.answeredRoute != null) await (await persist(x)).reopen();
+});
+
 function assertInvalidated(x) {
   const c = x.controller();
   assert.equal(c.grant, null);

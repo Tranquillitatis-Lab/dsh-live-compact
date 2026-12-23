@@ -329,7 +329,10 @@ export class PenroSessionController {
     if (!groups.some((g) => g.complete && (g.kind === "work" || g.kind === "summary"))) return;
     const user = groups.findLast((g) => g.kind === "user")?.start;
     const measured = this.engine.ctx.tokenMeter.measure(session).totalTokens;
-    const decision = this.policy.decide(groups, this.latest || measured);
+    // Appends can raise pressure without changing contentGeneration. The meter
+    // already includes the anchor; do not add it twice or feed it back as usage.
+    const pressure = Math.max(this.latest, measured);
+    const decision = this.policy.decide(groups, pressure);
     if (!decision.shouldNotify) return;
     const allowed = new Set(decision.authorizedIds);
     const eligible = groups.filter((g) => g.complete && g.kind !== "user" && allowed.has(g.id));
@@ -348,7 +351,7 @@ export class PenroSessionController {
       } else ranges.push({ first: g, last: g, tokens: g.tokens });
       previous = g;
     }
-    const headroom = Math.max(0, Math.round((this.policy.cfg.usableWindow - (this.latest || measured)) / 1000));
+    const headroom = Math.max(0, Math.round((this.policy.cfg.usableWindow - pressure) / 1000));
     const target = Math.max(1, Math.round(decision.removableTokens / 1000));
     const guidance = [
       decision.urgent && "Low headroom (~" + headroom + "K before limit). Fold now.",

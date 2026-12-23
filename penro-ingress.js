@@ -1,5 +1,6 @@
 // Derived from Penro Loop v1.1.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
+import { createHash } from "node:crypto";
 import { resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
 import { archive, validId } from "./penro-vault.js";
@@ -128,7 +129,11 @@ export function offload(engine, exec, result, controller, settings) {
     )
   )
     return;
-  archive(engine, agent, target, text, { lengths: blocks.map((b) => b.text.length) });
+  archive(engine, agent, target, text, {
+    lengths: blocks.map((b) => b.text.length),
+    resultFrom: agent.session.seq,
+    previewSha256: createHash("sha256").update(preview).digest("hex"),
+  });
   controller.pending.set(target, policy.settings.preset === "experimental" ? policy.registerOffload() : controller.steps);
   controller.log("ingress-offload", { target, ingressSavedTokens: total - cost });
   return {

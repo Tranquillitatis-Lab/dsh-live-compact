@@ -111,7 +111,7 @@ export function loadArchive(session, target) {
   return { record, text };
 }
 
-function lookup(session, target) {
+function lookup(session, target, resultSeq) {
   const match = /^(?:(ingress|cut|fold):)?([A-Za-z0-9_@.-]+)(:catalog)?$/.exec(target);
   if (!match || !validId(match[2]) || !validId(session.id)) denied();
   const [, kind, id, catalog] = match;
@@ -136,16 +136,31 @@ function lookup(session, target) {
     if (!body.startsWith(header)) denied();
     return body.slice(header.length);
   }
-  const event = events.find((e) => e.type === "tool/result" && e.data.message.toolCallId === id);
+  const matches = events.filter((e) => e.type === "tool/result" && e.data.message.toolCallId === id);
+  if (matches.length > 1 && resultSeq === undefined) {
+    const targets = matches.slice(-8).map((e) => `${id}#S${e.seq}`);
+    throw Error(`Ambiguous tool call ID; select a result by sequence: ${targets.join(", ")}`);
+  }
+  const event = resultSeq === undefined ? matches[0] : matches.find((e) => e.seq === resultSeq);
   if (!event) denied();
-  // A later cut captures only the preview. The original event authorizes
-  // lookup even after replacement; corrupt ingress metadata must fail closed.
-  const ingress = "ingress:" + id;
-  if (fs.existsSync(location(session, ingress).meta)) return loadArchive(session, ingress).text;
   const original = event.data.message.content
     .filter((b) => b.type === "text")
     .map((b) => b.text)
     .join("\n");
+  const ingress = "ingress:" + id;
+  if (fs.existsSync(location(session, ingress).meta)) {
+    const { record, text } = loadArchive(session, ingress);
+    // Old records had no preview binding. Never guess between repeated IDs.
+    if (record.previewSha256 === undefined) {
+      if (matches.length === 1) return text;
+    } else if (
+      matches.find((e) => e.seq >= record.resultFrom) === event &&
+      record.previewSha256 === digest(original)
+    ) return text;
+  }
+  // A raw file is immutable per ID. A second result may only have its own
+  // visible session text; never substitute another step's raw or a pruned event.
+  if (matches.length > 1 && session.surface.nodes.includes(event.seq)) return original;
   if (!fs.lstatSync(root).isDirectory() || !fs.lstatSync(dir).isDirectory()) denied();
   const raw = readRawToolResult({
     dir,
@@ -165,11 +180,13 @@ export function readArchive(session, args, estimate) {
     (query !== undefined && (typeof query !== "string" || query.length > 512))
   )
     denied();
-  const [, key, first, last] = /^([^#]+)(?:#L(\d+)(?:-L(\d+))?)?$/.exec(target) || [];
+  const [, key, seq, first, last] = /^([^#]+)(?:#S([0-9]+))?(?:#L([0-9]+)(?:-L([0-9]+))?)?$/.exec(target) || [];
+  const resultSeq = seq === undefined ? undefined : Number(seq);
+  if (seq !== undefined && (key.includes(":") || !Number.isSafeInteger(resultSeq))) denied();
   const offset = args.offset ?? Number(first ?? 1);
   if (!key || ![offset, limit, column].every(Number.isSafeInteger) || offset < 1 || limit < 1 || column < 0)
     denied();
-  const lines = lookup(session, key).split("\n");
+  const lines = lookup(session, key, resultSeq).split("\n");
   const end = Math.min(lines.length, Number(last ?? first ?? lines.length));
   if (offset > end || (first && offset < Number(first))) denied();
   const result = { target, totalLines: lines.length, offset, nextOffset: null, lines: [] };
