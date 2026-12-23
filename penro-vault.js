@@ -116,12 +116,34 @@ export function loadArchive(session, target) {
   return { record, text };
 }
 
+// Build the first level from the current surface. Never discover archive IDs
+// by scanning Shadow or by following strings in user/tool content.
+function visibleIndex(session) {
+  const rows = [];
+  for (const seq of session.surface.nodes) {
+    const event = session.eventAt(seq);
+    if (event?.type !== "user/message") continue;
+    const { source, content } = event.data;
+    let target;
+    if (source?.kind === "spine-fold" && /^[a-f0-9-]{36}$/.test(source.foldId))
+      target = `fold:${source.foldId}:catalog`;
+    else if (source?.kind === "spine-checkpoint" && validId(source.compactionId) &&
+        /^cut-[0-9]+-[a-f0-9]{8}[.]txt$/.test(source.backupName))
+      target = "cut:" + source.compactionId;
+    else continue;
+    const title = (content?.[1]?.text ?? "").slice(0, 96).replace(/[<>→]/g, " ").replace(/\s+/g, " ").trim();
+    rows.push(`x${String(seq).padStart(6, "0")} ${title.toWellFormed()} → ${target}`);
+  }
+  return rows.join("\n") || "No visible Live Compact checkpoints.";
+}
+
 function lookup(session, target) {
   const match = /^(?:(ingress|cut|fold):)?([^:]+)(:catalog)?$/.exec(target);
   if (!match || !validId(session.id)) denied();
   const [, kind, id, catalog] = match;
   if (!validArchiveId(kind ?? "ingress", id)) denied();
   if (catalog && kind !== "fold") denied();
+  if (kind === "fold" && id === "index" && !catalog) return visibleIndex(session);
   if (kind === "ingress" || kind === "fold") {
     const data = loadArchive(session, kind + ":" + id);
     return catalog ? data.record.catalog : data.text;

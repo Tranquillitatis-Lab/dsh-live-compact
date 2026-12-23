@@ -430,6 +430,7 @@ export class PenroSessionController {
     if (args.action === "read") {
       const page = readArchive(session, args, this.estimate);
       const base = args.target.split("#")[0];
+      if (base === "fold:index") return page;
       const ingressKey = base.startsWith("ingress:") ? base : "ingress:" + base;
       if (base.startsWith("ingress:") || this.pending.has(ingressKey)) this.recordReread(ingressKey);
       else this.recordArchiveMiss();
@@ -512,12 +513,21 @@ function directory(session, groups, target, estimate) {
       const source = m.source;
       if (source.foldId) {
         const old = loadArchive(session, "fold:" + source.foldId);
-        inherited.add("- Earlier stage → fold:" + source.foldId);
-        for (const entry of old.record.catalog.split("\n")) inherited.add(entry);
+        // One edge per direct child. Keep one leaf example for quick recall,
+        // but never promote an entire earlier directory into its parent.
+        const title = rangeTitle({ messages: [m] }).replaceAll("→", " ").toWellFormed();
+        inherited.add(`- Earlier stage: ${title} → fold:${source.foldId}:catalog`);
+        if (Array.isArray(old.record.messages) && !old.record.messages.some((message) => message.source?.kind === "spine-fold")) {
+          const firstEntry = old.record.catalog.split("\n", 1)[0];
+          if (firstEntry) inherited.add(firstEntry);
+        }
       } else if (source.backupName) inherited.add("- [shadow:cut:" + source.compactionId + "]");
     }
     const body = content(m);
-    for (const match of body.matchAll(/\[shadow:(ingress|cut):([^\]\s]+)\]/g))
+    // Embedded directories are navigation, not fresh ingress/cut evidence.
+    const marker = m.source?.kind === "spine-fold" ? body.lastIndexOf("\n<penro_directory>\n") : -1;
+    const direct = marker < 0 ? body : body.slice(0, marker);
+    for (const match of direct.matchAll(/\[shadow:(ingress|cut):([^\]\s]+)\]/g))
       if (validArchiveId(match[1], match[2])) inherited.add("- " + match[0]);
     const label = m.role + (m.toolCallId ? " " + m.toolCallId : "");
     for (const line of [label, ...body.split("\n")]) {

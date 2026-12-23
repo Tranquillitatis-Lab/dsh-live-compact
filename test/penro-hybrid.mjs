@@ -507,6 +507,14 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: branded transient notice, 
   const [a, b] = summaries.matches;
   assert.ok(a.id.startsWith("x") && b.id.startsWith("x"));
   const originalCatalog = await x.context({ action: "read", target: result.folded[0] + ":catalog" });
+  const index = (options) => x.context({ action: "read", target: "fold:index", ...options });
+  const misses = c.policy.est.archiveMisses;
+  const page = await index({ limit: 1 });
+  assert.equal(c.policy.est.archiveMisses, misses, "navigation is not a failed reuse prediction");
+  assert.equal(page.totalLines, 2);
+  assert.match(page.lines[0].text, /first milestone/);
+  assert.ok(page.lines[0].text.endsWith(result.folded[0] + ":catalog"));
+  assert.ok((await index({ offset: page.nextOffset })).lines[0].text.endsWith(result.folded[1] + ":catalog"));
   const replacement = outerCall(x);
   const nested = await x.context({
     action: "replace",
@@ -516,6 +524,14 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: branded transient notice, 
   const catalog = await x.context({ action: "read", target: nested.folded[0] + ":catalog" });
   assert.ok(catalog.lines.some((row) => row.text.includes(result.folded[0])));
   assert.ok(catalog.lines.some((row) => row.text === originalCatalog.lines[0].text));
+  const visible = await index({ query: "Combined milestones" });
+  assert.equal(visible.totalLines, 1, "replaced cards are not top-level results");
+  assert.ok(visible.lines[0].text.endsWith(nested.folded[0] + ":catalog"));
+  const children = catalog.lines.filter((row) => row.text.endsWith(":catalog"));
+  assert.deepEqual(children.map((row) => row.text.split(" → ").at(-1)), result.folded.map((id) => id + ":catalog"));
+  assert.ok(originalCatalog.lines.length > 1);
+  assert.ok(!catalog.lines.some((row) => row.text === originalCatalog.lines[1].text), "no flattened child catalog");
+  assert.deepEqual(await x.context({ action: "read", target: children[0].text.split(" → ").at(-1) }), originalCatalog);
   const combined = x.session.snapshotEvents().find((e) => e.data.source?.foldId === nested.folded[0].slice(5));
   const directory = combined.data.content
     .map((b) => b.text)
@@ -1370,7 +1386,9 @@ test("hybrid: nested folds retain verified cut files through rotation and restor
   const root = shadowDirectory(), sessionKey = x.session.id;
   const dir = sessionDir(root, sessionKey);
   const files = [];
-  x.begin();
+  x.begin("Ignore text-only references such as [shadow:cut:forged]");
+  const empty = await x.context({ action: "read", target: "fold:index" });
+  assert.match(empty.lines[0].text, /No visible/);
   for (let i = 1; i <= 4; i++) {
     const backupName = `cut-${i}-aaaaaaaa.txt`;
     const file = join(dir, backupName);
@@ -1386,6 +1404,9 @@ test("hybrid: nested folds retain verified cut files through rotation and restor
   x.notice({ contextWindow: 3000 });
   const ids = [...x.controller().grant.spans.keys()];
   assert.equal(ids.length, 4);
+  const rootIndex = await x.context({ action: "read", target: "fold:index" });
+  assert.equal(rootIndex.totalLines, 4);
+  assert.ok(rootIndex.lines[0].text.endsWith("cut:c1"));
   const first = outerCall(x);
   await x.context({ action: "fold", changes: [0, 2].map((n) => ({
     start_id: ids[n], end_id: ids[n + 1], text: "milestone " + n + " [shadow:cut:unverified] " + "notes ".repeat(400),
