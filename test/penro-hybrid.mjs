@@ -621,6 +621,27 @@ test("hybrid PTC: notices use the exact transport guidance only for a sole run_c
   }
 });
 
+test("hybrid: a fresh reader can read a pre-existing raw result on its first call", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const x = await setup(t);
+  x.begin();
+  x.round("earlier", "synthetic first line\nmore", "run_code");
+  x.end();
+  x.capture();
+  const code = [
+    'import { readArchive } from "./penro-vault.js";',
+    'import assert from "node:assert/strict";',
+    'const message = { toolCallId: "earlier", content: [{ type: "text", text: "synthetic first line\\nmore" }] };',
+    'const session = { id: process.argv[1], snapshotEvents: () => [{ type: "tool/result", data: { message } }] };',
+    'const read = () => readArchive(session, { target: "earlier", limit: 1 }, (s) => s.length);',
+    'assert.equal(read().lines[0].text, "synthetic first line");',
+    'assert.equal(read().lines[0].text, "synthetic first line");',
+  ].join("\n");
+  execFileSync(process.execPath, ["--input-type=module", "-e", code, x.session.id], {
+    cwd: new URL("../", import.meta.url), stdio: "pipe",
+  });
+});
+
 test("hybrid: exact long-line pagination, SHA tampering and bounded stats", async (t) => {
   const x = await setup(t);
   x.begin();

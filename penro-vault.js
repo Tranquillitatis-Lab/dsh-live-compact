@@ -147,10 +147,16 @@ function lookup(session, target) {
     .map((b) => b.text)
     .join("\n");
   if (!fs.lstatSync(root).isDirectory() || !fs.lstatSync(dir).isDirectory()) denied();
+  const expectedDirIdentity = directoryIdentity(dir);
+  if (!expectedDirIdentity) denied();
+  // On a cold Windows reader our first directory ACL setup changes ctime.
+  // Do that before the guarded read takes its snapshot, keeping the original
+  // directory identity and all normal file and change checks.
+  if (process.platform === "win32") tightenShadow(dir, "dir");
   const raw = readRawToolResult({
     dir,
     toolCallId: id,
-    expectedDirIdentity: directoryIdentity(dir),
+    expectedDirIdentity,
     includeText: true,
   });
   if (!raw.ok || raw.text !== original) denied();
