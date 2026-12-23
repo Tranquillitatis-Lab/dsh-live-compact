@@ -384,17 +384,20 @@ function midTurnSkipReason(chunk, total, framed, spent) {
   return null;
 }
 
-// A small first cut can expose a much larger second one. Only consider a
-// pause when the unprotected tail cannot fill another ordinary chunk.
-function turnEndGainFloor(session, config, settings, total, growth, tailBeyondKept) {
+function turnEndGainFloor(agent, config, settings, total, growth) {
   const floor = settings.turnEndMinGain;
-  if (!(floor > 0 && tailBeyondKept >= 0 && tailBeyondKept < settings.chunkMin)) return 0;
+  if (!(floor > 0)) return 0;
+  const { session } = agent;
   let route, context;
   try {
     route = session.requestHeader?.()?.config;
     context = session.requestContext?.();
+    if (!modelRoute(route) || !sameRoute(route, context)) return 0;
+    // A switch may be pending while both the header and the window still
+    // describe the old route. Reuse the existing incremental event cursor.
+    const selected = typeof agent.model?.current === "function" ? agent.model.current() : pendingModel(session);
+    if (selected != null && !sameRoute(route, selected)) return 0;
   } catch { return 0; }
-  if (!route?.provider || !route.model || !sameRoute(route, context)) return 0;
   const window = context.contextWindow;
   const reserve = route.maxTokens;
   if (!Number.isSafeInteger(window) || window <= 0 || !Number.isSafeInteger(reserve) || reserve < 0) return 0;
@@ -3638,8 +3641,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               const committed = await this.commitSelectedSpan(agent, chunk, op, {
                 drain, turn: options.stoppingTurn, totalTokens: before, stepEndSeq: options.stepEndSeq,
                 midTurnBudget: budget,
-                turnEndMinGain: !midTurn && pass === 0 && resolved.engine === "cloud"
-                  ? turnEndGainFloor(agent.session, this.config, settings, before, state.maxTurnGrowth, tailBeyondKept) : 0,
+                turnEndMinGain: !midTurn && pass === 0 && resolved.engine === "cloud" &&
+                    tailBeyondKept >= 0 && tailBeyondKept < settings.chunkMin
+                  ? turnEndGainFloor(agent, this.config, settings, before, state.maxTurnGrowth) : 0,
               });
               if (committed === CUT_SKIPPED || !hybridSettings(this.liveConfig).localCut) break;
               if (committed === false) {
