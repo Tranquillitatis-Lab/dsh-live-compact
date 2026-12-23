@@ -2,7 +2,8 @@
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
-import { archive, validId } from "./penro-vault.js";
+import { archive } from "./penro-vault.js";
+import { validArchiveId } from "./penro-ids.js";
 import { shadowDirectory } from "./shadow.js";
 import { POLICY_PRIORS, computeBashIngressThreshold, shouldOffloadMeasuredIngress } from "./penro-policy.js";
 
@@ -79,7 +80,7 @@ export function offload(engine, exec, result, controller, settings) {
   if (
     controller.sealed(exec) ||
     !settings.ingressOffload ||
-    !validId(callId) ||
+    !validArchiveId("ingress", callId) ||
     excluded.has(name) ||
     (name === "str_replace_editor" && exec.arguments?.command !== "view") ||
     touchesVault(exec.arguments) ||

@@ -8,6 +8,8 @@
  * Open background jobs do not delay the cut; the card records that they were still running.
  */
 
+import { validArchiveId } from "./penro-ids.js";
+
 const MARK = "Spine extract.";
 const KEEP_BUDGET = 8000;
 const TEXTUAL = new Set(["text", "input_text", "output_text"]);
@@ -395,6 +397,7 @@ export function collectJobs(events) {
         command: call?.command || data.label || data.kind || "",
         toolCallId: data.toolCall?.callId || "",
         startTurn: eventTurn,
+        startSeq: event.seq,
         open: true,
       });
     }
@@ -406,8 +409,10 @@ export function collectJobs(events) {
         command: prev?.command || data.label || data.kind || "",
         toolCallId: data.toolCall?.callId || prev?.toolCallId || "",
         startTurn: prev?.startTurn ?? eventTurn,
+        startSeq: prev ? prev.startSeq : event.seq,
         open: false,
         endTurn: eventTurn,
+        endSeq: event.seq,
         status: data.status || "completed",
       });
     }
@@ -423,6 +428,7 @@ export function collectJobs(events) {
         command: call?.command || "",
         toolCallId: message.toolCallId || "",
         startTurn: eventTurn,
+        startSeq: event.seq,
         open: true,
       });
     }
@@ -431,14 +437,18 @@ export function collectJobs(events) {
     const killed = call.jobId || backgroundJobId(text);
     if (!killed || !jobs.has(killed)) continue;
     const prev = jobs.get(killed);
-    jobs.set(killed, { ...prev, open: false, endTurn: eventTurn, status: prev.status || "killed" });
+    jobs.set(killed, { ...prev, open: false, endTurn: eventTurn, endSeq: event.seq, status: prev.status || "killed" });
   }
   return [...jobs.values()];
 }
 
 export function jobCardLines(jobs, range = null) {
   const lines = [];
-  const inside = (turn) => Number.isInteger(turn) && range && turn >= range.startTurn && turn <= range.endTurn;
+  const inside = (turn, seq) => {
+    if (Number.isSafeInteger(seq) && Number.isSafeInteger(range.startSeq) && Number.isSafeInteger(range.endSeq))
+      return seq >= range.startSeq && seq <= range.endSeq;
+    return Number.isInteger(turn) && turn >= range.startTurn && turn <= range.endTurn;
+  };
   for (const job of jobs || []) {
     if (!job?.jobId) continue;
     const cmd = String(job.command || job.label || job.kind || "job").split("\n")[0].slice(0, 80);
@@ -447,7 +457,7 @@ export function jobCardLines(jobs, range = null) {
       lines.push(`后台任务 ${job.jobId} 第 ${job.startTurn ?? "?"} 轮启动 \`${cmd}\` 切时未结束，之后的文件以磁盘为准${cite}`);
       continue;
     }
-    if (range && !inside(job.startTurn) && !inside(job.endTurn)) continue;
+    if (range && !inside(job.startTurn, job.startSeq) && !inside(job.endTurn, job.endSeq)) continue;
     const status = job.status ? `（${job.status}）` : "";
     lines.push(`后台任务 ${job.jobId} 第 ${job.startTurn ?? "?"} 轮启动，第 ${job.endTurn ?? "?"} 轮结束${status}${cite}`);
   }
@@ -1192,7 +1202,7 @@ export function checkpointPointers(compactionId, messages) {
   const pointers = new Set(["[shadow:cut:" + compactionId + "]"]);
   for (const message of messages) {
     const id = message.toolCallId;
-    if (!id || !/^[A-Za-z0-9_@.-]{1,240}$/.test(id) || id.includes("..")) continue;
+    if (!validArchiveId("ingress", id)) continue;
     const pointer = "[shadow:ingress:" + id + "]";
     if (messageText(message).includes(pointer)) pointers.add(pointer);
   }
@@ -1368,10 +1378,18 @@ function knownIds(spans) {
   return new Set((spans || []).filter((span) => span.toolCallId && span.known !== false).map((span) => span.toolCallId));
 }
 
-function spanTurnRange(spans) {
-  const turns = (spans || []).map((span) => span.turn).filter((turn) => Number.isInteger(turn));
-  if (turns.length === 0) return null;
-  return { startTurn: Math.min(...turns), endTurn: Math.max(...turns) };
+function spanJobRange(spans) {
+  const turns = (spans || []).map((span) => span.turn).filter(Number.isInteger);
+  if (!turns.length) return null;
+  const range = { startTurn: Math.min(...turns), endTurn: Math.max(...turns) };
+  // A turn can contain many independent cuts. Nested jobs can start between
+  // an assistant tool call and its result, so include both ends of each pair.
+  if (spans.every((s) => Number.isSafeInteger(s.seq))) {
+    range.startSeq = Math.min(...spans.map((s) => Number.isSafeInteger(s.callSeq) && s.callSeq >= 0
+      ? Math.min(s.callSeq, s.seq) : s.seq));
+    range.endSeq = Math.max(...spans.map((s) => s.seq));
+  }
+  return range;
 }
 
 // Only project a short, plain relative target from a structured file call.
@@ -1670,7 +1688,7 @@ export function buildCard(
     : { evidence: admitEvidence(evidenceLines(claims), ids), pointers: pointerLines(claims) };
   const jobs = jobCardLines(
     extras?.jobs || [],
-    spanTurnRange(claims),
+    spanJobRange(claims),
   );
 
   const text = [
