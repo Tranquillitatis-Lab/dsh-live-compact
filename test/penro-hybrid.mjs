@@ -182,6 +182,42 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: official pressure replacem
   }
 });
 
+test("local cuts: only repeat settled jobs touching this cut, even within a turn", async () => {
+  const { buildCard, collectJobs } = await import("../plan.js");
+  const events = [
+    { seq: 1, type: "turn/start", data: { turn: 3 } },
+    { seq: 3, type: "job/registered", data: { jobId: "bash-first", toolCall: { callId: "first:ptc:1" } } },
+    { seq: 4, type: "job/settled", data: { jobId: "bash-first", status: "completed" } },
+    { seq: 5, type: "job/registered", data: { jobId: "bash-across", toolCall: { callId: "first:ptc:2" } } },
+    { seq: 6, type: "job/registered", data: { jobId: "bash-open", toolCall: { callId: "first:ptc:3" } } },
+    { seq: 12, type: "job/settled", data: { jobId: "bash-across", status: "failed" } },
+    { seq: 13, type: "job/registered", data: { jobId: "bash-second", toolCall: { callId: "second" } } },
+    { seq: 14, type: "job/settled", data: { jobId: "bash-second", status: "completed" } },
+  ];
+  const cardAt = (callSeq, seq, toolCallId, records = events) => buildCard("", "", [
+    { role: "tool", turn: 3, seq, callSeq, toolCallId, text: "finished" },
+  ], { jobs: collectJobs(records), midTurn: true }).text;
+  const firstCard = cardAt(2, 8, "first");
+  const secondCard = cardAt(11, 15, "second");
+  assert.match(firstCard, /bash-first/);
+  assert.doesNotMatch(firstCard, /bash-second/);
+  assert.doesNotMatch(secondCard, /bash-first/);
+  assert.match(secondCard, /bash-second/);
+  for (const card of [firstCard, secondCard]) {
+    assert.match(card, /bash-open/);
+    assert.match(card, /bash-across.*failed/);
+  }
+  assert.doesNotMatch(cardAt(20, 25, "third"), /bash-(first|across|second)/);
+  assert.match(cardAt(20, 25, "third", events.map(({ type, data }) => ({ type, data }))), /bash-first/);
+  const killed = collectJobs([
+    { seq: 2, type: "tool/result", data: { turn: 3, message: { toolCallId: "a", content: "started background job bash-fallback" } } },
+    { seq: 4, type: "tool/call", data: { turn: 3, callId: "b", name: "job_kill", arguments: '{"job_id":"bash-fallback"}' } },
+    { seq: 5, type: "tool/result", data: { turn: 3, message: { toolCallId: "b", content: "killed" } } },
+  ]);
+  assert.equal(killed[0].endSeq, 5);
+  assert.equal(killed[0].startSeq, 2);
+});
+
 test("hybrid: local cut references the exact archive and raw call", async (t) => {
   const x = await setup(t);
   x.begin();
