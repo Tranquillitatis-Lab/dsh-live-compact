@@ -361,6 +361,40 @@ const MID_TURN_REWRITE_LIMIT = 96000;
 const MID_TURN_PREFIX_FLOOR = 16000;
 const MID_TURN_REPEAT_GAIN = 20000;
 
+// Separate engine instances can observe the same durable session in parallel.
+// Key by session id (not engine-local state) and bound recent step claims.
+const midTurnReservations = new Map();
+const MAX_MID_TURN_RESERVATIONS = 128;
+
+function trimMidTurnReservations() {
+  while (midTurnReservations.size > MAX_MID_TURN_RESERVATIONS) {
+    const idle = [...midTurnReservations].find(([, state]) => !state.active);
+    if (!idle) return;
+    midTurnReservations.delete(idle[0]);
+  }
+}
+
+function reserveMidTurn(session, stepEndSeq) {
+  const key = session?.id || session;
+  let state = midTurnReservations.get(key);
+  if (state?.active || (state && stepEndSeq <= state.lastStepEndSeq)) return null;
+  if (!state) state = { active: false, lastStepEndSeq: -1 };
+  state.active = true;
+  state.lastStepEndSeq = stepEndSeq;
+  midTurnReservations.delete(key);
+  midTurnReservations.set(key, state);
+  trimMidTurnReservations();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (midTurnReservations.get(key) === state) {
+      state.active = false;
+      trimMidTurnReservations();
+    }
+  };
+}
+
 // A single pre-step cut is charged the full suffix after the retained prefix
 // (the same basis as flushDrainStats). Include the framed card and host overhead.
 function midTurnSkipReason(chunk, total, framed, spent) {
@@ -2877,16 +2911,22 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!(totalTokens >= URGENT_TOKENS && totalTokens >= settings.minTokens &&
           totalTokens > settings.keepRoundTokens && totalTokens < settings.bigGate) ||
         !cutOk(toolPairingBalancedAfter, session, tool.seq)) return;
-    // Back off even after an unprofitable attempt. Failed writes never spend
-    // the successful-cut budget or consume the turn-end retry counter.
-    budget.charges = charges;
-    budget.spent = spent;
-    budget.step = step;
-    state.midTurnBudget = budget;
-    budget.nextStep = step + MID_TURN_STEP_GAP;
-    state.lastMidStepSeq = end.seq;
-    const timeout = AbortSignal.timeout(this.prestepWaitTimeoutMs ?? PRESTEP_WAIT_TIMEOUT_MS);
-    await this.runDriverMaintenance(agent, AbortSignal.any([signal, timeout]), turn, end.seq);
+    const releaseMidTurn = reserveMidTurn(session, end.seq);
+    if (!releaseMidTurn) return;
+    try {
+      // Back off even after an unprofitable attempt. Failed writes never spend
+      // the successful-cut budget or consume the turn-end retry counter.
+      budget.charges = charges;
+      budget.spent = spent;
+      budget.step = step;
+      state.midTurnBudget = budget;
+      budget.nextStep = step + MID_TURN_STEP_GAP;
+      state.lastMidStepSeq = end.seq;
+      const timeout = AbortSignal.timeout(this.prestepWaitTimeoutMs ?? PRESTEP_WAIT_TIMEOUT_MS);
+      await this.runDriverMaintenance(agent, AbortSignal.any([signal, timeout]), turn, end.seq);
+    } finally {
+      releaseMidTurn();
+    }
   }
 
   async runTurnStoppingMaintenance(agent, signal, turn) {
