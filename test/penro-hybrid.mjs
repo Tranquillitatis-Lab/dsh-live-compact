@@ -649,6 +649,48 @@ test("hybrid: exact long-line pagination, SHA tampering and bounded stats", asyn
   assert.match(stats(), /^cuts 0\nsaved 0\nrewrite 0\ningress 1 /);
 });
 
+test("hybrid: ingress keeps the actual shell exit status at the preview boundary", async (t) => {
+  const { buildCard, exitCodeOf, isToolFailure, toolEvidenceLine } = await import("../plan.js");
+  const x = await setup(t);
+  x.begin();
+  const log = "ordinary output\n".repeat(2100);
+  const foreground = (exitCode) => ({ value: { kind: "foreground", exitCode } });
+  for (const [id, tool, original, result, expected] of [
+    ["legacy", "bash", log + "[exit code: 1]", {}, 1],
+    ["win", "pwsh", log + "[exit code: -1]\r\n", foreground(-1), -1],
+    ["value", "bash", log, foreground(7), 7],
+    ["zero", "pwsh", log + "[exit code: 9]", foreground(0), 0],
+    ["old-style", "shell", log + "[Command finished with exit code 3]", {}, 3],
+    ["json", "pwsh", JSON.stringify({ kind: "foreground", stdout: { text: log }, exitCode: 2 }), {}, 2],
+    ["quoted", "bash", log + "[exit code: 1]\nmore output", {}, null],
+    ["file", "read", log.repeat(3) + "[exit code: 1]", {}, null],
+    ["explicit", "bash", log, { isError: true }, null],
+    ["cancelled", "pwsh", log, { value: { kind: "foreground", exitCode: 0, timedOut: true } }, null],
+    ["background", "bash", log + "[exit code: 9]", { value: { kind: "promoted" } }, null],
+  ]) {
+    const out = await ingress(x, id, original, tool, { result });
+    assert.ok(out.content, id);
+    const text = out.content[0].text;
+    assert.ok(text.includes(`[shadow:ingress:${id}]`));
+    assert.equal(exitCodeOf(text), expected, id);
+    const failed = !!result.isError || (expected !== null && expected !== 0);
+    assert.equal(isToolFailure(text, result.isError), failed, id);
+    const span = { role: "tool", toolCallId: id, name: tool, text, turn: 1, isError: !!result.isError };
+    const evidence = toolEvidenceLine(span);
+    assert.equal(evidence.includes("失败"), failed, id);
+    if (expected === 0) assert.match(evidence, /退出 0/);
+    const card = buildCard(text, "", [span]);
+    assert.ok(card.text.includes(evidence), id);
+    if (failed) assert.ok(!card.text.includes(`完成 [${id}]`));
+    if (id === "legacy") {
+      assert.equal(text.split("[exit code: 1]").length, 2);
+      const tail = await x.context({ action: "read", target: "ingress:legacy#L2101" });
+      assert.equal(tail.lines[0].text, "[exit code: 1]");
+      assert.equal(tail.totalLines, 2101);
+    }
+  }
+});
+
 test("hybrid: dynamic tool ingress, exact read/error boundaries and request pricing", async (t) => {
   const x = await setup(t);
   x.begin();
