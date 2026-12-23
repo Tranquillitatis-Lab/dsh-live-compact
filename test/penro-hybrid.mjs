@@ -847,6 +847,75 @@ test("hybrid: exact long-line pagination, SHA tampering and bounded stats", asyn
   assert.match(stats(), /^cuts 0\nsaved 0\nrewrite 0\ningress 1 /);
 });
 
+test("hybrid: ingress keeps the actual shell exit status at the preview boundary", async (t) => {
+  const { buildCard, exitCodeOf, isToolFailure, toolEvidenceLine } = await import("../plan.js");
+  const x = await setup(t);
+  x.begin();
+  const log = "ordinary output\n".repeat(2100);
+  const foreground = (exitCode) => ({ value: { kind: "foreground", exitCode } });
+  for (const [id, tool, original, result, expected] of [
+    ["legacy", "bash", log + "[exit code: 1]", {}, 1],
+    ["win", "pwsh", log.trimEnd() + "\r\n[exit code: -1]\r\n", foreground(-1), -1],
+    ["value", "bash", log, foreground(7), 7],
+    ["zero", "pwsh", log + "[exit code: 9]", foreground(0), 0],
+    ["old-style", "shell", log + "[Command finished with exit code 3]", {}, 3],
+    ["json", "pwsh", JSON.stringify({ kind: "foreground", stdout: { text: log }, exitCode: 2 }), {}, 2],
+    ["quoted", "bash", log + "[exit code: 1]\nmore output", {}, null],
+    ["file", "read", log.repeat(3) + "[exit code: 1]", {}, null],
+    ["explicit", "bash", log, { isError: true }, null],
+    ["cancelled", "pwsh", log, { value: { kind: "foreground", exitCode: 0, timedOut: true } }, null],
+    ["background", "bash", log + "[exit code: 9]", { value: { kind: "promoted" } }, null],
+  ]) {
+    const saved = x.controller()?.state.ingressSavedTokens ?? 0;
+    const out = await ingress(x, id, original, tool, { result });
+    assert.ok(out.content, id);
+    const text = out.content[0].text;
+    const c = x.controller();
+    assert.equal(c.state.ingressSavedTokens - saved, c.estimate(original) - c.estimate(text), id);
+    assert.ok(text.includes(`[shadow:ingress:${id}]`));
+    if (expected !== null) assert.ok(text.endsWith(`\n[exit code: ${expected}]`), id);
+    if (id === "win") {
+      assert.equal(text.split("[exit code: -1]").length, 2);
+      assert.ok(!text.includes("\r\n[shadow:"));
+    }
+    assert.equal(exitCodeOf(text), expected, id);
+    const failed = !!result.isError || (expected !== null && expected !== 0);
+    assert.equal(isToolFailure(text, result.isError), failed, id);
+    const span = { role: "tool", toolCallId: id, name: tool, text, turn: 1, isError: !!result.isError };
+    const evidence = toolEvidenceLine(span);
+    assert.equal(evidence.includes("失败"), failed, id);
+    if (expected === 0) assert.match(evidence, /退出 0/);
+    const card = buildCard(text, "", [span]);
+    assert.ok(card.text.includes(evidence), id);
+    if (failed) assert.ok(!card.text.includes(`完成 [${id}]`));
+    if (id === "legacy") {
+      assert.equal(text.split("[exit code: 1]").length, 2);
+      const tail = await x.context({ action: "read", target: "ingress:legacy#L2101" });
+      assert.equal(tail.lines[0].text, "[exit code: 1]");
+      assert.equal(tail.totalLines, 2101);
+    }
+  }
+});
+
+test("hybrid: a promoted shell still has a terminal receipt after ingress without job events", async (t) => {
+  const { collectJobs, toolEvidenceLine } = await import("../plan.js");
+  const x = await setup(t);
+  x.begin();
+  const marker = "[still running after 500ms; moved to background job pwsh-2]";
+  const receipt = marker + "\r\n[hint: description omitted; include a short summary next time]";
+  const original = "working\r\n".repeat(5000) + receipt + "\r\n";
+  const out = await ingress(x, "promote", original, "pwsh", { result: { value: { kind: "promoted" } } });
+  const text = out.content[0].text;
+  assert.ok(text.endsWith(receipt));
+  assert.equal(text.split(marker).length, 2);
+  const jobs = collectJobs([
+    { type: "tool/call", data: { name: "pwsh", callId: "promote" } },
+    { type: "tool/result", data: { message: { toolCallId: "promote", content: out.content } } },
+  ]);
+  assert.deepEqual(jobs.map(j => [j.jobId, j.open]), [["pwsh-2", true]]);
+  assert.equal(toolEvidenceLine({ name: "pwsh", text, toolCallId: "promote" }), "");
+});
+
 test("hybrid: dynamic tool ingress, exact read/error boundaries and request pricing", async (t) => {
   const x = await setup(t);
   x.begin();
@@ -886,6 +955,84 @@ test("hybrid: dynamic tool ingress, exact read/error boundaries and request pric
   assert.equal((await ingress(x, "override", medium)).content, undefined);
   x.engine.liveConfig = { ingressMinTokens: 100000 };
   assert.ok((await ingress(x, "longer", "x".repeat(200001))).content);
+});
+
+test("job evidence: examples cannot start jobs or hide completed tool evidence", async () => {
+  const { backgroundJobId, buildCard, collectJobs, jobCardLines, toolEvidenceLine } = await import("../plan.js");
+  const started = "started background job bash-9";
+  const promoted = "[still running after 1000ms; moved to background job pwsh-91]";
+  const hint = "[hint: description omitted; include a short summary next time]";
+  const pair = (name, text, isError = false) => [
+    { type: "tool/call", data: { callId: "id", name, turn: 3, arguments: "{}" } },
+    { type: "tool/result", data: { message: { role: "tool", toolCallId: "id", content: [block(text)], isError } } },
+  ];
+  for (const [name, text, isError = false] of [
+    ["run_code", `Example from unit test: "${started}"`],
+    ["bash", `notes:\n${started}\nmore notes`],
+    ["pwsh", `Example: ${promoted}`],
+    ["bash", `${promoted}\n[exit code: 1]`],
+    ["bash", `${started} (example)`],
+    ["read", started],
+    ["grep", promoted],
+    ["bash", started, true],
+  ]) {
+    const records = collectJobs(pair(name, text, isError));
+    assert.deepEqual(records, [], text);
+    assert.deepEqual(jobCardLines(records, { startTurn: 4, endTurn: 4 }), []);
+    const span = { role: "tool", name, text, isError, turn: 3, toolCallId: "id" };
+    const evidence = toolEvidenceLine(span);
+    assert.ok(evidence.includes("[id]"));
+    assert.ok(buildCard(text, "", [span], { jobs: records }).text.includes(evidence));
+  }
+  assert.equal(backgroundJobId(`Example from unit test: "${started}"`), "");
+  assert.equal(backgroundJobId(started + "\n"), "bash-9");
+  assert.equal(backgroundJobId(promoted), "pwsh-91");
+  for (const [name, text, id] of [
+    ["bash", started, "bash-9"],
+    ["terminal_send", started, "bash-9"],
+    ["pwsh", `${started}\r\n${hint}\r\n`, "bash-9"],
+    ["pwsh", `partial output\n${promoted}\n${hint}`, "pwsh-91"],
+  ]) {
+    const jobs = collectJobs(pair(name, text));
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].jobId, id);
+    assert.equal(jobs[0].open, true);
+    assert.equal(toolEvidenceLine({ name, text, toolCallId: "id" }), "");
+  }
+  const registered = { type: "job/registered", data: { jobId: "real", toolCall: { callId: "id" }, turn: 3 } };
+  const settled = { type: "job/settled", data: { ...registered.data, turn: 4, status: "failed" } };
+  // Old logs may contain a start result and a settlement but no registration.
+  const legacy = collectJobs([...pair("bash", started), { ...settled, data: { ...settled.data, jobId: "bash-9" } }]);
+  assert.deepEqual(legacy.map((j) => [j.startTurn, j.endTurn, j.status]), [[3, 4, "failed"]]);
+  for (const input of [[registered, ...pair("bash", started), settled], [...pair("bash", started), registered, settled]]) {
+    const jobs = collectJobs(input);
+    assert.deepEqual(jobs.map((j) => [j.jobId, j.open, j.status]), [["real", false, "failed"]]);
+  }
+  const reused = collectJobs([...pair("read", started), ...pair("shell", promoted), ...pair("grep", started)]);
+  assert.deepEqual(reused.map(j => j.jobId), ["pwsh-91"]);
+  assert.match(toolEvidenceLine({ name: "bash", text: started, backgroundStart: true, isError: true, toolCallId: "id" }), /失败/);
+});
+
+test("job evidence: late registration and settlement-only logs preserve the cut containing the start", async () => {
+  const { buildCard, collectJobs } = await import("../plan.js");
+  const data = { turn: 3, jobId: "bash-9", toolCall: { callId: "id" }, label: "build" };
+  const text = "started background job bash-9";
+  const registered = { seq: 5, type: "job/registered", data };
+  const settled = { seq: 8, type: "job/settled", data: { ...data, status: "failed" } };
+  for (const lifecycle of [[registered, settled], [settled]]) {
+    const jobs = collectJobs([
+      { seq: 1, type: "tool/call", data: { turn: 3, name: "bash", callId: "id" } },
+      { seq: 2, type: "tool/result", data: { message: { toolCallId: "id", content: text } } },
+      ...lifecycle,
+    ]);
+    assert.deepEqual(jobs.map(j => [j.jobId, j.startSeq, j.endSeq, j.status]), [["bash-9", 2, 8, "failed"]]);
+    const card = (seq) => buildCard("", "", [
+      { role: "tool", name: "bash", turn: 3, callSeq: seq - 1, seq, toolCallId: "id", text: seq === 2 ? text : "ok" },
+    ], { jobs, midTurn: true }).text;
+    assert.match(card(2), /后台任务 bash-9.*failed/);
+    assert.match(card(8), /后台任务 bash-9.*failed/);
+    assert.doesNotMatch(card(12), /后台任务 bash-9/);
+  }
 });
 
 test("hybrid: turn expiration, per-step path reuse, and vault isolation", async (t) => {

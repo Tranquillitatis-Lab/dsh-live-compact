@@ -345,9 +345,21 @@ export function callJobId(raw) {
   return String(args.job_id || args.jobId || "");
 }
 
-export function backgroundJobId(text) {
-  const match = String(text || "").match(/(?:started|moved to) background job ([A-Za-z0-9_.:-]+)/);
-  return match ? match[1] : "";
+// Compatibility fallback for old sessions without job events. Match DSH’s
+// complete start response or terminal promotion marker, not arbitrary prose.
+const jobTools = new Set(["bash", "pwsh", "shell", "terminal_send"]);
+export function backgroundJobReceipt(text, name) {
+  if (name && !jobTools.has(name)) return;
+  const output = String(text || "").trimEnd();
+  const raw = output.replace(/\r?\n\[hint: description omitted; include a short summary next time\]$/, "");
+  const direct = /^started background job ([A-Za-z0-9_.:-]+)$/.exec(raw);
+  if (direct) return { id: direct[1], marker: output };
+  const promoted = /(?:^|\n)\[still running after \d+ms; moved to background job ([A-Za-z0-9_.:-]+)\]$/.exec(raw);
+  if (promoted) return { id: promoted[1], marker: output.slice(promoted.index).trimStart() };
+}
+
+export function backgroundJobId(text, name) {
+  return backgroundJobReceipt(text, name)?.id ?? "";
 }
 
 export function readResultLabel(name, filePath, turn) {
@@ -365,27 +377,41 @@ function describedCall(name, raw, turn) {
   };
 }
 
+function indexEventCalls(calls, event, replace) {
+  const data = event?.data || {};
+  if (event?.type === "tool/call" && data.callId && (replace || !calls.has(data.callId))) {
+    calls.set(data.callId, describedCall(data.name, data.arguments, data.turn));
+  }
+  if (event?.type !== "assistant/message") return;
+  for (const block of data.message?.content || []) {
+    if (block?.type !== "tool-call" || !block.id || (!replace && calls.has(block.id))) continue;
+    calls.set(block.id, describedCall(block.name, block.arguments, data.turn));
+  }
+}
+
 export function indexToolCalls(events) {
   const calls = new Map();
-  for (const event of events || []) {
-    const data = event?.data || {};
-    if (event?.type === "tool/call" && data.callId && !calls.has(data.callId)) {
-      calls.set(data.callId, describedCall(data.name, data.arguments, data.turn));
-    }
-    if (event?.type !== "assistant/message") continue;
-    for (const block of data.message?.content || []) {
-      if (block?.type !== "tool-call" || !block.id || calls.has(block.id)) continue;
-      calls.set(block.id, describedCall(block.name, block.arguments, data.turn));
-    }
-  }
+  for (const event of events || []) indexEventCalls(calls, event, false);
   return calls;
 }
 
 export function collectJobs(events) {
-  const calls = indexToolCalls(events);
+  const calls = new Map();
   const jobs = new Map();
+  // Prefer real lifecycle events regardless of delivery order. A settlement
+  // alone can still use a matching legacy start to recover its original turn.
+  const registered = new Map(), recordedCalls = new Map();
+  for (const event of events || []) {
+    if (event?.type !== "job/registered" && event?.type !== "job/settled") continue;
+    const data = event.data;
+    if (!data?.jobId) continue;
+    if (event.type === "job/registered") registered.set(data.jobId, data);
+    if (data.toolCall?.callId) recordedCalls.set(data.toolCall.callId, data.jobId);
+  }
   let turn = 0;
   for (const event of events || []) {
+    // Match the latest preceding call when a legacy session reuses an ID.
+    indexEventCalls(calls, event, true);
     const data = event?.data || {};
     if (Number.isInteger(data.turn)) turn = data.turn;
     const eventTurn = turn;
@@ -420,12 +446,18 @@ export function collectJobs(events) {
     const message = data.message || {};
     const call = calls.get(message.toolCallId);
     const text = messageText(message);
-    const started = backgroundJobId(text);
-    if (started && !jobs.has(started)) {
+    const failed = message.isError || data.isError || data.error;
+    const expected = recordedCalls.get(message.toolCallId);
+    const started = !failed && backgroundJobId(text, call?.name);
+    const registration = registered.get(started);
+    // A matching receipt can precede registration. Keep its in-cut sequence
+    // while taking the label and identity from the recorded lifecycle.
+    if (started && !jobs.has(started) && (!expected || expected === started) &&
+        (!registration || (message.toolCallId && registration.toolCall?.callId === message.toolCallId))) {
       jobs.set(started, {
         jobId: started,
-        label: call?.command || "",
-        command: call?.command || "",
+        label: registration?.label || call?.command || "",
+        command: call?.command || registration?.label || registration?.kind || "",
         toolCallId: message.toolCallId || "",
         startTurn: eventTurn,
         startSeq: event.seq,
@@ -433,9 +465,9 @@ export function collectJobs(events) {
       });
     }
     const killer = call?.name === "job_kill" || call?.name === "KillShell";
-    if (!killer || message.isError || data.isError || data.error || isToolFailure(text, false)) continue;
+    if (!killer || failed || isToolFailure(text, false)) continue;
     const killed = call.jobId || backgroundJobId(text);
-    if (!killed || !jobs.has(killed)) continue;
+    if (!killed || !jobs.get(killed)?.open) continue;
     const prev = jobs.get(killed);
     jobs.set(killed, { ...prev, open: false, endTurn: eventTurn, endSeq: event.seq, status: prev.status || "killed" });
   }
@@ -475,7 +507,7 @@ export function toolEvidenceLine(span) {
 
 function formatToolEvidence(span, location = "") {
   if (!span?.toolCallId || span.known === false) return "";
-  if (span.backgroundStart || backgroundJobId(span.text)) return "";
+  if (!span.isError && (span.backgroundStart ?? backgroundJobId(span.text, span.name))) return "";
   const cmd = String(span.command || span.name || "tool").split("\n")[0].trim().slice(0, 80) || "tool";
   const turn = span.turn ?? "?";
   const failed = Boolean(span.isError) || isToolFailure(span.text, false);
