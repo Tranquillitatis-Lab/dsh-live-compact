@@ -12,7 +12,7 @@ import {
   resolvePriceRates,
   resolvePricingCliff,
   inventoryContext,
-  validateDeletionBoundary,
+  deletionBoundaryError,
 } from "./penro-policy.js";
 
 const cue = (s) => s.replace(/\s+/g, " ").replace(/[<>]/g, "").trim().slice(0, 95);
@@ -359,6 +359,7 @@ export class PenroSessionController {
       ptcOnly(this.engine, agent)
         ? "Call run_code alone with only await tools.live_compact_context({action:'fold',changes:[{start_id,end_id,text}]}). Use tools.live_compact_context({action:'find',queries:[...]}) to inspect groups."
         : "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
+      "r=work; x=summary. Select one contiguous block per kind in listed order, not numeric ID order. Keep separate ranges separate.",
       this.tier.fidelityContract ? fidelityContract : "Preserve constraints, decisions, evidence, failures and next actions.",
     ].filter(Boolean).join("\n");
     const render = (map) => "<live_compact_notice>Completed ranges: " + map + ".\n" + guidance + "</live_compact_notice>";
@@ -580,8 +581,8 @@ async function commit(controller, groups, changes, exec, outer) {
     };
     return { target, dir, message, price, observation, verify, summaryTextTokens: estimate(text.trim()) };
   });
-  if (!validateDeletionBoundary(grant.decision, [...used]))
-    throw Error("Protected or non-contiguous fold boundary");
+  const boundaryError = deletionBoundaryError(grant.decision, [...used]);
+  if (boundaryError) throw Error(boundaryError);
   for (const plan of plans) {
     exec.signal?.throwIfAborted();
     archive(engine, agent, plan.target, plan.dir.transcript, plan.dir.metadata);

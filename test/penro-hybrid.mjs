@@ -430,6 +430,31 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: branded transient notice, 
   if (x.engine.answeredRoute != null) await (await persist(x)).reopen();
 });
 
+test("hybrid: fold guidance explains independent work and summary order (#116)", async (t) => {
+  const x = await setup(t);
+  for (let i = 0; i < 3; i++) {
+    x.begin("task " + i);
+    x.round("task" + i);
+    x.end();
+  }
+  x.begin("next");
+  const notice = x.notice({ contextWindow: 3000 }).messages.at(-1).content[0].text;
+  const ids = [...x.controller().grant.spans.keys()];
+  assert.equal(ids.length, 3);
+  assert.match(notice, /r=work.*x=summary/);
+  assert.match(notice, /contiguous.*per (kind|type)/);
+  assert.match(notice, /not (by )?(numeric|numerical)/);
+  const outer = outerCall(x);
+  const go = (items) => x.context({ action: "fold", changes: items.map((id) => ({
+    start_id: id, text: "Complete " + id,
+  })) }, outer.exec);
+  const before = x.session.seq;
+  await assert.rejects(go([ids[2], ids[0]]), (e) => /non-contiguous fold boundary.*work/.test(e.message) && e.message.includes(ids[1]));
+  assert.equal(x.session.seq, before);
+  assert.equal((await go(ids.slice(0, 2))).folded.length, 2);
+  outer.finish();
+});
+
 test("hybrid: active service, stand-down, disabled settings and teardown", async (t) => {
   const x = await setup(t);
   x.begin();
