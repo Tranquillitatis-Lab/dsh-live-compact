@@ -30,15 +30,20 @@ function declaredKind(definition, args) {
   if (view.kind != null && view.kind !== "other") return view.kind === "read";
 }
 
+function ingressHint(meta) {
+  const hint = meta?.liveCompact?.ingress;
+  return hint === undefined ? undefined : hint === "read";
+}
+
 function operation(exec, result) {
   // Only the host-captured definition and its presentation metadata count.
   // Never infer read intent from the tool name pattern, raw value or arguments.
   try {
-    const hint = result.meta?.liveCompact?.ingress;
-    if (hint !== undefined && hint !== "read") return false;
+    const hint = ingressHint(result.meta);
+    if (hint === false) return false;
     const kind = exec.definition ? declaredKind(exec.definition, exec.arguments) : captured.get(exec.token);
     if (kind !== undefined) return kind;
-    if (hint === "read") return true;
+    if (hint === true) return true;
   } catch {
     return false;
   }
@@ -67,8 +72,34 @@ export function readIngress(exec, result, dispatches) {
   if (!dispatches.length) return false;
   // Even a child missing from the log must not hide a command in a batch.
   if (calls) for (const call of calls.values()) if (!call.read) return false;
-  return dispatches.every(({ data }) => {
-    const call = calls?.get(data.subCallId);
-    return call ? call.name === data.name && call.read : legacyReaders.has(data.name);
-  });
+  // A start and its outcome describe one child. Only a settled event can
+  // carry projected metadata. A known non-read always vetoes the whole batch.
+  const children = new Map();
+  for (const { type, data } of dispatches) {
+    const { name, subCallId: id } = data;
+    const hint = type === "tool/ptc-dispatch" ? ingressHint(data.meta) : undefined;
+    if (hint === false) return false;
+    if (typeof id !== "string" || !id) {
+      if (!legacyReaders.has(name)) return false;
+      continue;
+    }
+    let child = children.get(id);
+    if (!child) {
+      const live = calls?.get(id);
+      if (live && live.name !== name) return false;
+      child = { name, read: live?.read ?? legacyReaders.has(name) };
+      children.set(id, child);
+    }
+    if (child.name !== name) return false;
+    if (type === "tool/ptc-dispatch-start") {
+      if (child.started || child.settled) return false;
+      child.started = true;
+    } else if (type === "tool/ptc-dispatch") {
+      if (child.settled) return false;
+      child.settled = true;
+      if (hint === true) child.read = true;
+    }
+  }
+  for (const child of children.values()) if (!child.read) return false;
+  return true;
 }
