@@ -14,12 +14,29 @@ export function registerReplayBoundary(agent, { provider, model }, confirm) {
   };
 }
 
+// An explicit host registration always takes precedence over observation.
+// Starting another dispatch makes late completions from the prior one inert.
+export function bindObservedRequest(agent, options, confirm) {
+  const previous = bindings.get(agent);
+  if (previous && !previous.observed) return;
+  bindings.delete(agent);
+  if (!confirm) return;
+  const binding = { session: new WeakRef(agent.session), provider: options.provider, model: options.model,
+    observed: true, confirm };
+  bindings.set(agent, binding);
+  return () => bindings.get(agent) === binding;
+}
+
+function noContinuation(route) {
+  return (route?.store == null || route.store === false) && route?.previous_response_id == null &&
+    route?.previousResponseId == null && route?.conversation == null && route?.conversationId == null &&
+    route?.conversation_id == null;
+}
+
 function matches(binding, route) {
   const api = route?.api ?? route?.adapter?.id ?? route?.adapter ?? route?.apiType;
   return route?.provider === binding.provider && route.model === binding.model &&
-    (api == null || responses.has(api)) && (route.store == null || route.store === false) &&
-    route.previous_response_id == null && route.previousResponseId == null &&
-    route.conversation == null && route.conversationId == null && route.conversation_id == null;
+    (api == null || responses.has(api)) && noContinuation(route);
 }
 
 const only = (value, fields) => Object.keys(value).every(key => fields.includes(key));
@@ -58,7 +75,7 @@ function validate(binding, agent, options, operation, { engine, active, automati
     const selected = selection();
     return active() && agent.session === session && binding.session.deref() === session &&
       matches(binding, session.requestHeader()?.config) && matches(binding, session.requestContext()) &&
-      matches(binding, agent.options) && (selected == null || matches(binding, selected));
+      matches(binding, selected ?? agent.options) && noContinuation(agent.options);
   };
   if (!currentRoute() || !Number.isSafeInteger(generation) || !Number.isSafeInteger(seq) || !Array.isArray(nodes)) return null;
   if (options) {

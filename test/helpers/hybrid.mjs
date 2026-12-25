@@ -16,7 +16,7 @@ import assert from "node:assert/strict";
 import Engine from "../../index.js";
 import { validateV4 } from "../../repair-v4.js";
 
-export async function setup(t, config = {}, restored, shadow, toolConfig) {
+export async function setup(t, config = {}, restored, shadow, toolConfig, installLlm) {
   const root = fs.mkdtempSync(join(tmpdir(), "hybrid-"));
   const ctx = new Context();
   t.after(async () => {
@@ -48,9 +48,14 @@ export async function setup(t, config = {}, restored, shadow, toolConfig) {
   const meter = new TokenMeter(ctx);
   await meter[Service.init]?.();
   let describeTools;
+  const contexts = new Map();
   ctx.provide("systemPrompt", {
     tools(describe) { describeTools = describe; },
     section() {},
+    context(entry) {
+      contexts.set(entry.name, entry);
+      return () => contexts.delete(entry.name);
+    },
     getSectionOrder() {
       return 1;
     },
@@ -66,7 +71,7 @@ export async function setup(t, config = {}, restored, shadow, toolConfig) {
       remove();
     };
   };
-  const llm = {
+  const llm = installLlm ? await installLlm(ctx) : {
     imageRequestPricing() {
       return undefined;
     },
@@ -76,11 +81,11 @@ export async function setup(t, config = {}, restored, shadow, toolConfig) {
     stream(o) {
       return this.streamWithRegistration(o);
     },
-    streamWithRegistration(o) {
-      return ctx.waterfall("llm/stream", o, () => o);
+    streamWithRegistration(o, prepared) {
+      return ctx.waterfall("llm/stream", o, () => prepared ? prepared.dispatch(o) : o);
     },
   };
-  ctx.provide("llm", llm);
+  if (!installLlm) ctx.provide("llm", llm);
   ctx.provide("toolResultPruner", { pruneSession() {} });
   await new Promise((resolve) => setImmediate(resolve));
   const scope = ctx.isolate("compaction");
@@ -156,6 +161,7 @@ export async function setup(t, config = {}, restored, shadow, toolConfig) {
     append,
     context,
     notice,
+    contexts,
     modelTools: () => describeTools({ scope: agent }).schemas,
     tools,
     llm,

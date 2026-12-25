@@ -12,6 +12,16 @@ function protectedMessage(message) {
   });
 }
 
+// pi-ai stores signed Responses blocks outside the visible reasoning text.
+// Protect them even before this process has observed the first replay.
+export function signedResponses(message) {
+  const source = message?.source, replay = source?.replayState, r = replay?.response;
+  return message?.role === "assistant" && source?.kind === "model" && r?.kind === "pi-ai" && r.version === 2 &&
+    r.api === "openai-responses" && r.provider === source.provider && r.model === source.model &&
+    Array.isArray(replay.blocks) && replay.blocks.length === message.content?.length &&
+    replay.blocks.some((b, i) => b?.type === "reasoning" && message.content[i]?.type === b.type && present(b.thinkingSignature));
+}
+
 const surfaceChecks = new WeakMap();
 function protectedSurface(session) {
   const surface = session.surface;
@@ -24,7 +34,7 @@ function protectedSurface(session) {
   let found = false;
   for (let i = continuing ? cached.count : 0; i < nodes.length; i++) {
     const event = session.eventAt(nodes[i]);
-    if (event?.type === "assistant/message" && protectedMessage(event.data.message)) {
+    if (event?.type === "assistant/message" && (protectedMessage(event.data.message) || signedResponses(event.data.message))) {
       found = true;
       break;
     }

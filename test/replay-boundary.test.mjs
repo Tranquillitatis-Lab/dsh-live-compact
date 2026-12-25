@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAssistantMessage } from "@deepseek-ai/dsh-llm";
+import { createAssistantMessage, createUserMessage, markAgentLoopRequest } from "@deepseek-ai/dsh-llm";
 import * as compact from "dsh-live-compact/engine";
 import { outerCall, setup } from "./helpers/hybrid.mjs";
 
@@ -331,3 +331,183 @@ for (const mode of ["batch", "correction", "override"]) {
     outer.finish();
   });
 }
+
+// Exercise the real dispatch wrapper. The adapter fixture models only the two
+// public pi-ai callbacks and the finish envelope, never a hand-made grant.
+async function dispatch(x, overrides = {}) {
+  const responseId = "resp_" + x.session.seq;
+  const messages = x.session.deriveMessages();
+  const request = Object.freeze(markAgentLoopRequest({ ...route, messages, sessionId: x.session.id, contextWindow: 40000 }));
+  const state = source([{ type: "tool-call" }]).replayState;
+  Object.assign(state.response, { responseId, stopReason: "toolUse" });
+  const payload = { model: route.model, stream: true, store: false, input: [
+    { role: "user", content: "original request" }, { type: "reasoning", encrypted_content: "fixture" },
+    ...messages.filter(m => m.source?.kind === "runtime-context").map(m => ({ role: "user", content: m.content[0].text })),
+  ], ...overrides.payload };
+  const response = { id: responseId, input_transformations: [], status: "completed", output: [], ...overrides.response };
+  const events = [];
+  const models = overrides.models ?? {
+    async *streamSimple(model, context, options) {
+      const before = structuredClone(payload);
+      assert.equal(options.onPayload?.(payload, model), undefined);
+      assert.deepEqual(payload, before);
+      options.onProviderStreamEvent?.({ type: "response.completed", response }, model);
+      overrides.beforeFinish?.();
+      yield { type: "finish", replayState: state, reason: { kind: "tool-calls" } };
+    },
+  };
+  const original = models.streamSimple;
+  const prepared = {
+    config: route, registration: { provider: { id: route.provider }, adapter: { snapshot: { models } } },
+    async *dispatch(options) {
+      assert.equal(options, request, "do not append a transient reminder");
+      yield* models.streamSimple({ provider: route.provider, id: route.model, api: "openai-responses" },
+        { payload, response, state }, {});
+    },
+  };
+  for await (const chunk of x.llm.streamWithRegistration(request, prepared)) events.push(chunk);
+  if (!overrides.models) assert.equal(models.streamSimple, original);
+  assert.deepEqual(events.map(chunk => chunk.type), ["finish"]);
+  x.agent.options.replayState = state;
+}
+
+test("automatic Responses receipt: no registration, L2, durable L3, next request and archive reads", async t => {
+  const x = await fixture(t);
+  const audit = [];
+  const record = x.engine.recordDecision.bind(x.engine);
+  x.engine.recordDecision = (state, item) => {
+    if (item.phase === "responses-replay") audit.push(item);
+    return record(state, item);
+  };
+  for (let i = 0; i < 15; i++) x.round("auto" + i, "healthy log\n".repeat(1500));
+  await dispatch(x);
+  x.round("passed", "ok");
+  x.end();
+  x.capture();
+  assert.equal(await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true }), true);
+  const cut = x.session.snapshotEvents().find(e => e.data?.source?.kind === "spine-checkpoint");
+  assert.ok(cut.surfaceOp.startSeq > x.opaque.seq);
+  x.begin("continue");
+  await dispatch(x);
+  x.round("after-cut", "ok");
+  const prompt = x.contexts.get("live-compact-replay");
+  const text = prompt.text({ session: x.session, scope: x.agent });
+  assert.match(text, /live_compact_notice/);
+  assert.equal(x.controller().grant, null);
+  const reminder = createUserMessage({ source: { kind: "runtime-context", form: "snapshot",
+    sections: [{ name: prompt.name, text }] }, content: [{ type: "text", text }] });
+  const visible = x.append("user/message", reminder, { surfaceOp: "append" });
+  await dispatch(x);
+  const [start_id] = x.controller().grant.decision.authorizedWorkIds;
+  const outer = outerCall(x);
+  const result = await x.context({ action: "fold", changes: [{ start_id, text: "Test finished." }] }, outer.exec);
+  outer.finish();
+  await dispatch(x);
+  assert.deepEqual(audit, [
+    { phase: "responses-replay", after: "cut", result: "accepted" },
+    { phase: "responses-replay", after: "fold", result: "accepted" },
+  ]);
+  assert.ok(x.session.surface.nodes.includes(visible.seq));
+  assert.ok(x.session.surface.nodes.includes(x.opaque.seq));
+  for (const target of ["cut:" + cut.data.source.compactionId, result.folded[0]]) {
+    assert.ok((await x.context({ action: "read", target })).totalLines > 1);
+  }
+});
+
+test("no automatic edits after missing or negative upstream evidence or a changed encrypted prefix", async t => {
+  const x = await fixture(t);
+  const scope = () => x.engine.historyEditScope(x.agent, undefined, "cut");
+  let i = 0;
+  for (const override of [
+    { response: { input_transformations: undefined } },
+    { response: { input_transformations: [{ type: "reasoning", action: "removed", reason: "prefix_mismatch" }] } },
+    { response: { output: [{ type: "reasoning" }] } },
+    { response: { id: "another" } }, { payload: { previous_response_id: "server-side" } },
+    { payload: { input: [] } }, { payload: { store: true } },
+  ]) {
+    await dispatch(x, override);
+    x.round("rejected" + i++, "ok");
+    assert.equal(scope(), null);
+  }
+  await dispatch(x);
+  x.round("allowed", "ok");
+  assert.ok(scope()?.first);
+  await dispatch(x, { payload: { instructions: "changed" } });
+  x.round("changed", "ok");
+  assert.equal(scope(), null);
+});
+
+test("a removal after the cut is reported without replay data and revokes subsequent edits", async t => {
+  const x = await fixture(t);
+  for (let i = 0; i < 15; i++) x.round("auto" + i, "healthy log\n".repeat(1500));
+  await dispatch(x);
+  x.round("ready", "complete");
+  x.end();
+  x.capture();
+  assert.equal(await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true }), true);
+  const audit = [];
+  x.engine.recordDecision = (state, record) => {
+    if (record.phase === "responses-replay") audit.push(record);
+    return true;
+  };
+  x.begin("check the next request");
+  await dispatch(x, { response: { input_transformations: [
+    { type: "reasoning", action: "removed", reason: "prefix_mismatch" },
+  ] } });
+  x.round("denied", "stop");
+  assert.deepEqual(audit, [{ phase: "responses-replay", after: "cut", result: "prefix_mismatch" }]);
+  assert.equal(x.engine.historyEditScope(x.agent, undefined, "cut"), null);
+  assert.equal(x.controller().grant, null);
+});
+
+test("simultaneous requests on one model collection cannot exchange replay evidence", async t => {
+  const a = await fixture(t);
+  const b = await fixture(t);
+  let started = 0;
+  const both = Promise.withResolvers();
+  const models = {
+    async *streamSimple(model, { payload, response, state }, options) {
+      if (++started === 2) both.resolve();
+      await both.promise;
+      options.onPayload?.(payload, model);
+      options.onProviderStreamEvent?.({ type: "response.completed", response }, model);
+      yield { type: "finish", replayState: state, reason: { kind: "tool-calls" } };
+    },
+  };
+  const original = models.streamSimple;
+  await Promise.all([dispatch(a, { models }), dispatch(b, { models, response: { input_transformations: undefined } })]);
+  assert.equal(models.streamSimple, original);
+  a.round("yes", "done");
+  b.round("no", "done");
+  assert.ok(a.engine.historyEditScope(a.agent, undefined, "cut")?.first);
+  assert.equal(b.engine.historyEditScope(b.agent, undefined, "cut"), null);
+});
+
+test("an unobservable adapter and an unadmitted notice remain protected", async t => {
+  const x = await fixture(t);
+  const models = Object.freeze({
+    async *streamSimple(model, { state }, options) {
+      assert.equal(options.onPayload, undefined);
+      yield { type: "finish", replayState: state, reason: { kind: "tool-calls" } };
+    },
+  });
+  await dispatch(x, { models });
+  x.round("unobserved", "done");
+  assert.equal(x.engine.historyEditScope(x.agent, undefined, "cut"), null);
+  for (let i = 0; i < 15; i++) x.round("log" + i, "healthy log\n".repeat(1500));
+  await dispatch(x);
+  x.round("ready", "done");
+  const p = x.contexts.get("live-compact-replay");
+  assert.match(p.text({ session: x.session }), /live_compact_notice/);
+  await dispatch(x);
+  assert.equal(x.controller().grant, null);
+});
+
+test("a changed request series during streaming invalidates its late receipt", async t => {
+  const x = await fixture(t);
+  await dispatch(x, { beforeFinish() {
+    x.append("request/header", { header: { config: { ...route } }, reason: "series" });
+  } });
+  x.round("late", "done");
+  assert.equal(x.engine.historyEditScope(x.agent, undefined, "cut"), null);
+});
