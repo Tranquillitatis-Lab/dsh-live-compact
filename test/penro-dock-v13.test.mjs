@@ -401,10 +401,12 @@ test("Chinese dock labels keep the reading inline and send the original preset i
     "原生压缩", "压缩策略", "自动调节", "高级设置", "复用间隔", "预计回读概率", "暂停压缩"]) assert.ok(textOf(panel).includes(key), key);
   const details = all(panel, n => n.type === "details")[0];
   assert.ok(!details.props.open);
-  const disable = button(details, "本会话禁用");
+  const disable = button(details, "禁用本会话动态压缩");
   assert.ok(disable);
   assert.equal(all(details, n => n.props.id === disable.props["aria-describedby"]).length, 1);
   assert.equal(button(panel, "禁用本会话"), undefined);
+  const actions = all(panel, n => n.props.className === "lc-actions")[0];
+  assert.equal(textOf(actions), "暂停压缩");
   assert.equal(button(details, "暂停压缩"), undefined);
   assert.doesNotMatch(textOf(panel), /offload_q|Freeze|paper-v1|latest|experimental/);
   const bars = all(panel, (n) => n.props.className === "lc-track");
@@ -587,15 +589,15 @@ test("#161 per-session enable and disable in the panel leave freeze independent"
   const panel = await openPanel(client);
   const details = all(panel, n => n.type === "details")[0];
   assert.ok(!details.props.open);
-  assert.equal(button(all(panel, n => n.props.className === "lc-actions")[0], "Disable for session"), undefined);
-  const disable = button(details, "Disable for session");
+  assert.equal(button(all(panel, n => n.props.className === "lc-actions")[0], "Disable dynamic compaction for this session"), undefined);
+  const disable = button(details, "Disable dynamic compaction for this session");
   assert.ok(disable);
   disable.props.onClick();
   assert.deepEqual(JSON.parse(client.requests[1].options.body), { sessionId: "session-a", action: "disable" });
   client.respond(1, snapshot("session-a", { enabled: false }));
   await client.flush();
   assert.ok(button(client.tree(), "Freeze"));
-  assert.equal(button(client.tree(), "Disable for session"), undefined);
+  assert.equal(button(client.tree(), "Disable dynamic compaction for this session"), undefined);
   const actions = all(client.tree(), n => n.props.className === "lc-actions")[0];
   const enable = button(actions, "Enable for session");
   assert.equal(client.document.activeElement, enable.props.ref.current);
@@ -604,7 +606,7 @@ test("#161 per-session enable and disable in the panel leave freeze independent"
   assert.equal(JSON.parse(client.requests[2].options.body).action, "enable");
   client.respond(2, snapshot("session-a", { enabled: true }));
   await client.flush();
-  assert.ok(button(all(client.tree(), n => n.type === "details")[0], "Disable for session"));
+  assert.ok(button(all(client.tree(), n => n.type === "details")[0], "Disable dynamic compaction for this session"));
   assert.equal(button(client.tree(), "Enable for session"), undefined);
   assert.equal(client.document.activeElement, all(client.tree(), n => n.type === "summary")[0].props.ref.current);
   client.unmount();
@@ -613,13 +615,13 @@ test("#161 per-session enable and disable in the panel leave freeze independent"
 test("session disable reports failure inside advanced settings and lets the user retry", async () => {
   const client = await readyClient({ language: "zh", width: 350 });
   await openPanel(client);
-  button(client.tree(), "本会话禁用").props.onClick();
+  button(client.tree(), "禁用本会话动态压缩").props.onClick();
   client.respond(1, {}, 500);
   await client.flush();
   const details = all(client.tree(), n => n.type === "details")[0];
   assert.equal(all(client.tree(), n => n.props.role === "alert").length, 1);
   assert.match(textOf(details), /更新失败/);
-  button(details, "本会话禁用").props.onClick();
+  button(details, "禁用本会话动态压缩").props.onClick();
   const elsewhere = client.document.activeElement = {};
   client.respond(2, snapshot("session-a", { enabled: false }));
   await client.flush();

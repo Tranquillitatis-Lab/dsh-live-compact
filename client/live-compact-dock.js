@@ -31,7 +31,7 @@ function registerLiveCompactPill(ctx, require, scope) {
     experimentalHint: "允许纠正和覆盖折叠结果，供测试。",
     parameters: "高级设置", reuse: "复用间隔（步）", reread: "预计回读概率",
     scope: "缓存统计只包含上报缓存读取量的请求。节省量按层估算，原生压缩只统计次数。",
-    enable: "启用本会话", disable: "本会话禁用", disabled: "已禁用",
+    enable: "启用本会话", disable: "禁用本会话动态压缩", disabled: "已禁用",
     disableHint: "仅停用本会话的 L1、L2 和 L3，仍可回读原文和使用原生压缩。",
     freeze: "暂停压缩", unfreeze: "恢复压缩", frozen: "已暂停", cancel: "取消", confirm: "确认暂停",
     prompt: "暂停本会话的入站归档、本地小切和阶段折叠？仍可回读原文和使用原生压缩。",
@@ -51,7 +51,7 @@ function registerLiveCompactPill(ctx, require, scope) {
     experimentalHint: "Enables corrections and overrides for testing.",
     parameters: "Advanced settings", reuse: "Reuse interval (steps)", reread: "Est. reread probability",
     scope: "Only requests with reported cache reads count toward cache metrics. Savings are estimates. Native compactions are counted only.",
-    enable: "Enable for session", disable: "Disable for session", disabled: "disabled",
+    enable: "Enable for session", disable: "Disable dynamic compaction for this session", disabled: "disabled",
     disableHint: "Turn off L1, L2 and L3 for this session. Recall and native compaction stay available.",
     freeze: "Freeze", unfreeze: "Unfreeze", frozen: "frozen", cancel: "Cancel", confirm: "Confirm freeze",
     prompt: "Pause offloads, local cuts and stage folds for this session? Recall and native compaction will remain available.",
@@ -118,9 +118,12 @@ function registerLiveCompactPill(ctx, require, scope) {
     .lc-dock-panel .lc-confirm { padding: 10px; border-radius: 8px; background: var(--dsw-alias-interactive-bg-hover) }
     .lc-dock-panel .lc-confirm .lc-row { margin-top: 8px }
     .lc-dock-panel .lc-confirm button:first-child { color: var(--dsw-alias-state-warn-primary, var(--lc-fg)) }
-    .lc-dock-panel .lc-actions { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px }
-    .lc-dock-panel .lc-disable { margin-top: 10px; padding-top: 8px; border-top: .5px solid var(--lc-line) }
+    .lc-dock-panel .lc-actions { display: flex; flex-wrap: wrap; gap: 4px }
+    .lc-dock-panel .lc-actions > button:last-child { margin-inline-start: auto }
+    .lc-dock-panel .lc-disable { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px;
+      margin-top: 10px; padding-top: 8px; border-top: .5px solid var(--lc-line) }
     .lc-dock-panel .lc-disable button { color: var(--dsw-alias-state-warn-primary, var(--lc-fg)); white-space: normal }
+    .lc-dock-panel .lc-disable span { flex: 1 1 12em }
     .lc-dock-panel .lc-policy-hint { margin-top: 4px }
     .lc-dock-panel .lc-presets { display: grid; gap: 6px; margin: 8px 0; padding-top: 8px; border-top: .5px solid var(--lc-line) }
     .lc-dock-panel .lc-choice { display: grid; grid-template-columns: minmax(0, 35%) 1fr; align-items: center; gap: 8px }
@@ -420,7 +423,7 @@ function registerLiveCompactPill(ctx, require, scope) {
                 h("button", { type: "button", disabled: busy, onClick: () => sendAction({ action: "preset", preset: "inherit" }) },
                   t("inherit") + " · " + t(data.defaultPreset)) : null),
             h("div", { className: "lc-muted", style: { marginTop: 6 } }, t("scope")),
-            !disabled && h("div", { className: "lc-choice lc-disable" },
+            !disabled && h("div", { className: "lc-disable" },
               h("button", { type: "button", disabled: busy, "aria-describedby": panelId + "-disable-hint",
                 onClick: () => sendAction({ action: "disable" }) }, t("disable")),
               h("span", { id: panelId + "-disable-hint" }, t("disableHint"))),
