@@ -145,12 +145,13 @@ function wrap(llm, engines, pairing) {
         if (!agent || !owns(engine, agent)) continue;
         try {
           const controller = sessionController(engine, agent, pairing);
-          if (state.frozen || engine.appendOnlyGuard(agent, options) || !hybridSettings(engine.liveConfig).stageFold) {
+          const scope = engine.historyEditScope(agent, options, "request");
+          if (state.frozen || !scope?.allowNotice || !hybridSettings(engine.liveConfig).stageFold) {
             controller.invalidateGrant();
             controller.configure(agent, options);
             break;
           }
-          const text = controller.notice(agent, options);
+          const text = controller.notice(agent, options, scope);
           if (text) {
             const notice = pairing.createUserMessage({
               content: [{ type: "text", text }],

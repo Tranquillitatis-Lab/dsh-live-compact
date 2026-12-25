@@ -58,7 +58,7 @@
     "test:live-gate": "python3 -B -m unittest discover -s test/live-fill -p test_*.py",
     "test:issue104": "node --test test/issue-104.mjs",
     "test:penro": "node --test test/penro-policy.test.mjs test/penro-economics.test.mjs test/penro-hybrid.mjs test/ptc-lifecycle.mjs test/penro-controls-v13.test.mjs test/penro-dock-v13.test.mjs test/penro-fold-v13.test.mjs test/penro-reads-v13.test.mjs",
-    "test:release124": "node --test test/issue-141-dsh04.test.mjs test/issue-139-proxy-gain.test.mjs test/append-only-guard.test.mjs test/overwindow-preslim.test.mjs test/fold-circuit-breaker.test.mjs"
+    "test:release124": "node --test test/issue-141-dsh04.test.mjs test/issue-139-proxy-gain.test.mjs test/append-only-guard.test.mjs test/replay-boundary.test.mjs test/overwindow-preslim.test.mjs test/fold-circuit-breaker.test.mjs"
   },
   "engines": {
     "node": "^22.19 || >=24",

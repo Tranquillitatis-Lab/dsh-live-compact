@@ -12,6 +12,8 @@
  * message. Under 1000 tokens, skip. Do not walk back to manufacture a cut.
  * Above 650000, small cuts stop for the host gate.
  */
+import { replayEditScope, unrestricted } from "./penro-replay-boundary.js";
+export { registerReplayBoundary } from "./penro-replay-boundary.js";
 import { appendOnlyReason } from "./penro-route.js";
 import { installHybrid, installControls, owns } from "./penro-host.js";
 import { observePrompt, readControls } from "./penro-controls.js";
@@ -1434,7 +1436,8 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
   const classifications = nodes.map((seq) => classifyUserEvent(session, seq));
   // Dynamic prompt sections append system nodes in the middle of a turn.
   // Preserve the entire admitted prefix, including on historical/long-read cuts.
-  const first = nodes.findLastIndex(seq => session.eventAt(seq)?.type === "system/message") + 1;
+  const first = Math.max(context.firstEditable ?? 0,
+    nodes.findLastIndex(seq => session.eventAt(seq)?.type === "system/message") + 1);
   let end = priced.length - 1;
   let floorCard = -1;
   for (let index = first; index <= end; index += 1) {
@@ -3564,7 +3567,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const settings = readSettings(this.liveConfig);
     const state = this.stateFor(agent);
     if (state.frozen) return false;
-    if (this.appendOnlyGuard(agent)) {
+    const editScope = this.historyEditScope(agent, undefined, "cut");
+    if (!editScope) {
       setObservationReason(options.observation, "append-only");
       return false;
     }
@@ -3713,7 +3717,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           // discoverable. Do not classify the first request as local merely
           // because catalogProviders() was called before the import settled.
           if (this.catalogPromise) await this.catalogPromise;
-          if (this.appendOnlyGuard(agent)) return;
+          if (this.historyEditScope(agent, undefined, "cut") !== editScope) return;
           const resolved = this.engineFor(agent);
           if (state.engine !== resolved.engine || state.engineSource !== resolved.source) {
             this.ctx.logger?.info?.(`spine engine=${resolved.engine} source=${resolved.source}`);
@@ -3743,7 +3747,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           this.recordDecision(state, {
             phase: "engine", trigger: midTurn ? "mid-turn" : "turn-end",
             stepEndSeq: options.stepEndSeq ?? reservation?.seq,
-            cacheEconomicsActive, appendOnlyGuard: false,
+            cacheEconomicsActive, appendOnlyGuard: editScope !== unrestricted,
             configuredTurnEndMinGain, effectiveTurnEndMinGain, gainGuardReason,
             engine: resolved.engine,
             source: resolved.source,
@@ -3757,7 +3761,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             stepEndSeq: options.stepEndSeq ?? reservation?.seq, drain,
           });
           let maintenanceFailed = false;
-          for (let pass = 0; pass < 8; pass += 1) {
+          // A confirmed boundary covers just one replacement. Reauthorize on the next request.
+          const maxPasses = editScope === unrestricted ? 8 : 1;
+          for (let pass = 0; pass < maxPasses; pass += 1) {
             const measured = measurement;
             if (drain && measured.totalTokens <= settings.keepRoundTokens) {
               if (!pass) skipPass("keep-round-tokens");
@@ -3768,6 +3774,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             const turnEnd = turnEndMinGain > 0 ? { minGain: turnEndMinGain, id: CompactionId(randomUUID()) } : null;
             const diagnostics = {};
             const chunk = selectNewestChunk(agent.session, measured, state.key, {
+              firstEditable: editScope.first,
               midTurn,
               turnEnd,
               settings,
@@ -3868,6 +3875,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               state.localOnly = true;
               state.approvedCard = chunk.card;
               const committed = await this.commitSelectedSpan(agent, chunk, op, {
+                editScope,
                 drain, turn: options.stoppingTurn, totalTokens: before, stepEndSeq: options.stepEndSeq,
                 midTurnBudget: budget, reservation,
                 turnEnd,
@@ -4049,7 +4057,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       if (state?.frozen) return "frozen";
       if (!hybridSettings(this.liveConfig).localCut) return "local-cut-disabled";
       if (this.standDown?.()) return "stand-down";
-      if (this.appendOnlyGuard?.(agent)) return "append-only";
+      const scope = this.historyEditScope ? this.historyEditScope(agent, undefined, "cut") :
+        this.appendOnlyGuard?.(agent) ? null : unrestricted;
+      if (!scope || scope !== (options.editScope ?? unrestricted) ||
+          (scope.first && session.surface.nodes.indexOf(chunk.start) < scope.first)) return "append-only";
       if (shadowAccessFused()) return "shadow-fused";
     };
     const initialBlock = blocked();
@@ -4865,6 +4876,19 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       }
     }
     return !!reason;
+  }
+
+  historyEditScope(agent, options, operation) {
+    const state = this.sessionState?.get(agent.session.id);
+    const scope = replayEditScope(agent, options, operation, {
+      engine: this, balancedAfter: toolPairingBalancedAfter,
+      routeScope: () => this.appendOnlyGuard(agent, options) ? null : unrestricted,
+      automatic: () => routeSettings(this.liveConfig).appendOnlyReasoningGuard === "auto",
+      selection: () => agent.model?.current?.() ?? pendingModel(agent.session),
+      active: () => !!state && !state.frozen && owns(this, agent) && (!options || isAgentLoopRequest(options)),
+    });
+    if (!scope) state?.penro?.invalidateGrant();
+    return scope;
   }
 
   engineFor(agent) {

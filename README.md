@@ -364,6 +364,27 @@ STEP-5 较 1.1.22 多用 2,209.3 秒，其中首个计时流块到助手消息�
 
 平常用默认设置就够了。`SPINE_THUNDER` 是实验性的模型摘要模式，默认关闭。需要试用时才设为 `1`。本机或内网模型建议保持关闭。
 
+### 带加密推理的 Responses 会话：宿主确认可改写范围（实验接口）
+
+`appendOnlyReasoningGuard: auto` 下，受保护的会话仍默认暂停 L2 和 L3。只有可信宿主或适配器能证明**仍需回放的前缀保持原样，且其后的范围可以安全重建**时，插件才会按原有收益和保留条件处理后缀。`on` 仍强制保护。此接口不需要用户填写模型名单；当前 DSH 没有内置提供这份确认，单独升级插件不会开启它。
+
+适配器在实际 Agent 上注册，并在卸载或更换会话时注销。下面的 `adapter.confirmReplayPrefix` 代表适配器自己实现的核验逻辑，不是 DSH 的现成方法。
+
+```js
+import { registerReplayBoundary } from "dsh-live-compact/engine";
+
+const remove = registerReplayBoundary(agent, { provider, model }, scope => {
+  const proof = adapter.confirmReplayPrefix(agent, scope);
+  if (!proof?.canRebuildSuffix) return null;
+  return { scope, keepThroughSeq: proof.lastProtectedSeq, allowNotice: proof.safeToAppendNotice === true };
+});
+// 适配器卸载时调用 remove()。
+```
+
+- **确认的含义**：适配器需核实实际送往上游的请求，包括系统指令、工具定义、序列化顺序、推理项所依赖的全部内容，以及是否存在服务端续接。必须保证改写后缀不会改变这些依赖；临时折叠提示也要单独确认安全。模型名、`store: false`、新请求序列、重启或工具参数都不能代替确认。无法证明时返回 `null`。
+- **调用约定**：回调同步接收冻结的 `scope`，含 `sessionId`、`provider`、`model`、`generation`（可见历史版本）、`revision`（当前 `session.seq`）、`requestRevision`（本次请求的 `session.seq`）和 `operation`（`request`、`cut`、`fold`）。每次重新核验并原样返回本次 `scope` 对象。`keepThroughSeq` 是仍可见、工具配对已闭合的最后一个受保护事件，**包含该事件**；可编辑范围按当前可见顺序确定，不按序号大小推断。
+- **一次确认的范围**：只处理边界之后的普通工作。每次请求至多提交一次替换，L3 还要求请求时明确返回 `allowNotice: true`，仅允许一项普通折叠。出现新的推理项、签名或未知回复格式，路由、会话、引擎或历史版本改变，或提交前复核失败，均停止该次改写。下一次请求重新取证。插件不解密、删改或迁移受保护项。
+
 ## 云端和本地怎么切
 
 `engineMode` 优先于 `SPINE_ENGINE` 和兼容别名 `SPINE_ENGINE_MODE`，未指定时自动按当前服务的地址判断。请求头通常只有 provider 名。配置里的 `baseURL` 优先，没有再看官方 DeepSeek 和内置目录。公网地址按云端切，回环和内网按本地。读不到地址仍按本地。`SPINE_ENGINE=local` 或 `cloud` 可以强制指定。这不改官方大门的 headroom。

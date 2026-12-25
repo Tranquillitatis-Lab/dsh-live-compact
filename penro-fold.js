@@ -10,6 +10,7 @@ import { collectReadTargets, failedCalls, ptcDispatches, readTargets } from "./p
 import { readable } from "./penro-structure-view.js";
 import { isCheckpointKind } from "./plan.js";
 import { hybridSettings } from "./settings.js";
+import { unrestricted } from "./penro-replay-boundary.js";
 import {
   PolicyController,
   resolveModelConservatism,
@@ -107,7 +108,7 @@ function rangeTitle(group) {
   return cue(call.name + " " + (typeof hint === "string" ? hint : "")).slice(0, 48);
 }
 
-function groupsOf(engine, session, pairing) {
+function groupsOf(engine, session, pairing, firstEditable = 0) {
   const result = [];
   const nodes = session.surface.nodes;
   const meter = engine.ctx.tokenMeter;
@@ -116,6 +117,7 @@ function groupsOf(engine, session, pairing) {
   const lastTodo = updates[0]?.open ? nodes[updates[0].index] : undefined;
   const systemBoundary = nodes.findLastIndex((seq) => session.eventAt(seq).type === "system/message");
   for (let i = 0; i < nodes.length; ) {
+    const protectedPrefix = i < firstEditable;
     const start = nodes[i];
     const e = session.eventAt(start);
     if (!["assistant/message", "tool/result", "user/message"].includes(e.type)) {
@@ -147,7 +149,7 @@ function groupsOf(engine, session, pairing) {
       tool: calls(message).length > 0,
     };
     if (kind === "user") group.genuineUser = pairing.genuineUser ? pairing.genuineUser(session, start) : true;
-    if (i - 1 <= systemBoundary || seqs.includes(lastTodo)) group.complete = false;
+    if (protectedPrefix || i - 1 <= systemBoundary || seqs.includes(lastTodo)) group.complete = false;
     result.push(group);
   }
   return result;
@@ -536,7 +538,7 @@ export class PenroSessionController {
     if (miss) this.recordArchiveMiss();
     this.observeFiles(paths, step);
   }
-  notice(agent, options) {
+  notice(agent, options, editScope = unrestricted) {
     const session = agent.session;
     this.configure(agent, options);
     if (this.state.frozen) {
@@ -548,9 +550,10 @@ export class PenroSessionController {
       this.invalidateGrant();
       return;
     }
+    if (this.grant && this.grant.editScope !== editScope) this.invalidateGrant();
     if (this.requestSeq === session.seq && this.requestGeneration === session.surface.contentGeneration)
       return this.grant?.notice;
-    const groups = groupsOf(this.engine, session, this.pairing);
+    const groups = groupsOf(this.engine, session, this.pairing, editScope.first);
     const prior = this.requestGeneration === session.surface.contentGeneration ? this.grant : null;
     this.grant = null;
     this.requestSeq = session.seq;
@@ -612,12 +615,15 @@ export class PenroSessionController {
         !decision.urgent && !decision.foldOnlyAuthorized &&
           "Aim to save ~" + target + "K net; skip if finishing soon or too little is obsolete.",
         "Protected tail: " + (decision.protectedTailStartId ?? "latest request and recent tools") + ".",
-        `Submit 1–${MAX_FOLD_CHANGES} changes in one call.`,
+        editScope === unrestricted ? `Submit 1–${MAX_FOLD_CHANGES} changes in one call.` :
+          "Only the listed suffix is editable. Submit one change for one listed range.",
         ptcOnly(this.engine, agent, options?.tools)
           ? "Call run_code alone with only await tools.live_compact_context({action:'fold',changes:[{start_id,end_id,text}]}). Use tools.live_compact_context({action:'find',queries:[...]}) to inspect groups."
           : "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
-        "r=work; x=summary. Each listed entry (id or a..b) is a separate surface block. Never span start_id..end_id across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind. Use text:null to delete an obsolete entry. To reconcile non-adjacent summaries, delete the earlier entry and put the reconciled text in the later entry in the same call.",
-        this.policy.settings.preset === "experimental" &&
+        editScope === unrestricted ?
+          "r=work; x=summary. Each listed entry (id or a..b) is a separate surface block. Never span start_id..end_id across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind. Use text:null to delete an obsolete entry. To reconcile non-adjacent summaries, delete the earlier entry and put the reconciled text in the later entry in the same call." :
+          "r=work; x=summary. Stay within one listed entry (id or a..b). Use text:null to delete an obsolete entry.",
+        editScope === unrestricted && this.policy.settings.preset === "experimental" &&
           "For one summary only: correction:true appends a factual correction at the tail and preserves the original; override:true explicitly permits a non-shrinking in-place rewrite. Use only one mode per change.",
         this.tier.fidelityContract ? fidelityContract : "Preserve constraints, decisions, evidence, failures and next actions.",
       ].filter(Boolean).join("\n");
@@ -640,6 +646,7 @@ export class PenroSessionController {
       for (const g of range.groups) spans.set(g.id, g.seqs.join(","));
     const inRange = (id) => spans.has(id);
     this.grant = {
+      editScope,
       decision: {
         ...decision,
         authorizedIds: decision.authorizedIds.filter(inRange),
@@ -723,16 +730,22 @@ export class PenroSessionController {
     if (!["fold", "replace"].includes(args.action) || !hybridSettings(this.engine.liveConfig).stageFold)
       throw Error("Unsupported action");
     if (this.state.frozen) throw Error("Live Compact is frozen for this session");
-    if (this.engine.appendOnlyGuard(exec.agent)) throw Error("Append-only reasoning guard");
+    const editScope = this.engine.historyEditScope(exec.agent, undefined, "fold");
+    if (!editScope || (this.grant && editScope !== this.grant.editScope)) {
+      this.invalidateGrant();
+      throw Error("Append-only reasoning guard");
+    }
     if (this.foldPaused()) {
       this.recordFoldRejection("fold-paused", true);
       throw Error("Stage fold paused after repeated rejections; do not retry fold—continue the task normally (automatic compaction remains active)");
     }
-    const groups = groupsOf(this.engine, session, this.pairing);
+    const groups = groupsOf(this.engine, session, this.pairing, editScope.first);
     try {
       if (this.busy || this.pendingCorrection || this.state.opPin || this.state.maintenanceJob || this.engine.disposed)
         throw Error("Session busy");
       const outer = soloCall(this, groups, exec);
+      if (editScope !== unrestricted && (!Array.isArray(args.changes) || args.changes.length !== 1 ||
+          args.changes[0]?.correction || args.changes[0]?.override)) throw Error("Expected one ordinary suffix change");
       if (Array.isArray(args.changes) && args.changes.some((change) => change?.correction === true)) {
         const result = stageCorrection(this, groups, args.changes, exec, outer);
         this.resetFoldRejections();
@@ -1040,8 +1053,9 @@ async function commit(controller, groups, changes, exec, outer) {
   const items = plans.map(({ target, dir }) => ({ target, text: dir.transcript, extra: dir.metadata }));
   archiveBatch(engine, agent, items, () => {
     exec.signal?.throwIfAborted();
-    if (controller.state.frozen || engine.appendOnlyGuard(agent) || engine.standDown() || engine.disposed ||
-        controller.state.opPin || controller.state.maintenanceJob || grant !== controller.grant) throw Error("Inactive engine");
+    if (controller.state.frozen || engine.historyEditScope(agent, undefined, "fold") !== grant.editScope ||
+        engine.standDown() || engine.disposed || controller.state.opPin || controller.state.maintenanceJob ||
+        grant !== controller.grant) throw Error("Inactive engine");
     const currentOuter = soloCall(controller, groupsOf(engine, session, pairing), exec);
     if (currentOuter.seq !== outer.seq) throw Error("Fold must be called alone");
     for (const plan of plans) plan.verify();
