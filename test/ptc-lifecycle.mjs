@@ -188,6 +188,9 @@ for (const direct of [true, false]) {
       `if (typeof inspect === "function") inspect(${direct ? "item" : "item.text"}); else console.log(item.text)`;
     const result = await runCode(x, code);
     assert.equal(result.isError, false, JSON.stringify(result.content).slice(0, 250));
+    if (direct && process.env.SPINE_TEST_PTC_SOURCES === "1") {
+      assert.ok(observed, "expected a source-aware DSH host, not the legacy fallback");
+    }
     if (!direct) assert.equal(observed, undefined);
     if (observed) {
       assert.deepEqual(observed, ["outer:ptc:2"]);

@@ -102,9 +102,11 @@ export function readIngress(exec, result, dispatches, sources) {
   const calls = programs.get(exec.token);
   programs.delete(exec.token);
   if (!dispatches.length) return false;
-  if (sources !== undefined) return displayedReads(exec, result, dispatches, calls, sources);
-  // Even a child missing from the log must not hide a command in a batch.
-  if (calls) for (const call of calls.values()) if (!call.read) return false;
+  // Additional evidence can rescue mixed programs only. A compacted copy of
+  // an all-read child in the durable log must not lower its existing floor.
+  if (calls) for (const call of calls.values()) {
+    if (!call.read) return sources !== undefined && displayedReads(exec, result, dispatches, calls, sources);
+  }
   // A start and its outcome describe one child. Only a settled event can
   // carry projected metadata. A known non-read always vetoes the whole batch.
   const children = new Map();

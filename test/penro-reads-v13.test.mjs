@@ -356,6 +356,16 @@ test("#170: direct and PTC dsh-ops reads share the native read cap, not the comm
   }
 });
 
+test("an optional source report cannot downgrade an all-read program with a compacted log", () => {
+  const token = Symbol();
+  const data = { name: "read", subCallId: "r", parentCallId: "program", rootCallId: "program" };
+  const rows = [{ type: "tool/ptc-dispatch-start", data },
+    { type: "tool/ptc-dispatch", data: { ...data, isError: false, content: [block("durable preview")] } }];
+  readIngress({ parent: { token }, name: "read", callId: "r" }, {}, []);
+  const result = { isError: false, value: { logs: ["full text\n"] }, content: [block("full text\n")] };
+  assert.equal(readIngress({ name: "run_code", callId: "program", token }, result, rows, ["r"]), true);
+});
+
 test("output attribution follows display order and rejects partial, changed or non-read segments", () => {
   function price(change = () => {}) {
     const token = Symbol(), rows = [];
