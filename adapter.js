@@ -5,7 +5,7 @@
  */
 
 import { realpathSync, statSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { createRequire, registerHooks } from "node:module";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -82,8 +82,7 @@ export function desktopRuntimeManifest() {
   return isRegularFile(unpackedFlat) && hasBundledStock(unpacked) ? unpackedFlat : undefined;
 }
 
-function resolveFromDesktop(name, anchor, modulesDir = join(dirname(anchor), "node_modules")) {
-  const modules = realpathSync(modulesDir);
+function resolveFrom(name, anchor) {
   const parentURL = pathToFileURL(anchor).href;
   // Apply the host's ESM export conditions with its runtime as the parent.
   // The hook is synchronous and scoped to this one resolution.
@@ -91,18 +90,47 @@ function resolveFromDesktop(name, anchor, modulesDir = join(dirname(anchor), "no
     if (specifier !== name || context.parentURL !== import.meta.url) return nextResolve(specifier, context);
     return nextResolve(specifier, { ...context, parentURL });
   } });
-  let resolved;
   try {
-    resolved = import.meta.resolve(name);
+    return import.meta.resolve(name);
   } finally {
     hook.deregister();
   }
+}
+
+function resolveFromDesktop(name, anchor, modulesDir = join(dirname(anchor), "node_modules")) {
+  const modules = realpathSync(modulesDir);
+  const resolved = resolveFrom(name, anchor);
   const entry = realpathSync(fileURLToPath(resolved));
   const path = relative(modules, entry);
   if (!path || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) {
     throw new Error(`Desktop dependency resolves outside the bundled DSH runtime: ${name}`);
   }
   return resolved;
+}
+
+// Agent Loop brands requests in a module-private WeakSet. A pnpm peer in the
+// profile may have identical code and still not recognize the host object.
+export function agentLoopMarkers(packages, fallback, logger) {
+  if (process.versions.electron) return fallback;
+  try {
+    const dir = packages?.resolution?.profileDir;
+    if (typeof dir !== "string" || !isAbsolute(dir) || typeof packages.packageOf !== "function") return fallback;
+    const root = pathToFileURL(join(dir, "cordis.yml")).href;
+    const loop = packages.packageOf("@deepseek-ai/dsh-agent-loop", root);
+    if (typeof loop?.manifestPath !== "string" || !isAbsolute(loop.manifestPath)) return fallback;
+    // The manifest may be a workspace symlink. Resolve the import condition
+    // as the physical consumer would, before loading the synchronous ESM entry.
+    const anchor = realpathSync(loop.manifestPath);
+    const url = resolveFrom("@deepseek-ai/dsh-llm", anchor);
+    const { isAgentLoopRequest, markAgentLoopRequest } = createRequire(anchor)(fileURLToPath(url));
+    if (typeof isAgentLoopRequest !== "function" || typeof markAgentLoopRequest !== "function")
+      throw Error("missing Agent Loop request markers");
+    return { isAgentLoopRequest, markAgentLoopRequest };
+  } catch (error) {
+    logger?.warn?.("Live Compact: Agent Loop markers unavailable; keeping the original identity check (" +
+      (error?.code ?? "unavailable") + ")");
+    return fallback;
+  }
 }
 
 function canUseEntryRuntime() {

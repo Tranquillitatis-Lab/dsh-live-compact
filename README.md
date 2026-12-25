@@ -112,6 +112,10 @@ dsh-live-compact --version
 
 ### 路由和决策日志
 
+L3 只在实际提交折叠后计数，出现提示不会增加面板次数。`/live-compact status` 的 `l3SinceAttach` 只统计本次接管以来识别出的主请求（`requests`）、策略评估（`evaluations`）、附加提示（`notices`）、折叠或替换调用（`submissions`）和已提交的折叠条目（`commits`）。一个请求可提交多个条目。重新加载、重启或回收会话状态会清零这些诊断数，不会清除已有的会话累计 `folds`。
+
+如果连续多个正常步骤后 `requests` 仍为 0，请检查请求识别和宿主绑定。Node Profile 中插件和 Agent Loop 可能各有一份 `dsh-llm`；插件按 Agent Loop 的实际导入来源校验并重新标记请求。`notices` 增加而 `submissions` 为 0 则表示插件附加过提示，但还没有收到折叠提交。
+
 `SPINE_ENGINE_MODE` 是 `SPINE_ENGINE` 的兼容别名（#143）。配置项 `engineMode` 优先，其次是 `SPINE_ENGINE`，最后才读取别名。
 
 同一进程的多个引擎按会话、阶段和已完成步骤去重（#144、#145）。轮中和轮末独立判断。正在执行或已提交的同一步不会重复写 `phase=engine`，未提交的失败仍可重试。排查时在 `spine-decisions.jsonl` 中查看 `cut-skip` 的 `reason`。例如，`seq-advanced` 表示会话已推进，`step-boundary` 表示切段触及受保护的步骤，`shadow-fused` 表示备份权限保护已触发。首次熔断会尝试写入一条 `shadow-fuse`，只记录失败阶段和错误码。日志目录不可写时无法落盘，插件仍保留原文。

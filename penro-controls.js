@@ -129,6 +129,7 @@ export async function controlStatus(engine, agent, controller, { dock = false } 
     } : {}),
     offloads: state.ingressOffloadCount ?? 0, cuts: state.localCutCount ?? 0,
     folds: state.stageFoldCount ?? 0, nativeCompactions: state.nativeCompactions ?? 0,
+    ...(!dock && { l3SinceAttach: { ...controller.l3SinceAttach } }),
     tau: controller.policy.getReuseTau(), offload_q: controller.policy.getOffloadPrior(),
     window: controller.contextWindow,
   };
