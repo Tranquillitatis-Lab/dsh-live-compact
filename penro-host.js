@@ -2,7 +2,7 @@
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { hybridSettings } from "./settings.js";
 import { MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
-import { changeControls, controlStatus } from "./penro-controls.js";
+import { changeControls, controlStatus, paused } from "./penro-controls.js";
 import { registerLiveCompactDock } from "./penro-dock.js";
 import { offload } from "./penro-ingress.js";
 import { noticeName, observePrepared, replayContext } from "./penro-responses.js";
@@ -34,7 +34,8 @@ const parameters = {
         required: ["start_id", "text"],
         additionalProperties: false,
         properties: {
-          start_id: string, end_id: string,
+          start_id: { ...string, description: 'First group ID. For notice A..B pass {"start_id":"A","end_id":"B"}. For a single ID omit end_id.' },
+          end_id: { ...string, description: 'Last group ID, inclusive. For A..B pass {"start_id":"A","end_id":"B"}. Omit end_id for a single entry.' },
           text: { anyOf: [{ type: "string", minLength: 1 }, { type: "null" }] },
           correction: { type: "boolean", description: "Experimental only. Append a factual correction to one summary at the tail." },
           override: { type: "boolean", description: "Experimental only. Allow a non-shrinking in-place rewrite of a summary." },
@@ -150,7 +151,7 @@ function wrap(llm, engines, pairing) {
           const observed = observePrepared(engine, agent, controller, options, rest[0], pairing, owns);
           if (observed !== rest[0]) rest[0] = observed;
           const scope = engine.historyEditScope(agent, options, "request");
-          if (state.frozen || !scope?.allowNotice || !hybridSettings(engine.liveConfig).stageFold) {
+          if (paused(state) || !scope?.allowNotice || !hybridSettings(engine.liveConfig).stageFold) {
             controller.invalidateGrant();
             controller.configure(agent, options);
             break;
@@ -268,7 +269,7 @@ export function installHybrid(engine, pairing) {
 }
 
 const commandHubs = new WeakMap(), webHubs = new WeakMap();
-const hint = "status | preset latest|paper-v1|experimental | freeze | unfreeze";
+const hint = "status | preset latest|paper-v1|experimental|inherit | freeze | unfreeze | disable | enable";
 
 // A service can be shared by multiple preset revisions. Never use the first
 // engine's config, or accept a web session ID as an archive directory.
@@ -281,23 +282,23 @@ function controlsFor(engines, pairing) {
       if (agent?.session?.id !== sessionId || !owns(engine, agent)) continue;
       const controller = sessionController(engine, agent, pairing);
       if (request) changeControls(controller.state, agent, request.action, request.preset);
-      return controlStatus(engine, agent, controller);
+      return controlStatus(engine, agent, controller, { dock: !invokingAgent });
     }
     return null;
   }
   return {
     getStatus: id => run(id),
     action: body => run(body.sessionId, body),
-    handler({ agent, rawInput }) {
+    async handler({ agent, rawInput }) {
       const [action, preset, extra] = (String(rawInput ?? "").trim() || "status").split(/\s+/);
       if (extra || (action === "preset"
-        ? !["latest", "vnext", "experimental", "paper-v1"].includes(preset)
-        : preset || !["status", "freeze", "unfreeze"].includes(action)))
+        ? !["latest", "vnext", "experimental", "paper-v1", "inherit"].includes(preset)
+        : preset || !["status", "freeze", "unfreeze", "disable", "enable"].includes(action)))
         return { kind: "error", text: "Usage: /live-compact " + hint };
       try {
-        const status = run(agent?.session?.id, action === "status" ? null : { action, preset }, agent);
+        const status = await run(agent?.session?.id, action === "status" ? null : { action, preset }, agent);
         return status
-          ? { kind: "success", text: "Live Compact " + JSON.stringify(status) }
+          ? { kind: "success", text: "Live Compact " + JSON.stringify(status, null, 2) }
           : { kind: "error", text: "No active Live Compact session" };
       } catch {
         return { kind: "error", text: "Live Compact could not access session controls" };
@@ -319,7 +320,7 @@ export function installControls(engine, pairing) {
     }
   }
   bind("commands", commandHubs, (commands, controls) => commands.register({
-    name: "live-compact", description: "Live Compact session status, preset and freeze controls",
+    name: "live-compact", description: "Live Compact session status, preset, freeze and enable controls",
     input: { hint }, handler: controls.handler,
   }));
   bind("webServer", webHubs, (webServer, controls) => registerLiveCompactDock({ webServer }, controls));

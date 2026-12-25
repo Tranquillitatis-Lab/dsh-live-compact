@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createAssistantMessage, createToolResultMessage, createUserMessage, markAgentLoopRequest } from "@deepseek-ai/dsh-llm";
+import { changeControls } from "../penro-controls.js";
 import * as compact from "dsh-live-compact/engine";
 import { outerCall, setup } from "./helpers/hybrid.mjs";
 
@@ -612,4 +613,35 @@ test("native projection: unsafe, ambiguous or missing evidence leaves no checkpo
     assert.equal(await dispatch(x, { response: { output: [compacted, nativeCall] } }), undefined);
   }
   assert.equal(checkpointCount(x), 0);
+});
+
+test("session disable revokes both an admitted replay scope and an in-flight confirmation", async t => {
+  const x = await fixture(t);
+  const state = x.engine.stateFor(x.agent);
+  const current = () => x.engine.historyEditScope(x.agent, undefined, "cut");
+  const toggle = () => {
+    changeControls(state, x.agent, "disable");
+    changeControls(state, x.agent, "enable");
+  };
+  await dispatch(x);
+  x.round("permitted", "ok");
+  assert.ok(current()?.first);
+  toggle();
+  assert.equal(current(), null);
+  await dispatch(x, { beforeFinish: toggle });
+  x.round("stale", "ok");
+  assert.equal(current(), null);
+  await dispatch(x);
+  x.round("fresh", "ok");
+  assert.ok(current()?.first);
+});
+
+test("disabled sessions never opt into native windows or emit durable fold prompts", async t => {
+  const x = await fixture(t, windowConfig);
+  changeControls(x.engine.stateFor(x.agent), x.agent, "disable");
+  const projected = await dispatch(x, { response: { output: [compacted, nativeCall] } });
+  assert.equal(projected, undefined);
+  assert.equal(checkpointCount(x), 0);
+  assert.equal(x.contexts.get("live-compact-replay").text({ session: x.session }), "");
+  assert.equal(x.controller().grant, null);
 });

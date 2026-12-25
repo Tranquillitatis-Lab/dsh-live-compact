@@ -14,6 +14,16 @@ export function registerReplayBoundary(agent, { provider, model }, confirm) {
   };
 }
 
+// Disable/freeze may be followed immediately by enable, including while
+// a response is still in flight. Do not resurrect the previous permission.
+export function revokeReplayPermission(agent) {
+  const binding = bindings.get(agent);
+  if (!binding) return;
+  if (binding.observed) bindings.delete(agent);
+  binding.current = null;
+  binding.epoch = (binding.epoch ?? 0) + 1;
+}
+
 // An explicit host registration always takes precedence over observation.
 // Starting another dispatch makes late completions from the prior one inert.
 export function bindObservedRequest(agent, options, confirm) {
@@ -86,7 +96,7 @@ function validate(binding, agent, options, operation, { engine, active, automati
   };
   if (!currentRoute() || !Number.isSafeInteger(generation) || !Number.isSafeInteger(seq) || !Array.isArray(nodes)) return null;
   if (options && (operation !== "request" || !preparedReplayMatches(agent, options, binding))) return null;
-  const prior = binding.current;
+  const { current: prior, epoch } = binding;
   if (!options) {
     if (!prior || prior.engine.deref() !== engine || prior.generation !== generation ||
         seq < prior.revision || nodes.length < prior.checked) return null;
@@ -106,6 +116,7 @@ function validate(binding, agent, options, operation, { engine, active, automati
   }
   if (answer?.scope !== scope || !Number.isSafeInteger(answer.keepThroughSeq) ||
       !automatic() || !currentRoute() || bindings.get(agent) !== binding || binding.current !== prior ||
+      binding.epoch !== epoch ||
       session.id !== scope.sessionId || session.seq !== seq || session.surface.contentGeneration !== generation) return null;
   const first = nodes.indexOf(answer.keepThroughSeq) + 1;
   if (!first || !balancedAfter(session, answer.keepThroughSeq)) return null;

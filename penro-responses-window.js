@@ -2,6 +2,7 @@
 // rewrite. A V4 record holds the opaque checkpoint and binds it to the exact
 // original prefix; it is not a model-visible message or a local edit grant.
 import { createHash } from "node:crypto";
+import { paused } from "./penro-controls.js";
 import { loadSessionStore } from "./adapter.js";
 import { responsesCompactThreshold, routeSettings } from "./settings.js";
 
@@ -117,7 +118,7 @@ export function nativeWindow(engine, agent, controller, route, live) {
   let api, sent, pending, blocked = false, anchor;
   function valid() {
     const selected = agent.model?.current?.() ?? agent.options;
-    return live() && !controller.state.frozen && agent.session === session && !engine.disposed &&
+    return live() && !paused(controller.state) && agent.session === session && !engine.disposed &&
       routeSettings(engine.liveConfig).appendOnlyReasoningGuard === "auto" &&
       responsesCompactThreshold(engine.liveConfig, route) === threshold &&
       [selected, session.requestHeader()?.config, session.requestContext()].every(r =>

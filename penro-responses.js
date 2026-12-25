@@ -1,6 +1,7 @@
 // A successful HTTP response alone says nothing about reasoning replay.
 // Require the terminal Responses transformation report for the exact input.
 import { createHash } from "node:crypto";
+import { paused } from "./penro-controls.js";
 import { hybridSettings, routeSettings } from "./settings.js";
 import { bindObservedRequest, preparedReplayMatches } from "./penro-replay-boundary.js";
 import { observeResponses } from "./penro-pi-observer.js";
@@ -127,7 +128,7 @@ export function observePrepared(engine, agent, controller, request, prepared, pa
   const previous = receipts.get(agent);
   const pending = previous?.current() && previous.engine.deref() === engine ? previous.pending : undefined;
   receipts.delete(agent);
-  if (controller.state.frozen || routeSettings(engine.liveConfig).appendOnlyReasoningGuard !== "auto" ||
+  if (paused(controller.state) || routeSettings(engine.liveConfig).appendOnlyReasoningGuard !== "auto" ||
       !request.messages.some(signedResponses)) {
     bindObservedRequest(agent, request);
     return prepared;
@@ -200,7 +201,7 @@ export function observePrepared(engine, agent, controller, request, prepared, pa
     receipt.engine = new WeakRef(engine);
     receipt.current = current;
     receipts.set(agent, receipt);
-    if (grant && wire.sent && previous.through === receipt.through && scope.first === grant.editScope.first &&
+    if (!paused(controller.state) && grant && wire.sent && previous.through === receipt.through && scope.first === grant.editScope.first &&
         hybridSettings(engine.liveConfig).stageFold && !controller.foldPaused()) {
       controller.grant = { ...grant, editScope: scope };
     }
@@ -211,7 +212,7 @@ export function observePrepared(engine, agent, controller, request, prepared, pa
 // reminder disappearing on the following request could itself break replay.
 export function replayContext(engine, agent, controller) {
   const receipt = receipts.get(agent);
-  if (!receipt?.current() || receipt.engine.deref() !== engine || !hybridSettings(engine.liveConfig).stageFold) return "";
+  if (paused(controller.state) || !receipt?.current() || receipt.engine.deref() !== engine || !hybridSettings(engine.liveConfig).stageFold) return "";
   const session = agent.session;
   const scope = engine.historyEditScope(agent, undefined, "fold");
   if (!scope?.first || controller.grant) return "";
