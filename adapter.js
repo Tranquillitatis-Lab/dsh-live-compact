@@ -82,7 +82,8 @@ export function desktopRuntimeManifest() {
   return isRegularFile(unpackedFlat) && hasBundledStock(unpacked) ? unpackedFlat : undefined;
 }
 
-function resolveFrom(name, anchor) {
+function resolveFromDesktop(name, anchor, modulesDir = join(dirname(anchor), "node_modules")) {
+  const modules = realpathSync(modulesDir);
   const parentURL = pathToFileURL(anchor).href;
   // Apply the host's ESM export conditions with its runtime as the parent.
   // The hook is synchronous and scoped to this one resolution.
@@ -90,16 +91,12 @@ function resolveFrom(name, anchor) {
     if (specifier !== name || context.parentURL !== import.meta.url) return nextResolve(specifier, context);
     return nextResolve(specifier, { ...context, parentURL });
   } });
+  let resolved;
   try {
-    return import.meta.resolve(name);
+    resolved = import.meta.resolve(name);
   } finally {
     hook.deregister();
   }
-}
-
-function resolveFromDesktop(name, anchor, modulesDir = join(dirname(anchor), "node_modules")) {
-  const modules = realpathSync(modulesDir);
-  const resolved = resolveFrom(name, anchor);
   const entry = realpathSync(fileURLToPath(resolved));
   const path = relative(modules, entry);
   if (!path || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) {
@@ -118,11 +115,12 @@ export function agentLoopMarkers(packages, fallback, logger) {
     const root = pathToFileURL(join(dir, "cordis.yml")).href;
     const loop = packages.packageOf("@deepseek-ai/dsh-agent-loop", root);
     if (typeof loop?.manifestPath !== "string" || !isAbsolute(loop.manifestPath)) return fallback;
-    // The manifest may be a workspace symlink. Resolve the import condition
-    // as the physical consumer would, before loading the synchronous ESM entry.
-    const anchor = realpathSync(loop.manifestPath);
-    const url = resolveFrom("@deepseek-ai/dsh-llm", anchor);
-    const { isAgentLoopRequest, markAgentLoopRequest } = createRequire(anchor)(fileURLToPath(url));
+    // DSH can return the profile peer from its ESM cache before a Node
+    // resolve hook runs. Start at the physical loop, including for workspace
+    // links, and select its import entry before loading the absolute file.
+    const fromLoop = createRequire(realpathSync(loop.manifestPath));
+    const entry = fromLoop.resolve("@deepseek-ai/dsh-llm", { conditions: new Set(["node", "import"]) });
+    const { isAgentLoopRequest, markAgentLoopRequest } = fromLoop(entry);
     if (typeof isAgentLoopRequest !== "function" || typeof markAgentLoopRequest !== "function")
       throw Error("missing Agent Loop request markers");
     return { isAgentLoopRequest, markAgentLoopRequest };

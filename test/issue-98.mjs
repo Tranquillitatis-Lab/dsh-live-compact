@@ -10,7 +10,7 @@ import { ArraySessionData, SessionDataService } from "@deepseek-ai/dsh-session-d
 import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
-import { evaluatePluginCompatibility } from "@deepseek-ai/dsh-app-boot";
+import { createRuntimeResolution, evaluatePluginCompatibility, PluginPackages } from "@deepseek-ai/dsh-app-boot";
 import { createUserMessage, createAssistantMessage, createToolResultMessage } from "@deepseek-ai/dsh-llm";
 import { join } from "node:path";
 import Spine, { selectNewestChunk, isCheckpoint } from "../index.js";
@@ -157,6 +157,45 @@ async function setup(t, config = {}, Engine = Spine) {
     guards,
   };
 }
+
+test("L3 uses Agent Loop markers after DSH has cached the profile LLM import", async t => {
+  const home = fs.mkdtempSync(join(dir, "profile-markers-"));
+  const host = join(home, "host"), profileDir = join(home, "profiles", "web");
+  const loop = "@deepseek-ai/dsh-agent-loop", llm = "@deepseek-ai/dsh-llm";
+  const plugin = join(profileDir, "node_modules", "dsh-live-compact");
+  function manifest(folder, name, dependencies = {}) {
+    fs.mkdirSync(folder, { recursive: true });
+    const path = join(folder, "package.json");
+    fs.writeFileSync(path, JSON.stringify({ name, type: "module", main: "index.js", dependencies }));
+    return path;
+  }
+  const installAnchor = manifest(host, "host", { [loop]: "*" });
+  const loopDir = join(host, "node_modules", loop);
+  manifest(loopDir, loop, { [llm]: "*" });
+  manifest(profileDir, "profile");
+  manifest(plugin, "dsh-live-compact");
+  for (const parent of [loopDir, plugin]) {
+    const peer = join(parent, "node_modules", llm);
+    manifest(peer, llm);
+    fs.writeFileSync(join(peer, "index.js"),
+      "export function isAgentLoopRequest() {} export function markAgentLoopRequest() {}");
+  }
+  fs.writeFileSync(join(loopDir, "index.js"), `export * from "${llm}";`);
+  fs.copyFileSync(new URL("../adapter.js", import.meta.url), join(plugin, "adapter.js"));
+  const profile = { dir: profileDir, name: "web", layers: [], patches: [], skippedBundles: [] };
+  const resolution = await createRuntimeResolution({ home, installAnchor, profile });
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  const packages = new PluginPackages(ctx, { resolution });
+  const hostLlm = await import(pathToFileURL(join(loopDir, "index.js")));
+  const adapter = await import(pathToFileURL(join(plugin, "adapter.js")));
+  const local = await adapter.loadLlm();
+  assert.notEqual(local.isAgentLoopRequest, hostLlm.isAgentLoopRequest);
+  const markers = adapter.agentLoopMarkers(packages, local);
+  assert.equal(markers.isAgentLoopRequest, hostLlm.isAgentLoopRequest);
+  assert.equal(markers.markAgentLoopRequest, hostLlm.markAgentLoopRequest);
+  assert.equal(await adapter.loadLlm(), local);
+});
 
 test("version gate accepts validated hosts and rejects untested lines", () => {
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url)));
