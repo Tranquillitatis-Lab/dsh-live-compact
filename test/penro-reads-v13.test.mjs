@@ -344,6 +344,90 @@ test("latest: paging, directory navigation and empty searches do not inflate fol
   assert.equal(c.state.archiveMissCount, 3, "a new user turn can reuse the same source again");
 });
 
+test("read-floor trial forgets expired demand and never consumes the braking reserve", async t => {
+  const { ReadFloorTrial } = await import("../penro-read-floor.js");
+  const trial = new ReadFloorTrial();
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 500000, cost: [2, 0.5, 8] });
+  const c = x.controller();
+  c.latest = 300000;
+  c.policy.cfg.cliff = undefined; // Exercise the experimental ceiling independently of model pricing.
+  const sample = (id, hit) => { trial.track(id); trial.settle(id, hit); };
+  for (let i = 0; i < 7; i++) sample(i, true);
+  assert.equal(trial.floor(c), 12000);
+  sample(7, true);
+  assert.equal(trial.floor(c), 18000);
+  c.policy.cfg.cliff = c.latest + 12000;
+  assert.equal(trial.floor(c), 12000);
+  c.policy.cfg.cliff = undefined;
+  c.latest = c.policy.cfg.usableWindow - c.policy.est.getBrakingMargin(c.policy.cfg.usableWindow, 12000) - 12250;
+  assert.equal(trial.floor(c), 12250);
+  for (let i = 0; i < 20; i++) sample(i, false);
+  assert.equal(trial.floor(c), 12000);
+  c.latest = 0;
+  assert.equal(trial.floor(c), 12000);
+});
+
+test("opt-in read floor learns only from completed read archives in this session and route", async t => {
+  const before = process.env.SPINE_ADAPTIVE_READ_FLOOR;
+  t.after(() => {
+    if (before === undefined) delete process.env.SPINE_ADAPTIVE_READ_FLOOR;
+    else process.env.SPINE_ADAPTIVE_READ_FLOOR = before;
+  });
+  delete process.env.SPINE_ADAPTIVE_READ_FLOOR;
+  const x = await setup(t);
+  x.begin();
+  const opts = { contextWindow: 200000, cost: [2, 0.5, 8] };
+  x.notice(opts);
+  const c = x.controller();
+  c.latest = 90000;
+  const read = (id, size, tool = "read", extra) => ingress(x, id, exactTokens(c, size), tool, {}, extra);
+  assert.ok((await read("default", 12001)).content);
+  assert.equal(c.readTrial, undefined);
+  process.env.SPINE_ADAPTIVE_READ_FLOOR = "1";
+  c.configure(x.agent, opts);
+  const recall = id => x.context({ action: "read", target: "ingress:" + id, limit: 1 });
+  for (const name of ["shell", "failed"]) {
+    assert.ok((await read(name, 15000, name === "shell" ? "bash" : "read", { isError: name === "failed" })).content);
+    await recall(name);
+  }
+  for (let i = 0; i < 8; i++) {
+    const id = "learn-" + i;
+    assert.ok((await read(id, 12001)).content, "cold start and repeated pages do not raise the floor");
+    await recall(id);
+    await recall(id);
+  }
+  assert.equal((await read("warm", 12001)).content, undefined);
+  assert.ok((await read("same-step", 12001)).content, "one extension per model step");
+  c.steps++;
+  assert.equal((await read("next-step", 12001)).content, undefined);
+  c.steps++;
+  assert.ok((await read("upper", 18001)).content, "the experiment is bounded");
+  assert.ok((await read("ordinary", 12001, "bash")).content);
+  assert.ok((await read("read-error", 12001, "read", { isError: true })).content);
+  c.latest = 185000;
+  assert.ok((await read("pressure", 12001)).content);
+  c.latest = 90000;
+  x.engine.liveConfig = { ingressMinTokens: 20000 };
+  assert.equal((await read("user-floor", 19500)).content, undefined);
+  x.engine.liveConfig = {};
+  c.expireOffloads(true);
+  assert.equal(c.readTrial.pending.size, 0);
+  assert.equal(c.readTrial.outcomes.filter(Boolean).length, 8, "reads count once; errors and commands are excluded");
+  c.configure(x.agent, { ...opts, provider: "different-route" });
+  assert.ok((await read("new-route", 12001)).content);
+  c.configure(x.agent, { ...opts, provider: "different-route" });
+  assert.equal((await read("floor", 12000)).content, undefined);
+  c.state.preset = "paper-v1";
+  c.configure(x.agent, opts);
+  assert.equal(c.readTrial, undefined);
+  c.state.preset = "latest";
+  delete process.env.SPINE_ADAPTIVE_READ_FLOOR;
+  c.configure(x.agent, opts);
+  assert.equal(c.readTrial, undefined);
+});
+
 test("latest: a bare ingress alias never becomes a fold miss after settlement", async t => {
   const x = await setup(t, { penroPreset: "latest" });
   x.begin();

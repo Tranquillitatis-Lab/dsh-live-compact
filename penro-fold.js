@@ -11,6 +11,7 @@ import { readable } from "./penro-structure-view.js";
 import { isCheckpointKind } from "./plan.js";
 import { paused } from "./penro-controls.js";
 import { hybridSettings } from "./settings.js";
+import { ReadFloorTrial } from "./penro-read-floor.js";
 import {
   PolicyController,
   resolveModelConservatism,
@@ -286,6 +287,8 @@ export class PenroSessionController {
       (options.cost?.cacheWrite && options.cost.input > 0 ? options.cost.cacheWrite / options.cost.input : 1);
     this.cacheWriteMultiplier = Number.isFinite(cw) && cw > 0 ? cw : 1;
     const routeKey = JSON.stringify([options.provider ?? route.provider, model]);
+    if (preset !== "latest" || process.env.SPINE_ADAPTIVE_READ_FLOOR !== "1") this.readTrial = undefined;
+    else if (!this.readTrial || this.routeKey !== routeKey) this.readTrial = new ReadFloorTrial();
     if (this.routeKey !== routeKey) this.invalidateGrant();
     this.routeKey = routeKey;
     this.model = model;
@@ -373,6 +376,7 @@ export class PenroSessionController {
   recordReread(target) {
     const registeredAt = this.pending.get(target);
     if (!this.pending.delete(target)) return;
+    this.readTrial?.settle(target, true);
     if (this.policy.settings.preset === "experimental") this.policy.registerReread(registeredAt);
     else this.policy.onOffloadOutcome(true);
   }
@@ -467,6 +471,7 @@ export class PenroSessionController {
     for (const [key, step] of this.pending) {
       if (!force && this.steps - step < horizon) continue;
       this.pending.delete(key);
+      this.readTrial?.settle(key, false);
       this.policy.onOffloadOutcome(false);
     }
   }
