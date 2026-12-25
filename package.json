@@ -16,6 +16,7 @@
     "./gate": "./gate.js",
     "./shadow-search": "./shadow-search.js",
     "./package.json": "./package.json",
+    "./tool-operation": "./penro-tool-operation.js",
     "./penro": "./penro-policy.js"
   },
   "files": [
@@ -42,6 +43,7 @@
     "NOTICE",
     "LICENSE-PENRO",
     "penro-*.js",
+    "penro-tool-operation.d.ts",
     "repair-v4.js"
   ],
   "keywords": [
