@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAssistantMessage, createUserMessage, markAgentLoopRequest } from "@deepseek-ai/dsh-llm";
+import { createAssistantMessage, createToolResultMessage, createUserMessage, markAgentLoopRequest } from "@deepseek-ai/dsh-llm";
 import * as compact from "dsh-live-compact/engine";
 import { outerCall, setup } from "./helpers/hybrid.mjs";
 
@@ -346,10 +346,11 @@ async function dispatch(x, overrides = {}) {
   ], ...overrides.payload };
   const response = { id: responseId, input_transformations: [], status: "completed", output: [], ...overrides.response };
   const events = [];
+  let projected;
   const models = overrides.models ?? {
     async *streamSimple(model, context, options) {
       const before = structuredClone(payload);
-      assert.equal(options.onPayload?.(payload, model), undefined);
+      projected = await options.onPayload?.(payload, model);
       assert.deepEqual(payload, before);
       options.onProviderStreamEvent?.({ type: "response.completed", response }, model);
       overrides.beforeFinish?.();
@@ -361,7 +362,8 @@ async function dispatch(x, overrides = {}) {
     config: route, registration: { provider: { id: route.provider }, adapter: { snapshot: { models } } },
     async *dispatch(options) {
       assert.equal(options, request, "do not append a transient reminder");
-      yield* models.streamSimple({ provider: route.provider, id: route.model, api: "openai-responses" },
+      yield* models.streamSimple({ provider: route.provider, id: route.model, api: "openai-responses",
+        baseUrl: overrides.endpoint ?? "https://fixture.invalid/v1" },
         { payload, response, state }, {});
     },
   };
@@ -369,6 +371,7 @@ async function dispatch(x, overrides = {}) {
   if (!overrides.models) assert.equal(models.streamSimple, original);
   assert.deepEqual(events.map(chunk => chunk.type), ["finish"]);
   x.agent.options.replayState = state;
+  return projected;
 }
 
 test("automatic Responses receipt: no registration, L2, durable L3, next request and archive reads", async t => {
@@ -510,4 +513,103 @@ test("a changed request series during streaming invalidates its late receipt", a
   } });
   x.round("late", "done");
   assert.equal(x.engine.historyEditScope(x.agent, undefined, "cut"), null);
+});
+
+const windowConfig = { responsesCompactionRoutes: [{ ...route, compactThreshold: 4096 }] };
+const baseInput = [{ role: "user", content: "original request" }, { type: "reasoning", encrypted_content: "fixture" }];
+const compacted = { type: "compaction", id: "cmp_1", encrypted_content: "opaque-one" };
+const nativeCall = { type: "function_call", id: "fc_one", call_id: "call_one", name: "shell", arguments: "{}" };
+const resultItem = { type: "function_call_output", call_id: "call_one", output: "ok" };
+const checkpointCount = x => x.session.snapshotEvents().filter(e => e.type === "plugin:dsh-live-compact/responses-window").length;
+
+async function nativeFixture(t, config = windowConfig) {
+  const x = await fixture(t, config);
+  if (x.engine.answeredRoute == null) return;
+  return x;
+}
+
+async function dispatchCheckpoint(x, overrides, earlier) {
+  const pair = x.nextStep();
+  x.append("step/start", pair);
+  const projected = await dispatch(x, overrides);
+  const call = { type: "tool-call", id: "call_one|fc_one", name: nativeCall.name, arguments: "{}" };
+  const content = [call];
+  if (earlier) {
+    x.agent.options.replayState.blocks.unshift({ type: "reasoning", thinkingSignature: JSON.stringify(earlier) });
+    content.unshift({ type: "reasoning", text: "" });
+  }
+  x.append("assistant/message", { ...pair, stream: [], message: createAssistantMessage({
+    source: x.agent.options, content,
+  }) }, { surfaceOp: "append" });
+  x.append("tool/call", { ...pair, callId: call.id, name: call.name, arguments: call.arguments });
+  x.append("tool/result", { ...pair, message: createToolResultMessage({
+    callId: call.id, content: [{ type: "text", text: "ok" }], isError: false,
+  }) }, { surfaceOp: "append" });
+  x.append("step/end", pair);
+  return projected;
+}
+
+test("native projection: multi-marker ordering, configuration restoration and exact route", async t => {
+  const x = await nativeFixture(t);
+  if (!x) return t.skip("requires V4 session records");
+  const effort = { type: "configuration_update", reasoning: { effort: "low" } };
+  const fresh = { ...effort, id: "cfg_latest" };
+  const input = [...baseInput, effort];
+  const latest = { ...compacted, id: "cmp_2", encrypted_content: "opaque-two" };
+  const earlier = { type: "reasoning", id: "rs_done", encrypted_content: "in-checkpoint" };
+  const first = await dispatchCheckpoint(x, { payload: { input }, response: {
+    output: [compacted, effort, earlier, latest, fresh, nativeCall],
+  } }, earlier);
+  assert.deepEqual(first.context_management, [{ type: "compaction", compact_threshold: 4096 }]);
+  assert.equal(checkpointCount(x), 1);
+  const replay = { input: [...input, earlier, nativeCall, resultItem] };
+  const next = await dispatch(x, { payload: replay });
+  assert.deepEqual(next.input, [latest, fresh, nativeCall, resultItem]);
+  assert.equal(x.engine.historyEditScope(x.agent, undefined, "cut"), null);
+  assert.equal(await dispatch(x, { payload: replay, endpoint: "https://other.invalid/v1" }), undefined);
+  assert.equal(await dispatch(x, { payload: { ...replay, tools: [{ name: "changed" }] } }), undefined);
+  assert.equal(await dispatch(x, { payload: { input: [...input, earlier, { ...nativeCall, id: "fc_other" }, resultItem] } }), undefined);
+});
+
+test("native projection: refusal retires the checkpoint and no local edit is granted", async t => {
+  const x = await nativeFixture(t);
+  if (!x) return t.skip("requires V4 session records");
+  await dispatchCheckpoint(x, { response: { output: [compacted, nativeCall] } });
+  const payload = { input: [...baseInput, nativeCall, resultItem] };
+  const rejected = await dispatch(x, { payload, response: {
+    input_transformations: [{ type: "reasoning", action: "removed", reason: "prefix_mismatch" }],
+  } });
+  assert.deepEqual(rejected.input, [compacted, nativeCall, resultItem]);
+  assert.equal(x.engine.historyEditScope(x.agent, undefined, "cut"), null);
+  // Re-arm from the complete local input, never the rejected marker.
+  const fresh = await dispatch(x, { payload });
+  assert.deepEqual(fresh.input, payload.input);
+  assert.equal(fresh.input.some(i => i.type === "compaction"), false);
+});
+
+test("native projection: unsafe, ambiguous or missing evidence leaves no checkpoint", async t => {
+  const x = await fixture(t, windowConfig);
+  for (const response of [
+    { output: [nativeCall, compacted] },
+    { output: [compacted, { type: "unknown" }] },
+    { output: [compacted, nativeCall], input_transformations: undefined },
+    { output: [{ ...compacted, encrypted_content: "" }, nativeCall] },
+    { output: [compacted, nativeCall], id: "wrong-response" },
+    { output: [compacted, { type: "configuration_update", text: {} }, nativeCall] },
+  ]) {
+    await dispatch(x, { response });
+    assert.equal(checkpointCount(x), 0);
+  }
+  for (const payload of [{ store: true }, { previous_response_id: "chain" }, { context_management: [] }]) {
+    assert.equal(await dispatch(x, { payload }), undefined);
+  }
+  for (const config of [{}, { ...windowConfig, appendOnlyReasoningGuard: "on" },
+    { responsesCompactionRoutes: [{ ...route, model: "other", compactThreshold: 4096 }] },
+    { responsesCompactionRoutes: [{ ...route, compactThreshold: 1 }] },
+    { responsesCompactionRoutes: [...windowConfig.responsesCompactionRoutes, ...windowConfig.responsesCompactionRoutes] },
+  ]) {
+    x.engine.liveConfig = config;
+    assert.equal(await dispatch(x, { response: { output: [compacted, nativeCall] } }), undefined);
+  }
+  assert.equal(checkpointCount(x), 0);
 });

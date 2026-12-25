@@ -147,7 +147,7 @@ function wrap(llm, engines, pairing) {
         if (!agent || !owns(engine, agent)) continue;
         try {
           const controller = sessionController(engine, agent, pairing);
-          const observed = observePrepared(engine, agent, controller, options, rest[0], pairing);
+          const observed = observePrepared(engine, agent, controller, options, rest[0], pairing, owns);
           if (observed !== rest[0]) rest[0] = observed;
           const scope = engine.historyEditScope(agent, options, "request");
           if (state.frozen || !scope?.allowNotice || !hybridSettings(engine.liveConfig).stageFold) {

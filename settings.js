@@ -54,6 +54,7 @@ export const HYBRID_DEFAULTS = Object.freeze({
   penroPreset: "latest", activeWorkHysteresis: 2,
   firstStepPrefix: false,
   localCut: true, ingressOffload: true, ingressMinTokens: 0, stageFold: true, foldConservatism: "auto",
+  responsesCompactionRoutes: Object.freeze([]),
 });
 
 function bool(cfgVal, envVal, fallback) {
@@ -151,6 +152,14 @@ const finite = (value) => {
   return Number.isFinite(number) ? number : undefined;
 };
 
+export function responsesCompactThreshold(config, route) {
+  const rows = plain(config?.responsesCompactionRoutes);
+  if (!Array.isArray(rows)) return;
+  const matches = rows.filter(row => row?.provider === route.provider && row.model === route.model);
+  const n = matches[0]?.compactThreshold;
+  if (matches.length === 1 && Number.isSafeInteger(n) && n >= 1024) return n;
+}
+
 export function forceCurrentModel(config) {
   return plain(config?.forceCurrentModel) === true;
 }
@@ -206,6 +215,9 @@ export function configSchema(z, stockSchema) {
     localCut: z.boolean().description("启用本地确定性小切。默认 true（三层融合）适合前端调试、高频命令和测试循环，默认从 20K token 起在本地修剪旧工具轮，无需模型摘要。跨多轮重构、排障或调研需要保留更多原文时，设为 false（原生 Penro Loop），停用轮中和轮末小切，保留动态归档和阶段折叠。").volatile(),
     ingressOffload: z.boolean().description("在工具结果进入上下文前归档大型文本。").volatile(),
     ingressMinTokens: count(0).description("工具结果动态归档的附加下限；0（默认）表示完全由 Penro 信息流缓存经济学动态计算。").volatile(),
+    responsesCompactionRoutes: z.array(z.object({
+      provider: z.string().required(), model: z.string().required(), compactThreshold: count(1024).required(),
+    })).description("支持原生压缩的 Responses 路由和触发阈值（token）。仅填已确认支持 context_management 的路由；默认不额外请求服务端压缩。").volatile(),
     stageFold: z.boolean().description("允许按缓存收益提示折叠已完成阶段。").volatile(),
     penroPreset: z.union(["latest", "vnext", "paper-v1", "experimental"].map(value => z.const(value)))
       .description("Penro 策略。默认 latest（别名 vnext），可选择 paper-v1 或 experimental。").volatile(),

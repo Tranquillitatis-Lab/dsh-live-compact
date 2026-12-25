@@ -67,6 +67,13 @@ function plainReply(message, binding) {
   });
 }
 
+export function preparedReplayMatches(agent, options, route) {
+  const { session } = agent;
+  if (!matches(route, options) || options.sessionId !== session.id || !Array.isArray(options.messages)) return false;
+  const derived = session.deriveMessages();
+  return derived.length === options.messages.length && derived.every((m, i) => m === options.messages[i]);
+}
+
 function validate(binding, agent, options, operation, { engine, active, automatic, selection, balancedAfter }) {
   const { session } = agent;
   const { nodes, contentGeneration: generation } = session.surface;
@@ -78,12 +85,7 @@ function validate(binding, agent, options, operation, { engine, active, automati
       matches(binding, selected ?? agent.options) && noContinuation(agent.options);
   };
   if (!currentRoute() || !Number.isSafeInteger(generation) || !Number.isSafeInteger(seq) || !Array.isArray(nodes)) return null;
-  if (options) {
-    if (operation !== "request" || !matches(binding, options) || options.sessionId !== session.id ||
-        !Array.isArray(options.messages)) return null;
-    const derived = session.deriveMessages();
-    if (derived.length !== options.messages.length || !derived.every((m, i) => m === options.messages[i])) return null;
-  }
+  if (options && (operation !== "request" || !preparedReplayMatches(agent, options, binding))) return null;
   const prior = binding.current;
   if (!options) {
     if (!prior || prior.engine.deref() !== engine || prior.generation !== generation ||

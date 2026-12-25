@@ -131,6 +131,8 @@ export const loadSchema = () => loadHostDependency("@deepseek-ai/schemastery", (
 
 // These dependencies belong to the installed V4 host. Never load a second
 // format catalog, native lock or registry on the 0.2 startup path.
+export const loadSessionStore = () => loadHostDependency("@deepseek-ai/dsh-session-store",
+  () => import("@deepseek-ai/dsh-session-store"));
 export const loadV4Catalog = () => loadHostDependency("@deepseek-ai/dsh-session-format-catalog",
   () => import("@deepseek-ai/dsh-session-format-catalog"));
 export const loadSessionLock = () => loadHostDependency("@deepseek-ai/node-addon-system/flock",

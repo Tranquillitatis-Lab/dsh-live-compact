@@ -2,15 +2,23 @@
 // Require the terminal Responses transformation report for the exact input.
 import { createHash } from "node:crypto";
 import { hybridSettings, routeSettings } from "./settings.js";
-import { bindObservedRequest } from "./penro-replay-boundary.js";
+import { bindObservedRequest, preparedReplayMatches } from "./penro-replay-boundary.js";
 import { observeResponses } from "./penro-pi-observer.js";
 import { signedResponses } from "./penro-route.js";
+import { nativeWindow } from "./penro-responses-window.js";
 
 const receipts = new WeakMap();
 const prefixes = new WeakMap();
 export const noticeName = "live-compact-replay";
 const digest = text => createHash("sha256").update(text).digest("hex");
 const present = text => typeof text === "string" && text.length > 0;
+
+function closeToolPair(session, start, balanced) {
+  const { nodes } = session.surface;
+  if (start < 0) return;
+  while (start < nodes.length && !balanced(session, nodes[start])) start++;
+  return nodes[start];
+}
 
 // Keep the entire assistant item and the results of its outstanding tools.
 // Compare opaque replay items by identity on the wire; never parse signatures.
@@ -42,9 +50,8 @@ function protectedRange(session, request, balanced) {
     }
   }
   if (!signatures.length || last < 0) return;
-  while (last < nodes.length && !balanced(session, nodes[last])) last++;
-  if (last >= nodes.length) return;
-  return { through: nodes[last], signatures };
+  const through = closeToolPair(session, last, balanced);
+  if (through != null) return { through, signatures };
 }
 
 function verifyInput(params, route, signatures, notice) {
@@ -116,7 +123,7 @@ function reportReplay(engine, controller, session, previous, outcome) {
 
 // The caller supplies only the agent-loop request and its prepared dispatch.
 // A route name, a locally started series and store:false are never receipts.
-export function observePrepared(engine, agent, controller, request, prepared, pairing) {
+export function observePrepared(engine, agent, controller, request, prepared, pairing, owns) {
   const previous = receipts.get(agent);
   const pending = previous?.current() && previous.engine.deref() === engine ? previous.pending : undefined;
   receipts.delete(agent);
@@ -132,17 +139,21 @@ export function observePrepared(engine, agent, controller, request, prepared, pa
   const range = protectedRange(session, request, pairing.after);
   if (!range) return prepared;
   receipt.through = range.through;
-  const grant = previous?.through === range.through ? admittedNotice(session, pending) : null;
+  const grant = admittedNotice(session, pending);
   const route = { sessionId: session.id, provider: request.provider, model: request.model, api: "openai-responses" };
   const key = range.signatures.at(-1);
   const previousPrefix = prefixes.get(session);
+  const window = nativeWindow(engine, agent, controller, route, () => current() && owns(engine, agent) &&
+    !request.signal?.aborted && session.seq === receipt.revision && session.surface.contentGeneration === receipt.generation &&
+    preparedReplayMatches(agent, request, route));
   let wire, completed, newReasoning, rejection;
   const callbacks = {
-    onPayload(payload) {
+    onPayload(payload, model) {
       try {
         if (wire || completed) rejection = "ambiguous";
         wire = verifyInput(payload, route, range.signatures, grant?.notice);
         if (!wire || (previousPrefix?.key === key && previousPrefix.prefix !== wire.prefix)) rejection = "changed";
+        if (!rejection) return window?.project(payload, model);
       } catch { rejection = "unknown"; }
     },
     onProviderStreamEvent(event) {
@@ -158,6 +169,7 @@ export function observePrepared(engine, agent, controller, request, prepared, pa
       else if (changes.length) rejection = changes.some(c => c?.reason === "prefix_mismatch") ? "prefix_mismatch" : "transformed";
       newReasoning = response.output.some(item => item?.type === "reasoning");
       completed = response.id;
+      if (!rejection) window?.completed(response.output);
     },
   };
   return observeResponses(prepared, route, callbacks, chunk => {
@@ -167,7 +179,17 @@ export function observePrepared(engine, agent, controller, request, prepared, pa
         receipt.start !== session.surface.nodes.length ||
         r?.responseId !== completed || r.kind !== "pi-ai" || r.version !== 2 || r.api !== route.api ||
         r.provider !== route.provider || r.model !== route.model || !["stop", "toolUse"].includes(r.stopReason)) return;
+    if (window?.stale) rejection = "changed";
     if (previousPrefix?.key === key) reportReplay(engine, controller, session, previousPrefix, rejection ?? "accepted");
+    if (window?.finish(completed, rejection)) return;
+    if (window?.anchor != null) {
+      // Native coverage can extend past the last reasoning block. Never
+      // change the original input or the reply that proves this checkpoint.
+      const { nodes } = session.surface;
+      const start = Math.max(nodes.indexOf(receipt.through), nodes.indexOf(window.anchor));
+      receipt.through = closeToolPair(session, start, pairing.after);
+      if (receipt.through == null) return;
+    }
     if (rejection || !wire || newReasoning ||
         !chunk.replayState.blocks?.every(b => b.type === "text" || b.type === "tool-call")) return;
     receipt.id = completed;
@@ -178,8 +200,10 @@ export function observePrepared(engine, agent, controller, request, prepared, pa
     receipt.engine = new WeakRef(engine);
     receipt.current = current;
     receipts.set(agent, receipt);
-    if (grant && wire.sent && scope.first === grant.editScope.first && hybridSettings(engine.liveConfig).stageFold &&
-        !controller.foldPaused()) controller.grant = { ...grant, editScope: scope };
+    if (grant && wire.sent && previous.through === receipt.through && scope.first === grant.editScope.first &&
+        hybridSettings(engine.liveConfig).stageFold && !controller.foldPaused()) {
+      controller.grant = { ...grant, editScope: scope };
+    }
   });
 }
 
