@@ -85,8 +85,8 @@ dsh-live-compact --version
 | 会话命令 | 作用 |
 | --- | --- |
 | `/live-compact status` | 分行查看启用状态、策略、冻结状态和计数。 |
-| `/live-compact disable` | 等同于面板中的「禁用本会话」。停用入站归档、轮中和轮末小切、折叠提示及提交。仍可用 `read` 和 `find` 回查，宿主原生压缩保持可用。 |
-| `/live-compact enable` | 启用本会话。原有冻结状态和策略保持不变，已冻结时另用 `/live-compact unfreeze` 恢复。 |
+| `/live-compact disable` | 等同于面板中的「高级设置 → 本会话禁用」。停用入站归档、轮中和轮末小切、折叠提示及提交。仍可用 `read` 和 `find` 回查，宿主原生压缩保持可用。 |
+| `/live-compact enable` | 禁用后可在面板直接点击「启用本会话」。原有冻结状态和策略保持不变，已冻结时另用 `/live-compact unfreeze` 恢复。 |
 | `/live-compact preset latest` | 切换当前会话的预设。也可将 `latest` 换成 `paper-v1` 或 `experimental`。 |
 | `/live-compact preset inherit` | 清除当前会话的策略覆盖，重新跟随插件设置。 |
 | `/live-compact freeze` | 等同于面板中的 **暂停压缩**。保留已有卡片和摘要，暂停新的入站归档、本地小切、折叠提示和提交。仍可回查原文，宿主原生压缩保持可用。 |

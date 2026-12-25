@@ -209,7 +209,7 @@ function clientHarness({ portal = true, width = 1000, language = "en" } = {}) {
     tree = Component({ ...props, t: (key) => dicts[definition.locale][language][key] });
     for (const node of all(tree, (item) => item.props.ref)) {
       node.props.ref.current ??= { getBoundingClientRect: () => ({ left: 50, width: 120, top: 600, bottom: 620 }),
-        contains(value) { return value === this; }, focus() { focused = true; } };
+        contains(value) { return value === this; }, focus() { focused = true; document.activeElement = this; } };
     }
     while (effects.length) effects.shift()();
     return tree;
@@ -399,6 +399,13 @@ test("Chinese dock labels keep the reading inline and send the original preset i
   assert.ok(textOf(panel).includes("本会话累计"));
   for (const key of ["上下文窗口", "峰值", "预计节省", "缓存读取 / 统计输入", "L1 入站归档", "L2 本地小切", "L3 阶段折叠",
     "原生压缩", "压缩策略", "自动调节", "高级设置", "复用间隔", "预计回读概率", "暂停压缩"]) assert.ok(textOf(panel).includes(key), key);
+  const details = all(panel, n => n.type === "details")[0];
+  assert.ok(!details.props.open);
+  const disable = button(details, "本会话禁用");
+  assert.ok(disable);
+  assert.equal(all(details, n => n.props.id === disable.props["aria-describedby"]).length, 1);
+  assert.equal(button(panel, "禁用本会话"), undefined);
+  assert.equal(button(details, "暂停压缩"), undefined);
   assert.doesNotMatch(textOf(panel), /offload_q|Freeze|paper-v1|latest|experimental/);
   const bars = all(panel, (n) => n.props.className === "lc-track");
   assert.deepEqual(bars.map((n) => n.props.children[0].props.style.width), ["32.8125%"]);
@@ -577,16 +584,47 @@ test("#161 a host visibility veto unmounts the UI and stops every refresh trigge
 
 test("#161 per-session enable and disable in the panel leave freeze independent", async () => {
   const client = await readyClient();
-  await openPanel(client);
-  button(client.tree(), "Disable for session").props.onClick();
+  const panel = await openPanel(client);
+  const details = all(panel, n => n.type === "details")[0];
+  assert.ok(!details.props.open);
+  assert.equal(button(all(panel, n => n.props.className === "lc-actions")[0], "Disable for session"), undefined);
+  const disable = button(details, "Disable for session");
+  assert.ok(disable);
+  disable.props.onClick();
   assert.deepEqual(JSON.parse(client.requests[1].options.body), { sessionId: "session-a", action: "disable" });
   client.respond(1, snapshot("session-a", { enabled: false }));
   await client.flush();
   assert.ok(button(client.tree(), "Freeze"));
-  button(client.tree(), "Enable for session").props.onClick();
+  assert.equal(button(client.tree(), "Disable for session"), undefined);
+  const actions = all(client.tree(), n => n.props.className === "lc-actions")[0];
+  const enable = button(actions, "Enable for session");
+  assert.equal(client.document.activeElement, enable.props.ref.current);
+  client.document.activeElement = client.document.body;
+  enable.props.onClick();
   assert.equal(JSON.parse(client.requests[2].options.body).action, "enable");
   client.respond(2, snapshot("session-a", { enabled: true }));
   await client.flush();
-  assert.ok(button(client.tree(), "Disable for session"));
+  assert.ok(button(all(client.tree(), n => n.type === "details")[0], "Disable for session"));
+  assert.equal(button(client.tree(), "Enable for session"), undefined);
+  assert.equal(client.document.activeElement, all(client.tree(), n => n.type === "summary")[0].props.ref.current);
+  client.unmount();
+});
+
+test("session disable reports failure inside advanced settings and lets the user retry", async () => {
+  const client = await readyClient({ language: "zh", width: 350 });
+  await openPanel(client);
+  button(client.tree(), "本会话禁用").props.onClick();
+  client.respond(1, {}, 500);
+  await client.flush();
+  const details = all(client.tree(), n => n.type === "details")[0];
+  assert.equal(all(client.tree(), n => n.props.role === "alert").length, 1);
+  assert.match(textOf(details), /更新失败/);
+  button(details, "本会话禁用").props.onClick();
+  const elsewhere = client.document.activeElement = {};
+  client.respond(2, snapshot("session-a", { enabled: false }));
+  await client.flush();
+  assert.ok(button(client.tree(), "启用本会话"));
+  assert.equal(all(client.tree(), n => n.props.role === "alert").length, 0);
+  assert.equal(client.document.activeElement, elsewhere);
   client.unmount();
 });
