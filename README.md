@@ -108,7 +108,11 @@ dsh-live-compact --version
 
 仅实验策略允许在单条摘要变更中使用 `correction: true`，在工具成功返回后将事实纠正追加到末尾，原摘要不变。该操作可单独进行，无需等待折叠提示。对已授权的单条摘要使用 `override: true` 可在原位改写，即使新内容没有缩短。
 
-`read-targets` 识别 POSIX、Windows 盘符路径、相对路径和 UNC 路径。复用统计只计成功读取的输入文件，排除搜索表达式、脚本和输出重定向。仅当 PTC `run_code` 有子调用且全部为 `read`、`read_file`、`view` 或 `fs_read` 时，才沿用直接读取的 12,000 token 保护下限。
+`read-targets` 识别 POSIX、Windows 盘符路径、相对路径和 UNC 路径。复用统计只计成功读取的输入文件，排除搜索表达式、脚本和输出重定向。
+
+入站归档按**本次操作**选择门槛。DSH 工具可用 `presentCall(args)` 返回 `{ card: "generic", kind: "read", title: "…" }` 表示正在读取正文；同一个工具在写入时可以返回 `kind: "edit"`。也可在 `output.presentationMeta` 中返回 `{ liveCompact: { ingress: "read" } }`，或用 `"default"` 指定普通策略。明确的非读取分类优先。这里只影响内容何时归档，不授予执行权限。
+
+PTC `run_code` 必须有子调用且全部为读取，才能沿用直接读取的 12,000 token 保护下限。搜索、命令、混合或无法识别的调用仍走普通策略。没有声明的旧版内置和 dsh-ops 专用读取工具保留兼容映射。工具名中包含 `read`、可并行执行、参数或输出中的同名字段都不构成读取声明。
 
 ### 路由和决策日志
 

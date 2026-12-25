@@ -226,6 +226,66 @@ test("v1.3 pure PTC reads preserve the exact 12000-token floor and archive only 
   }
 });
 
+test("read pricing follows the operation, not the tool name, arguments or output text", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 200000, cost: [2, 0.5, 8] });
+  const c = x.controller();
+  c.latest = 90000;
+  const text = exactTokens(c, 3360);
+  let seq = 0;
+  const library = { presentCall: args => ({ card: "generic", title: "Library", kind: args.op }) };
+  async function archived(definition, op, meta, name = "library") {
+    const exec = { agent: x.agent, name, callId: "case-" + ++seq, arguments: { op, readOnlyHint: true },
+      signal: x.signal, definition };
+    const result = { content: [block(text)], isError: false, value: { liveCompact: { ingress: "read" } }, meta };
+    const decision = await x.tools.ctx.waterfall("tools/post-execute", exec, result, () => ({ kind: "accept" }));
+    return !!decision.content;
+  }
+  assert.equal(await archived(library, "read"), false);
+  assert.equal(await archived(library, "edit"), true);
+  assert.equal(await archived(library, "search"), true);
+  assert.equal(await archived(library, "execute", undefined, "ops_read_files"), true);
+  assert.equal(await archived({}, "read", { liveCompact: { ingress: "read" } }), false);
+  assert.equal(await archived(library, "read", { liveCompact: { ingress: "default" } }), true);
+  assert.equal(await archived(library, "edit", { liveCompact: { ingress: "read" } }), true);
+  assert.equal(await archived({ isConcurrencySafe: () => true }, "read"), true);
+  assert.equal(await archived({ presentCall() { throw Error("unsupported"); } }, "read"), true);
+});
+
+test("#170: direct and PTC dsh-ops reads share the native read cap, not the command threshold", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 200000, cost: [2, 0.5, 8] });
+  const c = x.controller();
+  c.latest = 90000;
+  const medium = exactTokens(c, 3360);
+  const cap = POLICY_PRIORS.DEFAULT_READ_HARD_CAP;
+  let seq = 0;
+  async function run(names, text) {
+    const id = "ops-" + ++seq;
+    const name = Array.isArray(names) ? "run_code" : names;
+    const outer = outerCall(x, { id, name });
+    if (Array.isArray(names)) names.forEach((child, i) => dispatch(x, id, child, i + 1));
+    const result = await ingress(x, id, text, name);
+    outer.finish();
+    if (result.content) assert.equal(loadArchive(x.session, "ingress:" + id).text, text);
+    return !!result.content;
+  }
+  for (const tool of ["ops_inspect_local_file", "ops_read_files", "ops_read_table", "ops_read_docx", "ops_read_pdf"]) {
+    assert.equal(await run(tool, medium), false, tool);
+    assert.equal(await run([tool], medium), false, "PTC " + tool);
+  }
+  for (const names of ["ops_read_files", ["read", "ops_read_pdf", "ops_read_docx"]]) {
+    assert.equal(await run(names, exactTokens(c, cap)), false);
+    assert.equal(await run(names, exactTokens(c, cap + 1)), true);
+  }
+  for (const names of ["ops_bash", ["ops_bash"], "ops_read_future", ["ops_read_files", "ops_bash"],
+    ["ops_read_files", "ops_edit_file"], ["ops_read_files", "ops_read_future"]]) {
+    assert.equal(await run(names, medium), true, String(names));
+  }
+});
+
 test("v1.3 mixed, empty and unrelated PTC evidence keep normal ingress pricing", async (t) => {
   const x = await setup(t);
   x.begin();
