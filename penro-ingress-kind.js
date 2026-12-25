@@ -5,15 +5,22 @@ const legacyReaders = new Set([
   "ops_inspect_local_file", "ops_read_files", "ops_read_table", "ops_read_docx", "ops_read_pdf",
 ]);
 
-// DSH 0.2 does not expose exec.definition. Capture just the call kind
-// before execution, so a later registration cannot relabel a running call.
+function weakToken(value) {
+  return value != null && (typeof value === "object" ||
+    (typeof value === "symbol" && Symbol.keyFor(value) === undefined));
+}
+
+// DSH 0.2 lacks exec.definition. Capture the scoped binding before execution,
+// so re-registering a tool while it runs cannot relabel the result.
 const captured = new WeakMap();
 export function captureLegacyKind(tools, exec) {
-  if (exec.definition || !exec.token || exec.name === "run_code") return;
+  if (!weakToken(exec.token) || exec.name === "run_code") return;
   try {
     const definition = tools.get(exec.name, exec.agent);
     if (definition?.presentCall) captured.set(exec.token, declaredKind(definition, exec.arguments));
-  } catch { /* Missing intent is not an execution veto. */ }
+  } catch {
+    captured.set(exec.token, false);
+  }
 }
 
 function declaredKind(definition, args) {
@@ -47,10 +54,11 @@ export function readIngress(exec, result, dispatches) {
   if (exec.name !== "run_code") {
     const read = operation(exec, result);
     const parent = exec.parent?.token ?? exec.parent;
-    if (parent && (typeof parent === "object" || (typeof parent === "symbol" && Symbol.keyFor(parent) === undefined))) {
+    if (weakToken(parent)) {
       let calls = programs.get(parent);
       if (!calls) programs.set(parent, calls = new Map());
-      calls.set(exec.callId, { name: exec.name, read });
+      // A duplicate or ambiguous child ID cannot supersede an earlier write.
+      calls.set(exec.callId, { name: exec.name, read: read && !calls.has(exec.callId) });
     }
     return read;
   }

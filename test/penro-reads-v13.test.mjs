@@ -8,6 +8,7 @@ import {
   normalizeReadPath,
   ptcDispatches,
 } from "../penro-read-targets.js";
+import { readIngress } from "../penro-ingress-kind.js";
 import { PolicyController, POLICY_PRIORS } from "../penro-policy.js";
 import { archive, loadArchive } from "../penro-vault.js";
 import { shadowDirectory } from "../shadow.js";
@@ -251,6 +252,23 @@ test("read pricing follows the operation, not the tool name, arguments or output
   assert.equal(await archived(library, "edit", { liveCompact: { ingress: "read" } }), true);
   assert.equal(await archived({ isConcurrencySafe: () => true }, "read"), true);
   assert.equal(await archived({ presentCall() { throw Error("unsupported"); } }, "read"), true);
+});
+
+test("PTC read evidence belongs to one execution, not a reusable call ID", () => {
+  const rows = [{ data: { name: "library", subCallId: "same" } }];
+  const child = (parent, kind, callId = "same") => readIngress({ name: "library", parent, callId,
+    definition: { presentCall: () => ({ card: "generic", title: "Library", kind }) } }, {}, []);
+  const program = token => readIngress({ name: "run_code", token }, {}, rows);
+  const read = Symbol(), conflict = Symbol(), incomplete = Symbol();
+  child({ token: read }, "read");
+  child(conflict, "edit");
+  child(conflict, "read");
+  child(incomplete, "read");
+  child(incomplete, "edit", "missing-from-log");
+  assert.equal(program(read), true);
+  assert.equal(program(conflict), false, "a duplicate child ID cannot hide a write");
+  assert.equal(program(incomplete), false, "a missing log row cannot hide a write");
+  assert.equal(program(read), false, "consumed evidence must not carry over");
 });
 
 test("#170: direct and PTC dsh-ops reads share the native read cap, not the command threshold", async t => {

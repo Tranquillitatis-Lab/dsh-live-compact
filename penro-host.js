@@ -90,9 +90,9 @@ function register(tools, engines, pairing) {
         const reason = denial(exec);
         return reason && decision?.kind === "allow" ? { kind: "deny", reason } : decision;
       });
-    if (typeof tools.getAll !== "function" && typeof tools.get === "function") {
+    if (typeof tools.get === "function") {
       stopCapture = tools.ctx.on("tools/pre-execute", (exec, next) => {
-        if (owner(exec.agent)) captureLegacyKind(tools, exec);
+        if (!exec.definition && owner(exec.agent)) captureLegacyKind(tools, exec);
         return next();
       });
     }

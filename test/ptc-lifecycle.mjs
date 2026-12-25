@@ -129,17 +129,22 @@ test("PTC seals the program before later side effects or context access", async 
   ]);
 });
 
-for (const mode of ["kind", "meta", "mixed"]) {
-  test(`PTC: price a third-party reader per operation (${mode})`, async t => {
+for (const [source, mixed] of [["kind", false], ["kind", true], ["meta", false], ["meta", true]]) {
+  test(`PTC: third-party reader via ${source} (${mixed ? "read + edit" : "read"})`, async t => {
+    let publishedMeta = false;
     const x = await setup(t, {}, undefined, undefined, { mode: "ptc" });
     const text = "a".repeat(14000);
     x.tools.register({
       name: "library", description: "Fixture", host: "independent",
       parameters: { type: "object", properties: { op: { type: "string" } } },
       output: { schema: { type: "string" }, render: (_, value) => [{ type: "text", text: value }],
-        ...(mode !== "kind" && { presentationMeta: args => ({ liveCompact: { ingress: args.op === "get" ? "read" : "default" } }) }),
+        ...(source === "meta" && { presentationMeta(args) {
+          publishedMeta = true;
+          return { liveCompact: { ingress: args.op === "get" ? "read" : "default" } };
+        } }),
       },
-      ...(mode === "kind" && { presentCall: () => ({ card: "generic", title: "Library", kind: "read" }) }),
+      ...(source === "kind" && { presentCall: args => ({ card: "generic", title: "Library",
+        kind: args.op === "get" ? "read" : "edit" }) }),
       async execute(args) { return args.op === "get" ? text : "done"; },
     });
     await mountPtc(x.ctx, x.root, x.session);
@@ -149,13 +154,12 @@ for (const mode of ["kind", "meta", "mixed"]) {
     x.notice({ contextWindow: 200000, cost: [2, 0.5, 8] });
     x.controller().latest = 90000;
     const program = 'const text = await tools.library({op:"get"});' +
-      (mode === "mixed" ? 'await tools.library({op:"edit"});' : "") +
+      (mixed ? 'await tools.library({op:"edit"});' : "") +
       'if (typeof inspect === "function") inspect(text); else console.log(text)';
     const result = await runCode(x, program);
     assert.equal(result.isError, false, JSON.stringify(result.content).slice(0, 300));
-    // 0.2.0 has no output.presentationMeta; undeclared tools keep dynamic pricing.
-    const noMeta = mode === "meta" && sessions.Session && typeof x.tools.setExecutor !== "function";
-    if (mode === "mixed" || noMeta) assert.match(result.content[0].text, /shadow:ingress:outer/);
+    // DSH 0.2.0 never invokes output.presentationMeta. No signal means ordinary pricing.
+    if (mixed || (source === "meta" && !publishedMeta)) assert.match(result.content[0].text, /shadow:ingress:outer/);
     else assert.ok(result.content[0].text.includes(text), "pure reader should be delivered intact");
   });
 }
