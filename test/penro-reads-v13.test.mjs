@@ -281,6 +281,10 @@ test("PTC pricing uses settled metadata without a live child and defaults on con
   const read = row("library", "read");
   assert.equal(classify(begin, read), true, "the start is not a second operation");
   assert.equal(classify(read), true);
+  assert.equal(classify(row(undefined, "read")), false, "unbound tool");
+  assert.equal(classify(row("", "read")), false);
+  assert.equal(classify({ ...read, data: { ...read.data, isError: true } }), false);
+  assert.equal(classify({ ...read, data: { ...read.data, error: { code: "STOP" } } }), false);
   assert.equal(classify(begin, begin, read), false, "duplicate start");
   assert.equal(classify(read, read), false, "duplicate outcome");
   assert.equal(classify(read, begin), false, "start after outcome");

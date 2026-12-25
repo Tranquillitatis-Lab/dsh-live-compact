@@ -78,7 +78,9 @@ export function readIngress(exec, result, dispatches) {
   for (const { type, data } of dispatches) {
     const { name, subCallId: id } = data;
     const hint = type === "tool/ptc-dispatch" ? ingressHint(data.meta) : undefined;
-    if (hint === false) return false;
+    if (typeof name !== "string" || !name.trim() || hint === false) return false;
+    // A failed dispatch cannot substantiate a new positive result hint.
+    if (hint === true && (data.isError || data.error)) return false;
     if (typeof id !== "string" || !id) {
       if (!legacyReaders.has(name)) return false;
       continue;
