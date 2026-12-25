@@ -55,7 +55,38 @@ function operation(exec, result) {
 // execution, not the session or a reusable call ID. Retain no result bodies.
 const programs = new WeakMap();
 
-export function readIngress(exec, result, dispatches) {
+// Only the host can report an ordered list of original inspection identities.
+// Equality checks below can invalidate that report, never establish it.
+function displayedReads(exec, result, rows, calls, sources) {
+  const logs = result.value?.logs;
+  if (!calls || !Array.isArray(sources) || !sources.length || sources.length > calls.size ||
+      !Array.isArray(logs) || logs.length !== sources.length || result.value.outputTruncated ||
+      result.isError !== false || result.content?.length !== 1 || result.content[0].type !== "text") return false;
+  const wanted = new Map(sources.map((id, i) => [id, i]));
+  if (wanted.size !== sources.length || rows.length !== 2 * calls.size) return false;
+  const started = new Set(), settled = new Set();
+  for (const { type, data } of rows) {
+    const id = data.subCallId, child = calls.get(id);
+    if (!child || child.duplicate || child.name !== data.name || data.rootCallId !== exec.callId ||
+        data.parentCallId !== exec.callId || typeof id !== "string" || !id) return false;
+    if (type === "tool/ptc-dispatch-start") {
+      if (started.has(id)) return false;
+      started.add(id);
+      continue;
+    }
+    if (type !== "tool/ptc-dispatch" || !started.has(id) || settled.has(id) || data.isError !== false || data.error) return false;
+    settled.add(id);
+    if (!wanted.has(id)) continue;
+    if (!child.read || ingressHint(data.meta) === false || !Array.isArray(data.content) ||
+        !data.content.every(b => b.type === "text" && typeof b.text === "string")) return false;
+    const text = data.content.map(b => b.text).join("\n");
+    if (!text || logs[wanted.get(id)] !== (text.endsWith("\n") ? text : text + "\n")) return false;
+    wanted.delete(id);
+  }
+  return wanted.size === 0 && logs.join("") === result.content[0].text;
+}
+
+export function readIngress(exec, result, dispatches, sources) {
   if (exec.name !== "run_code") {
     const read = operation(exec, result);
     const parent = exec.parent?.token ?? exec.parent;
@@ -63,13 +94,15 @@ export function readIngress(exec, result, dispatches) {
       let calls = programs.get(parent);
       if (!calls) programs.set(parent, calls = new Map());
       // A duplicate or ambiguous child ID cannot supersede an earlier write.
-      calls.set(exec.callId, { name: exec.name, read: read && !calls.has(exec.callId) });
+      const duplicate = calls.has(exec.callId);
+      calls.set(exec.callId, { name: exec.name, read: read && !duplicate, duplicate });
     }
     return read;
   }
   const calls = programs.get(exec.token);
   programs.delete(exec.token);
   if (!dispatches.length) return false;
+  if (sources !== undefined) return displayedReads(exec, result, dispatches, calls, sources);
   // Even a child missing from the log must not hide a command in a batch.
   if (calls) for (const call of calls.values()) if (!call.read) return false;
   // A start and its outcome describe one child. Only a settled event can

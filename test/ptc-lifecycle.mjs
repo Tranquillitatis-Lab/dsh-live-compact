@@ -163,3 +163,35 @@ for (const [source, mixed] of [["kind", false], ["kind", true], ["meta", false],
     else assert.ok(result.content[0].text.includes(text), "pure reader should be delivered intact");
   });
 }
+
+for (const direct of [true, false]) {
+  test(`PTC: write then inspect ${direct ? "original object" : "its string field"}`, async t => {
+    const x = await setup(t, {}, undefined, undefined, { mode: "ptc" });
+    const text = "x".repeat(14000);
+    let observed;
+    x.tools.ctx.on("tools/ptc-output-sources", (_token, ids) => { observed = ids; });
+    x.tools.register({
+      name: "library", description: "Fixture", host: "independent",
+      parameters: { type: "object", properties: { op: { type: "string" } } },
+      output: { schema: { type: "object", properties: { text: { type: "string" } } },
+        render: (_, value) => [{ type: "text", text: value.text }] },
+      presentCall: args => ({ card: "generic", title: "Library", kind: args.op === "get" ? "read" : "edit" }),
+      async execute(args) { return { text: args.op === "get" ? text : "saved" }; },
+    });
+    await mountPtc(x.ctx, x.root, x.session);
+    x.begin();
+    x.end();
+    x.begin();
+    x.notice({ contextWindow: 200000, cost: [2, 0.5, 8] });
+    x.controller().latest = 90000;
+    const code = 'await tools.library({op:"save"}); const item = await tools.library({op:"get"});' +
+      `if (typeof inspect === "function") inspect(${direct ? "item" : "item.text"}); else console.log(item.text)`;
+    const result = await runCode(x, code);
+    assert.equal(result.isError, false, JSON.stringify(result.content).slice(0, 250));
+    if (!direct) assert.equal(observed, undefined);
+    if (observed) {
+      assert.deepEqual(observed, ["outer:ptc:2"]);
+      assert.equal(result.content[0].text, text + "\n");
+    } else assert.match(result.content[0].text, /shadow:ingress:outer/);
+  });
+}
