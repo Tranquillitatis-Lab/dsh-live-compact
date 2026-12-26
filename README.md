@@ -290,6 +290,9 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 
 > DSH 每组含四模型的 80 场前端构建和 24 场后端排障。Pi 使用三模型 WebUniverse 固定 20 题，每组连续运行并持久化会话。任务集和会话方式不同，绝对通过率不宜跨宿主比较。
 
+<details>
+<summary>历史版本测评归档（v1.1.12 – v1.1.23，含分版本汇总图与原始数据）</summary>
+
 ## 1.1.23 历史测评 · 稳定性与 DSH 0.3 兼容修复
 
 **1.1.23**针对 [#98](https://github.com/Tranquillitatis-Lab/dsh-live-compact/issues/98) 适配 DSH 0.3。切换模型后如需官方摘要，可设置专用摘要路由。启用 forceCurrentModel 时优先使用当前选择。目标窗口不足时，请改用更大窗口，或关闭强制选项并指定可用的专用摘要模型。针对 [#101](https://github.com/Tranquillitatis-Lab/dsh-live-compact/issues/101)，切换模型时若压缩已无法继续缩短上下文，只有实测用量严格低于目标窗口扣除预留输出后的消息预算，才会放行。官方摘要仍可能重建系统提示，实际缓存命中取决于服务端。
@@ -398,6 +401,8 @@ STEP-5 较 1.1.22 多用 2,209.3 秒，其中首个计时流块到助手消息�
 ![OpenCode Aider / Web-Bench 对照](docs/benchmarks-opencode-2026-11-09.png)
 
 ![1.1.12 GLM-5.3 Flash：DSH 原版、DSH Billion 与 Live Compact 三方对照](docs/benchmark-dsh-three-way-glm53-1.1.12-2026-11-17.png)
+
+</details>
 
 
 ## 云端和本地怎么用
