@@ -66,6 +66,7 @@ import {
 import { buildBoundedPreSlim, buildSendLess, decideThunder, estimateThunderTokens } from "./thunder.js";
 import { inCooldown, skipLiveOfficialCompaction } from "./cooldown.js";
 import { activeCompactionPeers, warnCompactionStandDown, ENGINE_GENERATION, ENGINE_GENERATION_KEY } from "./gate.js";
+import { loadSummaryProfile } from "./summary-profile.js";
 
 const PI_AI_CATALOG = "@earendil-works/pi-ai/providers/all";
 const PI_AI_PACKAGE = "@earendil-works/pi-ai";
@@ -2323,6 +2324,33 @@ function guardedSummaryContext(ctx, selected) {
   }
   const scoped = Object.create(llm, { stream: { value: stream } });
   return Object.create(ctx, { llm: { value: scoped } });
+}
+
+// opt-in 的摘要约定继承：只影响被接管引擎的官方摘要请求。给 ctx.llm.stream 套一层，
+// 把宿主在末尾追加的压缩指令换成对端的指令；其余系统提示、工具、历史与路由不变。
+function summaryProfileContext(ctx, profile) {
+  if (!profile?.instruction) return ctx;
+  const llm = ctx.llm;
+  function stream(options) {
+    const messages = profile.replaceInstruction
+      ? profile.replaceInstruction(options?.messages, profile.instruction)
+      : replaceSummaryInstruction(options?.messages, profile.instruction);
+    return llm.stream({ ...options, messages });
+  }
+  const scoped = Object.create(llm, { stream: { value: stream, enumerable: true, configurable: true } });
+  return Object.create(ctx, { llm: { value: scoped, enumerable: true, configurable: true } });
+}
+
+function replaceSummaryInstruction(messages, instruction) {
+  if (!Array.isArray(messages) || messages.length === 0) return messages;
+  const copy = [...messages];
+  const last = copy[copy.length - 1];
+  if (last?.role !== "user") return copy;
+  copy[copy.length - 1] = Object.freeze({
+    ...last,
+    content: Object.freeze([{ type: "text", text: instruction }]),
+  });
+  return copy;
 }
 
 // Headless hosts may not install the API modelSelection projection. Fold
@@ -6694,6 +6722,23 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     return false;
   }
 
+  // opt-in：只有配置了 summaryProfile（由 presetEngines 接管写入）才加载对端摘要约定。
+  // 默认未配置时立即得到 null，后续路径与原实现一致。
+  summaryProfile() {
+    if (this.peerSummaryProfile !== undefined) return this.peerSummaryProfile;
+    const specifier = typeof this.liveConfig?.summaryProfile === "string" ? this.liveConfig.summaryProfile : "";
+    this.peerSummaryProfile = specifier
+      ? loadSummaryProfile(specifier).then((profile) => {
+          if (!profile) this.ctx.logger?.warn?.(`spine: 摘要约定 ${specifier} 不可用，沿用宿主原生摘要指令。`);
+          return profile;
+        }, (error) => {
+          this.ctx.logger?.warn?.(`spine: 摘要约定 ${specifier} 加载失败，沿用宿主原生摘要指令。${error instanceof Error ? error.message : String(error)}`);
+          return null;
+        })
+      : Promise.resolve(null);
+    return this.peerSummaryProfile;
+  }
+
   async summarizeOfficial(input, agent, signal) {
     this.recordDecision(this.stateFor(agent), { phase: "official-summary", result: "started" });
     signal?.throwIfAborted();
@@ -6706,6 +6751,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const route = this.pressureContexts.get(signal)?.target ??
       (this.officialPressureRequests.has(signal) ? this.pressureSummaryRoute(agent, selected, answered) : null);
     let result;
+    const profile = await this.summaryProfile();
     try {
       if (selected) {
         // The host reads instance-owned projections, including answeredRoute.
@@ -6714,7 +6760,11 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           minSummaryTokens: selected.minSummaryTokens,
           summarizationProvider: selected.provider, summarizationModel: selected.model };
         const ctx = this.answeredRoute == null ? this.ctx : guardedSummaryContext(this.ctx, selected);
-        const receiver = Object.create(this, { config: { value: config }, ctx: { value: ctx } });
+        const receiver = Object.create(this, { config: { value: config }, ctx: { value: summaryProfileContext(ctx, profile) } });
+        result = await super.summarize.call(receiver, input, agent, signal);
+      } else if (profile) {
+        // Same instance-owned state as super.summarize(this), only this call's ctx is wrapped.
+        const receiver = Object.create(this, { ctx: { value: summaryProfileContext(this.ctx, profile) } });
         result = await super.summarize.call(receiver, input, agent, signal);
       } else {
         result = await super.summarize(input, agent, signal);
@@ -6722,6 +6772,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     } catch (error) {
       if (route && error instanceof Error) this.officialSummaryFailures.set(error, route);
       throw error;
+    }
+    // 沿用对端的输出整理（例如剥掉 <analysis> 只留 <summary>），再做本插件的可用性检查。
+    if (profile?.extract && Array.isArray(result?.summary)) {
+      result = { ...result, summary: profile.extract(result.summary) };
     }
     const blocks = Array.isArray(result?.summary) ? result.summary : [];
     const usable = blocks.some((block) => {

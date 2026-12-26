@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import { contextProperty, entryOf, loadBase, rootContext, STOCK_ENGINE as STOCK } from "./adapter.js";
 import { configSnapshot, engineConfig, normalizeRetryConfig, stockRetryKeys } from "./settings.js";
+import { peerEngineProfile, presetEngineAdapters, profileAcceptsTakeover } from "./summary-profile.js";
 
 const OURS = "dsh-live-compact";
 const PRESET_IDS = new Set(["standard", "ptc", "minimal", "cordis", "preset-standard", "preset-ptc", "preset-minimal", "preset-cordis"]);
@@ -161,6 +162,15 @@ function rewriteEntry(entry, loadable, rootConfig) {
     if (!loadable || entry.disabled === true) return entry;
     return { ...entry, name: OURS, config: withEngineConfig(entry, rootConfig) };
   }
+  // opt-in 的预设引擎适配器：只有用户在 presetEngines 里显式声明、且对端没有选择
+  // 别的压缩方式时才接管。未声明的引擎在这里得到 null，后续逻辑与原来完全一致。
+  const peer = peerEngineProfile(entry.name, entry.config, presetEngineAdapters(configSnapshot(rootConfig)));
+  if (peer) {
+    if (!loadable || entry.disabled === true || !profileAcceptsTakeover(peer)) return entry;
+    const config = withEngineConfig(entry, rootConfig);
+    if (peer.summary === "claude-code") config.summaryProfile = peer.name;
+    return { ...entry, name: OURS, config };
+  }
   if (Array.isArray(entry.config)) next.config = entry.config.map((item) => rewriteEntry(item, loadable, rootConfig));
   else if (entry.config && typeof entry.config === "object") next.config = rewriteNode(entry.config, loadable, rootConfig);
   return next;
@@ -266,6 +276,25 @@ async function updateMounted(entry, options, moduleNamespace) {
   }
 }
 
+// 条目插件可以直接导出引擎类，也可以像 dsh-claude-preset/compaction 那样在 apply() 里
+// 用 ctx.plugin() 挂一个内层引擎。后者的 compaction 服务由本条目的子 Fiber 提供：
+// provider.parent 是外层条目的 ctx，parent.fiber 才是外层条目 Fiber。只接受
+// 本条目自身或它名下的后代 Fiber，不接受其它插件注册的服务。
+function providerWithin(providerFiber, hostFiber) {
+  let current = providerFiber;
+  for (let depth = 0; current && hostFiber && depth < 16; depth += 1) {
+    if (current === hostFiber) return true;
+    let parentContext;
+    try { parentContext = current.parent; } catch { return false; }
+    if (!parentContext) return false;
+    let parentFiber;
+    try { parentFiber = parentContext.fiber; } catch { return false; }
+    if (!parentFiber || parentFiber === current) return false;
+    current = parentFiber;
+  }
+  return false;
+}
+
 async function swapMounted(entry, group, allowed, config, log) {
   const stock = entry.options;
   const oldFiber = entry.fiber;
@@ -277,12 +306,14 @@ async function swapMounted(entry, group, allowed, config, log) {
   const key = group.ctx[ISOLATE]?.compaction;
   const record = () => group.ctx.reflect.store[key];
   if (!key || key === rootContext(group.ctx)[ISOLATE]?.compaction ||
-      key !== entry.ctx[ISOLATE]?.compaction || record()?.ctx?.fiber !== oldFiber.ctx.fiber ||
+      key !== entry.ctx[ISOLATE]?.compaction || !providerWithin(record()?.ctx?.fiber, oldFiber?.ctx?.fiber) ||
       (stock.name === OURS && isCurrentEngine(record()?.value))) return;
   const previousModule = entry.moduleNamespace &&
       entry.loader.unwrapExports(entry.moduleNamespace) === oldFiber.runtime.callback
     ? entry.moduleNamespace : { default: oldFiber.runtime.callback };
   const replacement = rewriteEntry(stock, true, config);
+  // 仅接管的条目才继续；让位或未声明的引擎必须留给原引擎继续服务。
+  if (replacement?.name !== OURS) return;
   const stillIsolated = () => isolatedGroup(entryOf(group.ctx.fiber)?.options)
     && group.ctx[ISOLATE]?.compaction === key && entry.ctx[ISOLATE]?.compaction === key;
   // Preflight in the actual loader realm (including file-based includes).
@@ -295,7 +326,7 @@ async function swapMounted(entry, group, allowed, config, log) {
   }
   if (!isCurrentEngine(entry.loader.unwrapExports(moduleNamespace))) throw new Error("current preset engine module unavailable");
   if (!allowed() || !owns(stock) || !stillIsolated() || entry.fiber !== oldFiber ||
-      oldFiber.state !== 2 || record()?.ctx?.fiber !== oldFiber.ctx.fiber || entry.disabled) return;
+      oldFiber.state !== 2 || !providerWithin(record()?.ctx?.fiber, oldFiber?.ctx?.fiber) || entry.disabled) return;
   try {
     // Keep the provider visible until Cordis leaves ACTIVE. Its scoped notify
     // releases command-compact's dependency before the disposer waits (#93).
@@ -404,9 +435,20 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
       if (!id && mounting && Array.isArray(enabled())) continue;
       const presetIds = id ? [id] : outerPresetIds(fiber);
       const label = id ?? presetIds[0] ?? entryOf(fiber)?.options?.id;
+      const adapters = presetEngineAdapters(configSnapshot(config));
       for (const options of group.data) {
         if (!permitted()) return;
-        if (options.name !== STOCK && options.name !== OURS) continue;
+        const peer = options.name === STOCK || options.name === OURS
+          ? null : peerEngineProfile(options.name, options.config, adapters);
+        if (options.name !== STOCK && options.name !== OURS && !peer) continue;
+        if (peer && !profileAcceptsTakeover(peer)) {
+          const hold = `held:${label}:${options.name}`;
+          if (!seen.has(hold)) {
+            seen.add(hold);
+            ctx.logger?.info?.(`spine: 已挂载预设 ${label} 的压缩引擎 ${options.name} 选择了 ${peer.mode ?? "未知"} 模式或摘要约定不可用，保留原引擎不接管。`);
+          }
+          continue;
+        }
         const entry = group.tree.store[options.id];
         if (!entry || entry.options !== options || entry.disabled) continue;
         const key = group.ctx[ISOLATE]?.compaction;
