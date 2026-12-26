@@ -398,10 +398,12 @@ test("automatic Responses receipt: no registration, L2, durable L3, next request
   const text = prompt.text({ session: x.session, scope: x.agent });
   assert.match(text, /live_compact_notice/);
   assert.equal(x.controller().grant, null);
+  assert.equal(x.controller().l3SinceAttach.notices, 0, "creating a section does not send a notice");
   const reminder = createUserMessage({ source: { kind: "runtime-context", form: "snapshot",
     sections: [{ name: prompt.name, text }] }, content: [{ type: "text", text }] });
   const visible = x.append("user/message", reminder, { surfaceOp: "append" });
   await dispatch(x);
+  assert.equal(x.controller().l3SinceAttach.notices, 1, "count the admitted durable notice once");
   const [start_id] = x.controller().grant.decision.authorizedWorkIds;
   const outer = outerCall(x);
   const result = await x.context({ action: "fold", changes: [{ start_id, text: "Test finished." }] }, outer.exec);

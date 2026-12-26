@@ -243,6 +243,8 @@ function inheritedCopy(session, target) {
 }
 
 export class PenroSessionController {
+  // Transient observations only. Historical checkpoints are counted separately.
+  l3SinceAttach = { requests: 0, evaluations: 0, notices: 0, submissions: 0, commits: 0 };
   pending = new Map();
   recalledThisTurn = new Set();
   sealedOuterIds = new Set();
@@ -364,6 +366,7 @@ export class PenroSessionController {
       recall: "recallCount",
     }[kind];
     state[count] = (state[count] ?? 0) + 1;
+    if (kind === "stage-fold") this.l3SinceAttach.commits++;
     state.ingressSavedTokens = (state.ingressSavedTokens ?? 0) + (details.ingressSavedTokens ?? 0);
     try {
       this.engine.recordDecision(state, { ...details, kind });
@@ -600,6 +603,7 @@ export class PenroSessionController {
     const pressure = Math.max(this.latest, measured);
     this.state.peakTokens = Math.max(this.state.peakTokens ?? 0, pressure);
     const decision = this.policy.decide(groups, pressure);
+    this.l3SinceAttach.evaluations++;
     const last = groups.at(-1);
     const followsRetryStep = prior && last?.complete && last.start === prior.retryStep &&
       prior.user === user && prior.session.deref() === session &&
@@ -659,7 +663,7 @@ export class PenroSessionController {
           "r=work; x=summary. Stay within one listed entry. For A..B pass {\"start_id\":\"A\",\"end_id\":\"B\"}. Use text:null to delete an obsolete entry.",
         editScope === unrestricted && this.policy.settings.preset === "experimental" &&
           "For one summary only: correction:true appends a factual correction at the tail and preserves the original; override:true explicitly permits a non-shrinking in-place rewrite. Use only one mode per change.",
-        this.tier.fidelityContract ? fidelityContract : "Preserve constraints, decisions, evidence, failures and next actions.",
+        this.tier.fidelityContract ? fidelityContract : "Preserve constraints, verbatim task codebooks/schemas/mappings, decisions, evidence, failures and next actions; never fabricate missing definitions.",
       ].filter(Boolean).join("\n");
       const entries = shown.map(({ first, last, tokens }) => {
         const ids = first === last ? first.id : first.id + ".." + last.id;
@@ -701,6 +705,7 @@ export class PenroSessionController {
   async execute(args, exec) {
     const session = exec.agent.session;
     exec.signal?.throwIfAborted();
+    if (args.action === "fold" || args.action === "replace") this.l3SinceAttach.submissions++;
     if (this.sealed(exec)) throw Error("Fold must be called alone");
     if (/^agy-mcp-/.test(exec.callId) && ["read", "find"].includes(args.action)) markBridge(this, session);
     if (args.action === "read") {

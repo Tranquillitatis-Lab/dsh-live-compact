@@ -12,12 +12,11 @@ import {
   POLICY_PRIORS, computeBashIngressThreshold, measuredPreviewFloorBase, shouldOffloadMeasuredIngress,
 } from "./penro-policy.js";
 import { collectReadTargets, readTargets, ptcDispatches } from "./penro-read-targets.js";
+import { readIngress } from "./penro-ingress-kind.js";
 
 const excluded = new Set([
   "live_compact_context", "edit", "write", "todo_write", "subagent_run", "job_kill", "job_list",
 ]);
-const reads = new Set(["read", "read_file", "view", "fs_read", "str_replace_editor"]);
-const ptcReads = new Set(["read", "read_file", "view", "fs_read"]);
 const MAX_TRACKED_OFFLOADS = 256;
 const diagnostic = /error\b|exception\b|\b(?:fail(?:ed)?|fatal|panic:|traceback|TS\d+|HTTP [45]\d\d)/i;
 
@@ -111,7 +110,7 @@ export function offload(engine, exec, result, controller, settings) {
   if (paused(controller.state)) return;
   const { name, callId, agent } = exec;
   const dispatches = name === "run_code" ? ptcDispatches(agent?.session, callId) : [];
-  const read = reads.has(name) || (dispatches.length > 0 && dispatches.every((event) => ptcReads.has(event.data.name)));
+  const read = readIngress(exec, result, dispatches);
   if (
     controller.sealed(exec) ||
     !settings.ingressOffload ||

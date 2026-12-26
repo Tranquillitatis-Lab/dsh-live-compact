@@ -89,7 +89,7 @@ test("L2 and L3 resume after a native checkpoint when safe work accumulates", t 
 
 async function exerciseSuffix(t, native) {
   const config = native ? { responsesCompactionRoutes: [{ ...route, compactThreshold: 4096 }] } : {};
-  const x = await setup(t, config, undefined, undefined, undefined, installLlm);
+  const x = await setup(t, config, undefined, undefined, undefined, undefined, installLlm);
   const checkpoint = { type: "compaction", id: "cmp_mixed", encrypted_content: "mixed-window" };
   Object.assign(x.agent.options, route);
   x.begin("initial job");
@@ -176,7 +176,7 @@ async function exerciseSuffix(t, native) {
 
 test("dense reasoning: replay the last native checkpoint and keep the tool pair across reopen", async t => {
   const config = { responsesCompactionRoutes: [{ ...route, compactThreshold: 4096 }] };
-  let x = await setup(t, config, undefined, undefined, undefined, installLlm);
+  let x = await setup(t, config, undefined, undefined, undefined, undefined, installLlm);
   Object.assign(x.agent.options, route);
   x.begin("Keep every original on disk");
   x.append("request/context", { ...route, contextWindow: 40000 });
@@ -212,7 +212,7 @@ test("dense reasoning: replay the last native checkpoint and keep the tool pair 
   const read = await saved.backend().open(x.session.id, "read");
   try {
     const stored = { header: read.header, inheritedEventCount: 0, ...await read.read() };
-    x = await setup(t, config, stored, undefined, undefined, installLlm);
+    x = await setup(t, config, stored, undefined, undefined, undefined, installLlm);
   } finally { await read.close(); }
   Object.assign(x.agent.options, route);
   observe();

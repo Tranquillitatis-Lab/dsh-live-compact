@@ -153,6 +153,7 @@ export function observePrepared(engine, agent, controller, request, prepared, pa
       try {
         if (wire || completed) rejection = "ambiguous";
         wire = verifyInput(payload, route, range.signatures, grant?.notice);
+        if (!rejection && wire?.sent) controller.l3SinceAttach.notices++;
         if (!wire || (previousPrefix?.key === key && previousPrefix.prefix !== wire.prefix)) rejection = "changed";
         if (!rejection) return window?.project(payload, model);
       } catch { rejection = "unknown"; }

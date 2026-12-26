@@ -16,7 +16,7 @@ import assert from "node:assert/strict";
 import Engine from "../../index.js";
 import { validateV4 } from "../../repair-v4.js";
 
-export async function setup(t, config = {}, restored, shadow, toolConfig, installLlm) {
+export async function setup(t, config = {}, restored, shadow, toolConfig, pluginPackages, installLlm) {
   const root = fs.mkdtempSync(join(tmpdir(), "hybrid-"));
   const ctx = new Context();
   t.after(async () => {
@@ -86,6 +86,7 @@ export async function setup(t, config = {}, restored, shadow, toolConfig, instal
     },
   };
   if (!installLlm) ctx.provide("llm", llm);
+  if (pluginPackages) ctx.provide("pluginPackages", pluginPackages);
   ctx.provide("toolResultPruner", { pruneSession() {} });
   await new Promise((resolve) => setImmediate(resolve));
   const scope = ctx.isolate("compaction");

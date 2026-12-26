@@ -45,10 +45,18 @@ function location(session, target) {
   };
 }
 
+function summaryBlocksText(blocks) {
+  if (!Array.isArray(blocks)) return "";
+  return blocks
+    .map((block) => (typeof block === "string" ? block : typeof block?.text === "string" ? block.text : ""))
+    .join("\n");
+}
+
 // Build the first level from the current surface. Never discover archive IDs
 // by scanning Shadow or by following strings in user/tool content.
 function visibleIndex(session) {
   const rows = [];
+  const seenOfficial = new Set();
   for (const seq of session.surface.nodes) {
     const event = session.eventAt(seq);
     if (event?.type !== "user/message") continue;
@@ -59,7 +67,19 @@ function visibleIndex(session) {
     else if (source?.kind === "spine-checkpoint" && validId(source.compactionId) &&
         /^cut-[0-9]+-[a-f0-9]{8}[.]txt$/.test(source.backupName))
       target = "cut:" + source.compactionId;
-    else continue;
+    else {
+      const refs = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : [seq - 1];
+      for (const refSeq of refs) {
+        const ref = Number.isSafeInteger(refSeq) && refSeq >= 0 ? session.eventAt(refSeq) : null;
+        if (ref?.type !== "compaction/summary") continue;
+        const match = /\[shadow:(official:\d+-[a-f0-9]{8})\]/.exec(summaryBlocksText(ref.data?.summary));
+        if (match && !seenOfficial.has(match[1])) {
+          seenOfficial.add(match[1]);
+          rows.push(`x${String(seq).padStart(6, "0")} Official compaction backup → ${match[1]}`);
+        }
+      }
+      continue;
+    }
     const title = (content?.[1]?.text ?? "").slice(0, 96).replace(/[<>→]/g, " ").replace(/\s+/g, " ").trim();
     rows.push(`x${String(seq).padStart(6, "0")} ${title.toWellFormed()} → ${target}`);
   }
@@ -170,7 +190,7 @@ export function loadArchive(session, target) {
 }
 
 function lookup(session, target, resultSeq) {
-  const match = /^(?:(ingress|cut|fold):)?([^:]+)(:catalog)?$/.exec(target);
+  const match = /^(?:(ingress|cut|fold|official):)?([^:]+)(:catalog)?$/.exec(target);
   if (!match || !validId(session.id)) denied();
   const [, kind, id, catalog] = match;
   if (!validArchiveId(kind ?? "ingress", id)) denied();
@@ -183,6 +203,18 @@ function lookup(session, target, resultSeq) {
   const root = shadowDirectory(),
     dir = sessionDir(root, session.id);
   const events = session.snapshotEvents();
+  if (kind === "official") {
+    if (!/^\d+-[a-f0-9]{8}$/.test(id)) denied();
+    const marker = `[shadow:official:${id}]`;
+    const authorized = events.some(
+      (e) => e.type === "compaction/summary" && summaryBlocksText(e.data?.summary).includes(marker),
+    );
+    if (!authorized) denied();
+    const body = readPrivate(root, dir, join(dir, `official-${id}.txt`));
+    const header = "# spine-session " + session.id + "\n";
+    if (!body.startsWith(header)) denied();
+    return { text: body.slice(header.length), source: target };
+  }
   if (kind === "cut") {
     const source = events.find(
       (e) =>
