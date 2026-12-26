@@ -15,7 +15,7 @@
 import { appendOnlyReason } from "./penro-route.js";
 import { installHybrid, installControls, owns } from "./penro-host.js";
 import { bindControls as bindSessionControls, paused, readControls } from "./penro-controls.js";
-import { appendCutCheckpoint, bindStats, observePrompt, recordLocalCut } from "./penro-history.js";
+import { appendCutCheckpoint, bindStats, observePrompt, recordLocalCut, recordNativeCompaction } from "./penro-history.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -4591,7 +4591,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               chunkStart: chunk.start, chunkEnd: chunk.end, removedTokens: chunk.tokens, summaryTokens: framedTokens,
             }, session);
           } else {
-            if (state) state.nativeCompactions = (state.nativeCompactions ?? 0) + 1;
+            recordNativeCompaction(state, session);
             state?.penro?.onNativeCompacted?.(session);
           }
         } catch {
@@ -4713,7 +4713,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     } finally {
       if (generation !== session.surface.contentGeneration) {
         const state = this.sessionState.get(session.id);
-        if (state) state.nativeCompactions = (state.nativeCompactions ?? 0) + 1;
+        recordNativeCompaction(state, session);
         state?.penro?.onNativeCompacted?.(session);
       }
     }

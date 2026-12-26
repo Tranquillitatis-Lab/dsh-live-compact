@@ -8,7 +8,7 @@ const totals = ["ingressOffloadCount", "ingressSavedTokens", "localCutCount", "c
 
 // Several compaction engines can maintain one live Session. Only the writer
 // sees the commit, while the status route may belong to another engine.
-// Snapshots contain only live L2 deltas, never replayed totals or messages.
+// Snapshots contain only live deltas, never replayed totals or messages.
 const liveCuts = new WeakMap();
 // Session.append may synchronously bind a sibling engine before recordLocalCut.
 // Exclude that replacement from its prefix so it belongs only to the live delta.
@@ -20,9 +20,32 @@ export function appendCutCheckpoint(session, message, options) {
 }
 const noCuts = { count: 0, saved: 0 };
 
-function syncCuts(state, session) {
+// Native replacements can bind a new reader synchronously inside the host
+// append, before the writer returns. Stamp the first commit after each cursor
+// so a reader can exclude it if its history prefix already contains it.
+const liveNative = new WeakMap();
+function nativeCursor(session) {
+  let cursor = liveNative.get(session);
+  if (!cursor) liveNative.set(session, cursor = { count: 0 });
+  return cursor;
+}
+
+export function recordNativeCompaction(state, session) {
+  const prior = nativeCursor(session);
+  prior.nextGeneration = session.surface.contentGeneration;
+  liveNative.set(session, { count: prior.count + 1 });
+  syncLive(state, session);
+}
+
+function syncLive(state, session) {
   const prefix = state?.statsPrefix;
   if (prefix?.session.deref() !== session) return;
+  const native = nativeCursor(session);
+  if (native !== prefix.native) {
+    const included = prefix.generation != null && prefix.native.nextGeneration === prefix.generation;
+    state.nativeCompactions = (state.nativeCompactions ?? 0) + native.count - prefix.native.count - Number(included);
+    prefix.native = native;
+  }
   const current = liveCuts.get(session) ?? noCuts;
   if (current === prefix.cuts) return;
   state.localCutCount = (state.localCutCount ?? 0) + (current.count - prefix.cuts.count);
@@ -33,7 +56,7 @@ function syncCuts(state, session) {
 export function recordLocalCut(state, session, saved) {
   const prior = liveCuts.get(session) ?? noCuts;
   liveCuts.set(session, { count: prior.count + 1, saved: prior.saved + saved });
-  syncCuts(state, session);
+  syncLive(state, session);
 }
 
 // Capture the exclusive boundary before any live callbacks. Only a status
@@ -47,7 +70,10 @@ export function bindStats(state, session) {
     delete state.peakTokens;
   }
   // Earlier commits already belong to the history prefix for this binding.
-  state.statsPrefix = { session: new WeakRef(session), end: pendingCuts.get(session) ?? session.seq, cuts: liveCuts.get(session) ?? noCuts };
+  state.statsPrefix = {
+    session: new WeakRef(session), end: pendingCuts.get(session) ?? session.seq,
+    cuts: liveCuts.get(session) ?? noCuts, native: nativeCursor(session), generation: session.surface?.contentGeneration,
+  };
 }
 
 export function observePrompt(state, event) {
@@ -163,13 +189,13 @@ export async function restoreStats(state, session, meter, logger, { dock = false
   if (!prefix || !Number.isSafeInteger(prefix.end) || prefix.end < 0) return false;
   if (prefix.session.deref() !== session || state.key !== session.id) return false;
   if (prefix.restored || prefix.end === 0) {
-    syncCuts(state, session);
+    syncLive(state, session);
     return true;
   }
   // After a failed read serve live counts, without replaying the same broken
   // prefix on every poll. An explicit status command can still retry.
   if (dock && prefix.warned && !prefix.pending) {
-    syncCuts(state, session);
+    syncLive(state, session);
     return false;
   }
   // Polls, actions and the slash command share one flight. Merge only after
@@ -189,6 +215,6 @@ export async function restoreStats(state, session, meter, logger, { dock = false
   if (dock && prefix.end - (session.inheritedEventCount ?? 0) > HISTORY_PAGE) return null;
   const restored = await prefix.pending;
   // A sibling may have committed while the history pages were loading.
-  syncCuts(state, session);
+  syncLive(state, session);
   return restored;
 }
