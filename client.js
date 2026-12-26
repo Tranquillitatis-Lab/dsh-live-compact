@@ -29,6 +29,9 @@ window.__ModuleLoader__.load({
         title: "会话压缩", close: "关闭压缩面板", open: "查看压缩统计与设置",
         current: "当前用量", peak: "峰值", saved: "预计节省", window: "上下文窗口", hit: "缓存命中率", shortHit: "命中",
         cache: "缓存读取 / 统计输入", since: "本次接管以来", layer: "处理层", times: "次数",
+        cold: "待恢复", restoring: "正在恢复统计",
+        coldHint: "当前只显示历史会话。发送消息后可查看累计统计和调整压缩设置。",
+        restoringHint: "正在恢复累计统计，可以继续发送消息。",
         sessionTotals: "本会话累计",
         breakdown: "处理次数", offloads: "入站归档", cuts: "本地小切", folds: "阶段折叠", native: "原生压缩",
         preset: "压缩策略", latest: "自动调节", "paper-v1": "论文基准", experimental: "实验功能",
@@ -49,6 +52,9 @@ window.__ModuleLoader__.load({
         title: "Live Compact", close: "Close Live Compact controls", open: "View compression statistics and controls",
         current: "Current usage", peak: "Peak", saved: "Estimated savings", window: "Context window", hit: "KV cache hit", shortHit: "KV",
         cache: "Cache reads / measured input", since: "Since takeover", layer: "Layer", times: "Count",
+        cold: "Stored session", restoring: "Restoring statistics",
+        coldHint: "This session is in history view. Send a message to load its totals and compression controls.",
+        restoringHint: "Restoring session totals. You can keep sending messages.",
         sessionTotals: "Session total",
         breakdown: "Operations", offloads: "Offloads", cuts: "Local cuts", folds: "Stage folds", native: "Native compactions",
         preset: "Policy", latest: "Automatic", "paper-v1": "Paper baseline", experimental: "Experimental",
@@ -162,6 +168,8 @@ window.__ModuleLoader__.load({
         const usageKey = [usage?.uncachedInputTokens ?? usage?.inputTokens, usage?.outputTokens,
           usage?.cacheReadTokens, usage?.cacheWriteTokens, pressure?.projectedTokens].join(":");
         const [data, setData] = useState(null);
+        const restoring = sameStatus(data, id) && data.restoring === true;
+        const preview = restoring || (sameStatus(data, id) && data.cold === true);
         const hidden = !!sameStatus(data, id) && data.showStatusPill === false;
         const [open, setOpen] = useState(false);
         const [busy, setBusy] = useState(false);
@@ -219,14 +227,14 @@ window.__ModuleLoader__.load({
         useEffect(() => { load(); }, [load, running, usageKey]);
         useEffect(() => {
           if (!id || hidden) return;
-          const timer = setInterval(load, running ? 2000 : 8000);
+          const timer = setInterval(load, restoring ? 500 : running ? 2000 : 8000);
           const visible = () => { if (!document.hidden) load(); };
           if (typeof document !== "undefined") document.addEventListener("visibilitychange", visible);
           return () => {
             clearInterval(timer);
             if (typeof document !== "undefined") document.removeEventListener("visibilitychange", visible);
           };
-        }, [id, running, load]);
+        }, [id, running, load, restoring]);
 
         const updatePosition = useCallback(() => {
           if (!trigger.current || typeof window === "undefined") return;
@@ -242,7 +250,7 @@ window.__ModuleLoader__.load({
         }, []);
 
         useEffect(() => {
-          if (!open || !data) {
+          if (!open || !data || preview) {
             returnToFreeze.current = false;
             setConfirming(false);
           } else if (confirming && data.frozen) {
@@ -254,7 +262,7 @@ window.__ModuleLoader__.load({
             returnToFreeze.current = false;
             freezeButton.current?.focus({ preventScroll: true });
           }
-        }, [open, confirming, data?.frozen, busy]);
+        }, [open, confirming, data?.frozen, busy, preview]);
 
         useEffect(() => {
           if (!open || typeof document === "undefined" || typeof window === "undefined") return;
@@ -339,11 +347,15 @@ window.__ModuleLoader__.load({
         const inlineError = error?.action === "disable" && !disabled && !confirming;
         const preset = PRESETS.includes(data.preset) ? data.preset : "latest";
         const source = data.presetOverride === true ? t("pinned") : data.presetOverride === false ? t("following") : "";
-        const pillText = tokens(data.activeTokens) + " / " + tokens(data.peakTokens) + " · −" + tokens(data.savedTokens) +
+        const activeTokens = preview ? pressure?.projectedTokens ?? pressure?.pressureTokens : data.activeTokens;
+        const windowSize = preview ? pressure?.contextWindow : data.window;
+        const windowTokens = finite(windowSize) && windowSize > 0 ? windowSize : null;
+        const usageRatio = finite(activeTokens) && windowTokens ? activeTokens / windowTokens : null;
+        const previewLabel = t(restoring ? "restoring" : "cold");
+        const pillText = preview ? (finite(activeTokens) ? tokens(activeTokens) : t("title")) + " · " + previewLabel :
+          tokens(data.activeTokens) + " / " + tokens(data.peakTokens) + " · −" + tokens(data.savedTokens) +
           " · " + t("shortHit") + " " + ratio(data.cacheHitRate) + (disabled ? " · " + t("disabled") : data.frozen ? " · " + t("frozen") : "");
-        const windowTokens = finite(data.window) && data.window > 0 ? data.window : null;
-        const usageRatio = finite(data.activeTokens) && windowTokens ? data.activeTokens / windowTokens : null;
-        const description = [t("current") + " " + tokens(data.activeTokens), t("peak") + " " + tokens(data.peakTokens),
+        const description = preview ? pillText : [t("current") + " " + tokens(data.activeTokens), t("peak") + " " + tokens(data.peakTokens),
           t("window") + " " + tokens(windowTokens), t("saved") + " " + tokens(data.savedTokens),
           t("hit") + " " + ratio(data.cacheHitRate), t(preset), disabled ? t("disabled") : data.frozen ? t("frozen") : null].filter(Boolean).join(" · ");
         const hasCacheSample = finite(data.cacheReadTokens) && finite(data.measuredPromptTokens) &&
@@ -368,6 +380,12 @@ window.__ModuleLoader__.load({
         h("div", { className: "lc-row" },
           h("span", { className: "lc-heading" }, icon(layers), t("title")),
           h("button", { type: "button", "aria-label": t("close"), onClick: dismiss }, icon("M6 6l12 12M18 6 6 18", 16))),
+        preview ? h("div", { className: "lc-section" },
+          finite(activeTokens) && row(t("window"), h("span", null, tokenValue(activeTokens),
+            windowTokens && h("span", { className: "lc-muted" }, " / ", tokenValue(windowTokens)))),
+          bar(usageRatio, "var(--lc-accent)"),
+          h("div", { className: "lc-muted", role: "status", style: { marginTop: 8 } },
+            t(restoring ? "restoringHint" : "coldHint"))) : h(React.Fragment ?? "div", null,
         data.frozen ? h("div", { role: "status", style: { marginTop: 8 } }, t("paused")) : null,
         !inlineError && alert,
         h("div", { className: "lc-section" },
@@ -434,7 +452,7 @@ window.__ModuleLoader__.load({
                   h("button", { type: "button", disabled: busy, "aria-describedby": panelId + "-disable-hint",
                     onClick: () => sendAction({ action: "disable" }) }, t("disable")),
                   h("span", { id: panelId + "-disable-hint" }, t("disableHint"))),
-                inlineError && alert))))) : null;
+                inlineError && alert)))))) : null;
 
         return h("span", { "data-composer-stat": "dsh-live-compact", "data-live-compact-status": "true",
           style: { display: "inline-flex", minWidth: 0, maxWidth: "100%",
