@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { directoryIdentity, ensureShadowDirIdentity, sessionDir, shadowDirectory,
   shadowFileIdentity, tightenCreatedShadow } from "./shadow.js";
 import { hybridSettings } from "./settings.js";
+import { revokeReplayPermission } from "./penro-replay-boundary.js";
 import { resolvePreset } from "./penro-presets.js";
 import { restoreStats } from "./penro-history.js";
 export { observePrompt } from "./penro-history.js";
@@ -95,6 +96,7 @@ function applyControls(state, agent, next, action) {
   state.penro?.invalidateGrant();
   state.penro?.cancelCorrection();
   if (paused(next)) {
+    revokeReplayPermission(agent);
     state.turnEndPending = false;
     state.penro?.readSteps.clear();
     state.penro?.lastRead.clear();

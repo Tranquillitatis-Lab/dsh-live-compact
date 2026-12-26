@@ -31,6 +31,13 @@ function protectedMessage(message) {
   });
 }
 
+// Auto-observation is narrower than the general replay guard.
+export function signedResponses(message) {
+  return message?.role === "assistant" && message.source?.replayState?.response?.api === "openai-responses" &&
+    Array.isArray(message.content) && protectedReplay(message) &&
+    message.source.replayState.blocks.some(b => b.type === "reasoning" && present(b.thinkingSignature));
+}
+
 const surfaceChecks = new WeakMap();
 function protectedSurface(session) {
   const surface = session.surface;

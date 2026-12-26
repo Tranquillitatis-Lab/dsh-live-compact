@@ -5,9 +5,11 @@ import { MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
 import { registerLiveCompactDock } from "./penro-dock.js";
 import { offload } from "./penro-ingress.js";
+import { noticeName, observePrepared, replayContext } from "./penro-responses.js";
 
 const registries = new WeakMap(),
-  streams = new WeakMap();
+  streams = new WeakMap(),
+  contexts = new WeakMap();
 const original = (value) => value?.[Symbol.for("cordis.original")] ?? value;
 const string = { type: "string" },
   integer = { type: "integer" };
@@ -146,12 +148,15 @@ function wrap(llm, engines, pairing) {
         if (!agent || !owns(engine, agent)) continue;
         try {
           const controller = sessionController(engine, agent, pairing);
-          if (paused(state) || engine.appendOnlyGuard(agent, options) || !hybridSettings(engine.liveConfig).stageFold) {
+          const observed = observePrepared(engine, agent, controller, options, rest[0], pairing, owns);
+          if (observed !== rest[0]) rest[0] = observed;
+          const scope = engine.historyEditScope(agent, options, "request");
+          if (paused(state) || !scope?.allowNotice || !hybridSettings(engine.liveConfig).stageFold) {
             controller.invalidateGrant();
             controller.configure(agent, options);
             break;
           }
-          const text = controller.notice(agent, options);
+          const text = controller.notice(agent, options, scope);
           if (text) {
             const notice = pairing.createUserMessage({
               content: [{ type: "text", text }],
@@ -192,6 +197,24 @@ function join(table, service, engine, install) {
   };
 }
 
+function installContext(prompt, engines, pairing) {
+  return prompt.context({
+    name: noticeName, order: 940, interpolate: false,
+    text({ session }) {
+      if (!session) return "";
+      try {
+        for (const engine of engines) {
+          const state = engine.sessionState.get(session.id);
+          const agent = pairing.liveAgent(state);
+          if (agent?.session === session && state?.penro && owns(engine, agent))
+            return replayContext(engine, agent, state.penro);
+        }
+      } catch { /* Context is optional. Never block admission. */ }
+      return "";
+    },
+  });
+}
+
 export function installHybrid(engine, pairing) {
   const tools = engine.hostService("tools");
   if (!tools?.register || !tools.ctx?.on) return;
@@ -223,15 +246,23 @@ export function installHybrid(engine, pairing) {
     };
   }
   const remove = join(registries, tools, engine, (t, set) => register(t, set, pairing));
-  let unwrap;
+  let unwrap, removeContext;
   try {
     const llm = engine.hostService("llm");
     if (typeof llm?.stream === "function") unwrap = join(streams, llm, engine, (l, set) => wrap(l, set, pairing));
+    try {
+      const prompt = engine.hostService("systemPrompt");
+      if (typeof prompt?.context === "function") {
+        removeContext = join(contexts, prompt, engine, (p, set) => installContext(p, set, pairing));
+      }
+    } catch { /* Hosts without a durable context channel can still cut and read. */ }
   } catch (error) {
+    unwrap?.();
     remove();
     throw error;
   }
   return () => {
+    removeContext?.();
     unwrap?.();
     remove();
   };

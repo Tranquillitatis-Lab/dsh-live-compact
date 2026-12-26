@@ -430,6 +430,55 @@ STEP-5 较 1.1.22 多用 2,209.3 秒，其中首个计时流块到助手消息�
 
 平常用默认设置就够了。`SPINE_THUNDER` 是实验性的模型摘要模式，默认关闭。需要试用时才设为 `1`。本机或内网模型建议保持关闭。
 
+### 带加密推理的 Responses 会话：何时可以自动压缩
+
+保持 `appendOnlyReasoningGuard: auto` 即可。在支持的 DSH pi-ai `openai-responses` 路由上，插件会在请求实际回放加密推理项后检查上游回执。比如，先发出了一次带加密推理的工具调用，接着完成了多轮普通工具调用。早期的推理、同一回复和配对结果必须保留；后续工作才可能用于 L2 小切或 L3 折叠。若每轮都产生新推理项，可能始终没有足够长的安全范围。`on` 始终保护。
+
+- **必须有证据**。只观察宿主已准备的请求，核对最终输入中加密项的顺序与内容、指令、工具和前缀，要求完整回放且无服务端续接。只有同一响应的 `response.completed` 明确给出空的 `input_transformations` 数组、没有新增受保护项，且实际进入历史的回复也匹配，才允许改写。仅凭 `store: false`、成功返回、重启或新请求序列均不能放行。
+- **提示也需要回放**。自动路径通过 DSH 的持久运行上下文下发 L3 提示，核对提示确实进入历史并发送。没有这个通道就不自动发提示。每次请求至多提交一次替换，保留既有收益阈值。调用折叠的回复自身新增推理项也会阻止改写。
+- **适配范围**。自动路径依赖 DSH 的预备派发接口及 pi-ai 的 `onPayload` 和 `onProviderStreamEvent`。缺少任一接口、缺失回执、识别到服务端续接、使用其他协议（包括 Codex WebSocket）或回放格式未知时，自动路径不授予改写权限。默认仅观察请求，不增加模型调用，不更改推理项。
+
+`prefix_mismatch` 表示上游发现推理项所依赖的前缀已变化，因而移除了该推理项；模型仍可能正常回答。压缩后下一次有可比回执时，决策记录 `phase: responses-replay` 标明 `after: cut | fold` 和结果。只有 `accepted` 表示该次回放的受保护前缀一致且上游明确未报告变换。`unreported`、`transformed`、`prefix_mismatch`、`changed` 或缺失记录都不能证明成功。记录不包含推理内容或其指纹。
+
+离线复现：使用匹配的宿主依赖和已构建的 DSH `0.3.0-rc.2` 源码，运行 `node test/ci-responses.mjs <DSH 源码根目录>`。测试使用真实 LLM 服务、pi-ai 适配器和 SDK，本地模拟 SSE 响应，覆盖连续加密工具轮、原生压缩及 V4 重开后续接。线上验收还需要实际多轮加密轨迹、两次归档回读和各自后续请求的正常回执。
+
+#### 每轮都产生推理项时：使用服务端压缩窗口
+
+加密项密集时，最后一个推理项之后可能只剩刚完成的工具结果。这时不能用一张本地摘要卡替换前面几十轮，再指望后面的推理项依然有效。支持 [OpenAI 服务端压缩](https://developers.openai.com/api/docs/guides/compaction) 的 `openai-responses` 路由，可在插件设置中按实际 provider 和 model 启用：
+
+```yaml
+responsesCompactionRoutes:
+  - provider: your-provider
+    model: gpt-6.3-astra
+    compactThreshold: 100000
+```
+
+`compactThreshold` 是服务端触发阈值，单位为 token（整数，至少 1024）。示例值仅适合窗口足够大的模型，应低于本机宿主压力线。压缩需要服务端处理，短窗口的用量可能反而增加。默认列表为空；兼容 Responses 并不代表中转支持 `context_management`，请只填写已确认支持的路由。删除对应配置即可停止请求该能力。
+
+- 插件只在 `auto`、V4 宿主支持插件记录且请求包含可核对的推理回放时，向同一次请求传入 `context_management`，不会额外请求模型。仅接受已完成、回放回执明确无变换且响应 ID 对得上的原生 `compaction` 项。
+- 下一轮核对会话、路由、端点、原始输入、指令、工具及回复顺序。匹配时从最新安全压缩项开始发送，保留其后的推理项、工具调用和结果。遇到拆开工具对、无法复原的配置更新、过期记录或不兼容的宿主时，沿用宿主输入，不拼造或拆解密文。
+- 服务端压缩和本地两层可以先后使用。检查点首次出现的这一轮不改写历史。后续确认回放成功后，原生检查点对应的原始输入、回复及配对结果仍受保护。其后积累了足够多的普通工作，L2 可以小切，L3 也能再次取得折叠提示。若后续每轮仍带新推理，就继续由服务端压缩处理。
+- 缩短的是发给服务商的输入。DSH 保留完整本地历史以供查看和回读，压缩项单独保存在该会话的 V4 插件记录中，重开时复核。不会把它计作 L2 或 L3 的本地节省量，也不向模型授予改写旧历史的权限。`phase: responses-window` 记录 `checkpoint`（收到并保存）、`replayed`（下一请求回执正常）或拒绝原因。宿主自己的大压缩仍可触发。
+
+#### 其他适配器的显式接入
+
+适配器可在实际 Agent 上注册同步核验，优先于自动路径，并在卸载或更换会话时注销。下面的 `adapter.confirmReplayPrefix` 代表适配器自己实现的核验逻辑，不是 DSH 的现成方法。
+
+```js
+import { registerReplayBoundary } from "dsh-live-compact/engine";
+
+const remove = registerReplayBoundary(agent, { provider, model }, scope => {
+  const proof = adapter.confirmReplayPrefix(agent, scope);
+  if (!proof?.canRebuildSuffix) return null;
+  return { scope, keepThroughSeq: proof.lastProtectedSeq, allowNotice: proof.safeToAppendNotice === true };
+});
+// 适配器卸载时调用 remove()。
+```
+
+- **确认的含义**：适配器需核实实际送往上游的请求，包括系统指令、工具定义、序列化顺序、推理项所依赖的全部内容，以及是否存在服务端续接。必须保证改写后缀不会改变这些依赖；临时折叠提示也要单独确认安全。模型名、`store: false`、新请求序列、重启或工具参数都不能代替确认。无法证明时返回 `null`。
+- **调用约定**：回调同步接收冻结的 `scope`，含 `sessionId`、`provider`、`model`、`generation`（可见历史版本）、`revision`（当前 `session.seq`）、`requestRevision`（本次请求的 `session.seq`）和 `operation`（`request`、`cut`、`fold`）。每次重新核验并原样返回本次 `scope` 对象。`keepThroughSeq` 是仍可见、工具配对已闭合的最后一个受保护事件，**包含该事件**；可编辑范围按当前可见顺序确定，不按序号大小推断。
+- **一次确认的范围**：只处理边界之后的普通工作。每次请求至多提交一次替换，L3 还要求请求时明确返回 `allowNotice: true`，仅允许一项普通折叠。出现新的推理项、签名或未知回复格式，路由、会话、引擎或历史版本改变，或提交前复核失败，均停止该次改写。下一次请求重新取证。插件不解密、删改或迁移受保护项。
+
 ## 云端和本地怎么切
 
 `engineMode` 优先于 `SPINE_ENGINE` 和兼容别名 `SPINE_ENGINE_MODE`，未指定时自动按当前服务的地址判断。请求头通常只有 provider 名。配置里的 `baseURL` 优先，没有再看官方 DeepSeek 和内置目录。公网地址按云端切，回环和内网按本地。读不到地址仍按本地。`SPINE_ENGINE=local` 或 `cloud` 可以强制指定。这不改官方大门的 headroom。
