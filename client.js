@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
       const policy = (value) => finite(value) ? String(Number(value.toFixed(3))) : "—";
       const sameStatus = (status, id) => status && typeof status === "object" && status.sessionId === id;
       const zh = {
-        title: "会话压缩", close: "关闭压缩面板", open: "查看压缩统计与设置",
+        title: "会话压缩", open: "查看压缩统计与设置",
         current: "当前用量", peak: "峰值", saved: "预计节省", window: "上下文窗口", hit: "缓存命中率", shortHit: "命中",
         cache: "缓存读取 / 统计输入", since: "本次接管以来", layer: "处理层", times: "次数",
         cold: "待恢复", restoring: "正在恢复统计",
@@ -49,7 +49,7 @@ window.__ModuleLoader__.load({
         retry: "更新失败，请重试。", unavailable: "会话已不可用。", denied: "仅会话所有者可更改设置。",
       };
       const en = {
-        title: "Live Compact", close: "Close Live Compact controls", open: "View compression statistics and controls",
+        title: "Live Compact", open: "View compression statistics and controls",
         current: "Current usage", peak: "Peak", saved: "Estimated savings", window: "Context window", hit: "KV cache hit", shortHit: "KV",
         cache: "Cache reads / measured input", since: "Since takeover", layer: "Layer", times: "Count",
         cold: "Stored session", restoring: "Restoring statistics",
@@ -106,7 +106,8 @@ window.__ModuleLoader__.load({
           --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
           position: fixed; z-index: 1100; margin: 0; overflow: auto; overscroll-behavior: contain;
           box-sizing: border-box; padding: 16px; border-radius: var(--dsw-radius-lg, 16px);
-          background-color: var(--dsw-alias-bg-layer-2, Canvas); box-shadow: var(--dsw-elevation-prominent);
+          background: var(--dsw-specific-menu); backdrop-filter: var(--dsw-menu-backdrop-filter);
+          box-shadow: var(--dsw-elevation-prominent);
           color: var(--dsw-alias-label-secondary); font: 12px/18px var(--dsw-font-family, sans-serif);
           font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
         }
@@ -114,8 +115,8 @@ window.__ModuleLoader__.load({
         .lc-dock-panel .lc-heading { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; color: var(--lc-fg) }
         .lc-dock-panel button { min-height: 28px; padding: 4px 8px }
         .lc-dock-panel button:disabled { cursor: wait; opacity: .65 }
-        .lc-dock-panel button[aria-label] { padding: 4px; width: 28px; margin: -4px -5px -4px 0 }
         .lc-dock-panel .lc-section { margin-top: 12px; border-top: .5px solid var(--lc-line); padding-top: 12px }
+        .lc-dock-panel .lc-section-first { margin-top: 0; border-top: none; padding-top: 0 }
         .lc-dock-panel .lc-value { font-weight: 500; color: var(--lc-fg); text-align: right }
         .lc-dock-panel .lc-muted { color: var(--lc-muted) }
         .lc-dock-panel .lc-track { display: flex; overflow: hidden; border-radius: 4px; height: 6px;
@@ -369,7 +370,6 @@ window.__ModuleLoader__.load({
         const total = layersByCount.every(([, n]) => Number.isSafeInteger(n) && n >= 0)
           ? layersByCount.reduce((sum, [, n]) => sum + n, 0) : null;
         const panelId = "dsh-live-compact-popover-" + encodeURIComponent(id);
-        const dismiss = () => { setOpen(false); trigger.current?.focus(); };
         const row = (label, value) => h("div", { className: "lc-row" },
           h("span", null, label), h("span", { className: "lc-value" }, value));
         const tokenValue = (value) => h("span", { title: count(value) }, tokens(value));
@@ -377,10 +377,7 @@ window.__ModuleLoader__.load({
           ref: panel, id: panelId, role: "dialog", tabIndex: -1, "aria-label": t("title"), className: "lc-dock-panel",
           "data-live-compact-popover": "true", style: position,
         },
-        h("div", { className: "lc-row" },
-          h("span", { className: "lc-heading" }, icon(layers), t("title")),
-          h("button", { type: "button", "aria-label": t("close"), onClick: dismiss }, icon("M6 6l12 12M18 6 6 18", 16))),
-        preview ? h("div", { className: "lc-section" },
+        preview ? h("div", { className: "lc-section lc-section-first" },
           finite(activeTokens) && row(t("window"), h("span", null, tokenValue(activeTokens),
             windowTokens && h("span", { className: "lc-muted" }, " / ", tokenValue(windowTokens)))),
           bar(usageRatio, "var(--lc-accent)"),
@@ -388,7 +385,7 @@ window.__ModuleLoader__.load({
             t(restoring ? "restoringHint" : "coldHint"))) : h(React.Fragment ?? "div", null,
         data.frozen ? h("div", { role: "status", style: { marginTop: 8 } }, t("paused")) : null,
         !inlineError && alert,
-        h("div", { className: "lc-section" },
+        h("div", { className: "lc-section lc-section-first" },
           row(t("window"), h("span", null, tokenValue(data.activeTokens),
             h("span", { className: "lc-muted" }, " / ", tokenValue(windowTokens)))),
           bar(usageRatio, "var(--lc-accent)"),
