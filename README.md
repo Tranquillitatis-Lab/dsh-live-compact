@@ -4,7 +4,12 @@
   <img src="docs/penro-v120-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.0 Capability Matrix" width="100%">
 </p>
 
-Live Compact 是 DSH 的上下文压缩插件。它先备份原文，再在本地归档过长的工具结果、缩短旧输出，保留切点之前的缓存前缀。备份失败时保留原文。只有在阶段折叠更划算或上下文窗口紧张时，插件才提示模型整理摘要。
+**Live Compact（边做边压）** 是面向 DSH（DeepSeek Harness）的四层上下文工程引擎，完整融合 **Penro Loop v1.2.0（[`arXiv:2612.27532`](https://arxiv.org/abs/2612.27532)）缓存经济学决策** 与 **无损 Shadow 归档体系**（所有压缩前强制落盘备份，备份或校验失败即原样保留原文）：
+
+- **L1 入站无损归档**：基于在线复用周期 τ 与回读概率 q 将超长工具输出实时替换为结构化预览卡片（支持 `@@json-layout`、`12K` 纯读 PTC 保护与 Windows/POSIX 语法级重读识别），随时通过 `live_compact_context` 按 ID 精准回读原文；
+- **L2 确定性本地小切**：零模型调用，在完整工具步骤间于安全切点折叠陈旧工具结果，严格保留切点前的 KV 缓存前缀；
+- **L3 经济驱动与确定性阶段折叠**：支持 `latest / paper-v1 / experimental` 三档预设与 `foldTriggerMode`（`model` / `deterministic` / `hybrid`）确定性触发，以及 `text: null` 可逆区间删除与跨段摘要合并；
+- **L4 物理窗口刹车与会话级实时控制**：近窗硬限防爆窗，内置 Web 底部实时遥测胶囊与会话级 **Freeze 冻结 / 禁用开关**（`/live-compact disable|enable`）。
 
 > 使用官方 **OpenAI Codex CLI / Desktop**、**Pi** 或 **Antigravity (`agy`)**？推荐同源插件：[codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact) · [pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact) · [agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact)
 
@@ -47,7 +52,7 @@ dsh-live-compact --version
 
 [小切开关建议](#localcut) · [修复 #104 旧会话](#修复-104-旧会话) · [按需安装 1.1.15](#按需安装-1115) · [版本变更](CHANGELOG.md)
 
-> **姐妹项目**：如果你在使用 **Pi（`@earendil-works/pi-coding-agent`）**，请前往 [MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact)（`v0.3.0`）。两者共享同一套“本地就地小切、不调模型、保前缀缓存、切前备份”路线，详见下方 [姐妹项目](#姐妹项目)。
+> **姐妹项目**：同时也在用其他 Agent 宿主？可前往同源家族插件：[MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact)（`v0.3.1`）、[MerkyorLynn/codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact)（`v0.2.1`）、[MerkyorLynn/agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact)（`v0.2.2`），共享同一套缓存经济学与无损归档架构。
 
 ## v1.3.0 · Penro Loop v1.2.0 Tier 1 与会话控制
 
