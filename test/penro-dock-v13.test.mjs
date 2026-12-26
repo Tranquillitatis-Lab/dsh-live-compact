@@ -537,6 +537,20 @@ test("popover fits a narrow viewport, works without portals and closes on outsid
   assert.equal(client.listenerCount(), 0);
 });
 
+test("dock panel reuses the host menu surface without a custom close button", async () => {
+  const client = await readyClient();
+  const panel = await openPanel(client);
+  assert.equal(all(panel, (node) => node.type === "button" && node.props["aria-label"]).length, 0);
+  assert.equal(all(panel, (node) => node.props.className === "lc-row" && textOf(node) === "Live Compact").length, 0);
+  assert.equal(all(panel, (node) => node.props.className === "lc-section lc-section-first").length, 1);
+  const styles = all(client.tree(), (node) => node.type === "style").map(textOf).join("");
+  assert.match(styles, /\.lc-dock-panel\s*\{[^}]*background:\s*var\(--dsw-specific-menu\)/);
+  assert.match(styles, /\.lc-dock-panel\s*\{[^}]*backdrop-filter:\s*var\(--dsw-menu-backdrop-filter\)/);
+  assert.doesNotMatch(styles, /background-color:\s*var\(--dsw-alias-bg-layer-2/);
+  assert.match(styles, /\.lc-dock-panel \.lc-section-first \{[^}]*margin-top: 0;/);
+  client.unmount();
+});
+
 test("#161 a hidden setting prevents slot installation and polling, including live config changes", () => {
   let visible = false, update, registered = 0, active = 0, requests = 0, timers = 0;
   const scope = {
