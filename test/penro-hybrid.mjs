@@ -408,6 +408,32 @@ test("hybrid: a second large same-ID result stays inline and is read by its own 
   assert.equal(x.engine.stateFor(x.agent).ingressOffloadCount, 1);
 });
 
+test("hybrid: one measurement supplies group prices and pressure per fresh L3 decision", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice();
+  const c = x.controller();
+  const measure = t.mock.method(x.meter, "measure");
+  const decide = t.mock.method(c.policy, "decide");
+  x.round("first");
+  c.notice(x.agent);
+  assert.equal(measure.mock.callCount(), 1);
+  const { nodes, totalTokens } = measure.mock.calls[0].result;
+  const [groups, pressure] = decide.mock.calls[0].arguments;
+  const work = groups.find(g => g.kind === "work");
+  assert.equal(work.tokens, nodes.filter(n => work.seqs.includes(n.seq)).reduce((sum, n) => sum + n.tokens, 0));
+  assert.equal(pressure, totalTokens);
+
+  c.notice(x.agent);
+  assert.equal(measure.mock.callCount(), 1, "an unchanged request reuses its decision");
+  x.round("second");
+  observeUsage(x, { inputTokens: 100000 });
+  c.notice(x.agent);
+  assert.equal(measure.mock.callCount(), 2);
+  assert.ok(measure.mock.calls[1].result.totalTokens > totalTokens);
+  assert.equal(decide.mock.calls[1].arguments[1], 100000, "retain a higher provider anchor");
+});
+
 function assertInvalidated(x) {
   const c = x.controller();
   assert.equal(c.grant, null);

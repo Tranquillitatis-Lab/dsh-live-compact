@@ -108,11 +108,11 @@ function rangeTitle(group) {
   return cue(call.name + " " + (typeof hint === "string" ? hint : "")).slice(0, 48);
 }
 
-function groupsOf(engine, session, pairing) {
+function groupsOf(engine, session, pairing, measurement = engine.ctx.tokenMeter.measure(session)) {
   const result = [];
   const nodes = session.surface.nodes;
   const meter = engine.ctx.tokenMeter;
-  const prices = new Map(meter.measure(session).nodes.map((n) => [n.seq, n.tokens]));
+  const prices = new Map(measurement.nodes.map((n) => [n.seq, n.tokens]));
   const updates = pairing.visibleTodoUpdates(session, nodes);
   const lastTodo = updates[0]?.open ? nodes[updates[0].index] : undefined;
   const systemBoundary = nodes.findLastIndex((seq) => session.eventAt(seq).type === "system/message");
@@ -587,14 +587,15 @@ export class PenroSessionController {
     }
     if (this.requestSeq === session.seq && this.requestGeneration === session.surface.contentGeneration)
       return this.grant?.notice;
-    const groups = groupsOf(this.engine, session, this.pairing);
+    const measurement = this.engine.ctx.tokenMeter.measure(session);
+    const groups = groupsOf(this.engine, session, this.pairing, measurement);
     const prior = this.requestGeneration === session.surface.contentGeneration ? this.grant : null;
     this.grant = null;
     this.requestSeq = session.seq;
     this.requestGeneration = session.surface.contentGeneration;
     if (!groups.some((g) => g.complete && (g.kind === "work" || g.kind === "summary"))) return;
     const user = activeUserSeq(groups);
-    const measured = this.engine.ctx.tokenMeter.measure(session).totalTokens;
+    const measured = measurement.totalTokens;
     // Appends can raise pressure without changing contentGeneration. The meter
     // already includes the anchor; do not add it twice or feed it back as usage.
     const pressure = Math.max(this.latest, measured);
