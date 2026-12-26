@@ -3431,8 +3431,20 @@ function runWindowsIcaclsAcl({ canonical, kind, sid, env, execFile }) {
     const verifyFile = join(tmpdir(), `dsh-shadow-acl-verify-${randomBytes(8).toString("hex")}.sddl`);
     try {
       execFile(icaclsPath, [canonical, "/save", verifyFile], opts);
-      const raw = readFileSync(verifyFile);
-      return verifyWindowsSddlDacl(decodeWindowsSddl(raw), sid, kind);
+      const sddl = decodeWindowsSddl(readFileSync(verifyFile));
+      const verdict = verifyWindowsSddlDacl(sddl, sid, kind);
+      if (verdict.ok || !sddl.includes(";;;LA)") || !/^S-1-5-21-\d+-\d+-\d+-500$/.test(sid)) return verdict;
+
+      // icacls can serialize the local Administrator as LA. A domain account
+      // can have the same RID, so never infer identity from the suffix alone.
+      const expanded = verifyWindowsSddlDacl(sddl.replace(";;;LA)", `;;;${sid})`), sid, kind);
+      if (!expanded.ok) return verdict;
+      // Compare localized /findsid output on the same target with one known
+      // present (SYSTEM) and one known absent (Everyone) explicit trustee.
+      const find = trustee => execFile(icaclsPath, [canonical, "/findsid", "*" + trustee], opts);
+      const present = find("S-1-5-18"), absent = find("S-1-1-0");
+      if (!present?.trim() || !absent?.trim() || present === absent) return verdict;
+      return find(sid) === present ? expanded : verdict;
     } finally {
       try { unlinkSync(verifyFile); } catch {}
     }
