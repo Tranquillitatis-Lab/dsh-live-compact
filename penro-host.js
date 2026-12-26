@@ -75,7 +75,8 @@ function register(tools, engines, pairing) {
       return JSON.stringify(await controller.execute(args, exec));
     },
   });
-  let stop, stopGuard, stopCapture;
+  const sources = new WeakMap();
+  let stop, stopGuard, stopCapture, stopSources;
   try {
     const denial = (exec) => {
       if (!exec.parent && (!exec.rootCallId || exec.rootCallId === exec.callId)) return;
@@ -97,8 +98,14 @@ function register(tools, engines, pairing) {
         return next();
       });
     }
+    // Optional host event: no source can be asserted by a program argument or return value.
+    stopSources = tools.ctx.on("tools/ptc-output-sources", (token, ids) => {
+      sources.set(token, sources.has(token) || !Array.isArray(ids) || !Object.isFrozen(ids) ? null : ids);
+    });
     // Run downstream policy first. Never override a veto or safe replacement.
     stop = tools.ctx.on("tools/post-execute", async (exec, result, next) => {
+      const ids = sources.get(exec.token);
+      sources.delete(exec.token);
       const decision = await next();
       if (decision?.kind !== "accept" || "value" in decision || "content" in decision) return decision;
       const engine = owner(exec.agent);
@@ -110,6 +117,7 @@ function register(tools, engines, pairing) {
           result,
           sessionController(engine, exec.agent, pairing),
           hybridSettings(engine.liveConfig),
+          ids,
         );
         return replacement ? { ...decision, ...replacement } : decision;
       } catch (error) {
@@ -120,6 +128,7 @@ function register(tools, engines, pairing) {
       }
     });
   } catch (error) {
+    stopSources?.();
     stopCapture?.();
     stopGuard?.();
     unregister?.();
@@ -127,6 +136,7 @@ function register(tools, engines, pairing) {
   }
   return () => {
     stop?.();
+    stopSources?.();
     stopCapture?.();
     stopGuard?.();
     unregister?.();

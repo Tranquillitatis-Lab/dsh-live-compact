@@ -106,11 +106,11 @@ function pressureCandidate(exec, result, text, dispatches) {
   return pending.size === 0;
 }
 
-export function offload(engine, exec, result, controller, settings) {
+export function offload(engine, exec, result, controller, settings, sources) {
   if (paused(controller.state)) return;
   const { name, callId, agent } = exec;
   const dispatches = name === "run_code" ? ptcDispatches(agent?.session, callId) : [];
-  const read = readIngress(exec, result, dispatches);
+  const read = readIngress(exec, result, dispatches, sources);
   if (
     controller.sealed(exec) ||
     !settings.ingressOffload ||

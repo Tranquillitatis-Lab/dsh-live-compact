@@ -360,6 +360,82 @@ test("#170: direct and PTC dsh-ops reads share the native read cap, not the comm
   }
 });
 
+test("an optional source report cannot downgrade an all-read program with a compacted log", () => {
+  const token = Symbol();
+  const data = { name: "read", subCallId: "r", parentCallId: "program", rootCallId: "program" };
+  const rows = [{ type: "tool/ptc-dispatch-start", data },
+    { type: "tool/ptc-dispatch", data: { ...data, isError: false, content: [block("durable preview")] } }];
+  readIngress({ parent: { token }, name: "read", callId: "r" }, {}, []);
+  const result = { isError: false, value: { logs: ["full text\n"] }, content: [block("full text\n")] };
+  assert.equal(readIngress({ name: "run_code", callId: "program", token }, result, rows, ["r"]), true);
+});
+
+test("output attribution follows display order and rejects partial, changed or non-read segments", () => {
+  function price(change = () => {}) {
+    const token = Symbol(), rows = [];
+    for (const [id, kind] of [["a", "read"], ["w", "edit"], ["b", "read"]]) {
+      const data = { parentCallId: "p", rootCallId: "p", subCallId: id, name: "library" };
+      readIngress({ parent: { token }, name: data.name, callId: id,
+        definition: { presentCall: () => ({ card: "generic", title: "Book", kind }) } }, {}, []);
+      rows.push({ type: "tool/ptc-dispatch-start", data }, { type: "tool/ptc-dispatch",
+        data: { ...data, isError: false, content: [block(id)] } });
+    }
+    const result = { value: { logs: ["b\n", "a\n"] }, isError: false, content: [block("b\na\n")] };
+    const ids = ["b", "a"];
+    change({ ids, rows, result });
+    return readIngress({ name: "run_code", token, callId: "p" }, result, rows, ids);
+  }
+  assert.equal(price(), true);
+  for (const change of [
+    ({ ids }) => ids.reverse(),
+    ({ ids }) => ids.pop(),
+    ({ ids }) => { ids[0] = "a"; },
+    ({ rows }) => { rows[1].data.meta = { liveCompact: { ingress: "default" } }; },
+    ({ rows }) => { rows[3].data.isError = true; },
+    ({ rows }) => { rows[5].data.parentCallId = "other"; },
+    ({ rows }) => { rows[1].data.content = [block("preview")]; },
+    ({ rows }) => rows.pop(),
+    ({ result }) => result.content.push({ type: "image" }),
+    ({ ids, result }) => { ids[0] = "w"; result.value.logs[0] = "w\n"; result.content = [block("w\na\n")]; },
+  ]) assert.equal(price(change), false, String(change));
+});
+
+test("mixed PTC: only host-attributed, unchanged read logs get the read floor", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 200000, cost: [2, 0.5, 8] });
+  const c = x.controller();
+  c.latest = 90000;
+  const log = exactTokens(c, 3360) + "\n";
+  let seq = 0;
+  async function run(mode) {
+    const id = "attr-" + ++seq, token = Symbol();
+    const outer = outerCall(x, { id, name: "run_code" });
+    const readId = id + ":ptc:2";
+    for (const [name, callId, value] of [["write", id + ":ptc:1", "ok"], ["read", readId, log.slice(0, -1)]]) {
+      const data = { rootCallId: id, parentCallId: id, subCallId: callId, name, arguments: {} };
+      x.append("tool/ptc-dispatch-start", data);
+      const child = { agent: x.agent, token: Symbol(), parent: { token }, rootCallId: id, callId, name, arguments: {} };
+      await x.tools.ctx.waterfall("tools/post-execute", child, { content: [block(value)], isError: false },
+        () => ({ kind: "accept" }));
+      x.append("tool/ptc-dispatch", { ...data, isError: false, content: [block(value)] });
+    }
+    const sources = Object.freeze([readId]);
+    if (mode !== "absent") x.tools.ctx.emit("tools/ptc-output-sources", mode === "foreign" ? Symbol() : token, sources);
+    if (mode === "twice") x.tools.ctx.emit("tools/ptc-output-sources", token, sources);
+    const displayed = mode === "extra" ? log + "ok" : log;
+    const result = await x.tools.ctx.waterfall("tools/post-execute",
+      { name: "run_code", callId: id, token, agent: x.agent, arguments: { sources } },
+      { isError: false, content: [block(displayed)], value: { logs: [log], sources, outputTruncated: mode === "truncated" } },
+      () => ({ kind: "accept" }));
+    outer.finish();
+    if (result.content) assert.equal(loadArchive(x.session, "ingress:" + id).text, displayed);
+    return !!result.content;
+  }
+  assert.equal(await run("bound"), false, "only the inspected read was displayed");
+  for (const mode of ["absent", "foreign", "twice", "extra", "truncated"]) assert.equal(await run(mode), true, mode);
+});
+
 test("v1.3 mixed, empty and unrelated PTC evidence keep normal ingress pricing", async (t) => {
   const x = await setup(t);
   x.begin();
