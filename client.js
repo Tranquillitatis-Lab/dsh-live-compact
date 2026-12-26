@@ -452,9 +452,10 @@ window.__ModuleLoader__.load({
     }
     // END GENERATED DOCK
     const NS = "compaction-spine";
+    const ROUTES = "statelessResponsesRoutes";
     // Both plugin surfaces share these fields and one edit session.
     const GROUPS = [
-      { id: "basic", keys: ["engineMode", "takeoverPresets", "showStatusPill", "localCut", "appendOnlyReasoningGuard", "firstStepPrefix"] },
+      { id: "basic", keys: ["engineMode", "takeoverPresets", "showStatusPill", "localCut", "appendOnlyReasoningGuard", ROUTES, "firstStepPrefix"] },
       { id: "archive", keys: ["ingressOffload", "ingressMinTokens", "stageFold", "penroPreset", "activeWorkHysteresis", "foldConservatism"] },
       { id: "limits", keys: ["minTokens", "keepRounds", "chunkMin", "chunkMax", "pointerTokens", "keepRoundTokens", "bigGate", "cooldownMs", "turnEndMinGain"] },
       { id: "summary", keys: ["thresholdRatio", "headroomTokens", "retainTokens", "compactionRetries", "maxOverflowRetries", "forceCurrentModel"] },
@@ -488,10 +489,38 @@ window.__ModuleLoader__.load({
       } catch {}
     }
 
+    // Keep raw strings in the shared draft, including incomplete rows. Only
+    // complete, exact provider/model pairs may cross the host write boundary.
+    function readRoutes(text) {
+      try {
+        const rows = JSON.parse(text);
+        if (Array.isArray(rows) && rows.every(row => typeof row?.provider === "string" &&
+            typeof row.model === "string" && Object.keys(row).length === 2)) return rows;
+      } catch {}
+    }
+
+    function checkRoutes(rows) {
+      const seen = new Set();
+      return rows.map(({ provider, model }) => {
+        const value = { provider: provider.trim(), model: model.trim() };
+        const key = JSON.stringify(value);
+        const issue = id => !id ? "routeRequired" : /[?*]/.test(id) ? "routeExact" : undefined;
+        const errors = { provider: issue(value.provider), model: issue(value.model) };
+        if (!errors.provider && !errors.model && seen.has(key)) errors.provider = errors.model = "routeDuplicate";
+        seen.add(key);
+        return { value, errors, error: errors.provider || errors.model };
+      });
+    }
+
     function parseSelection(name, text) {
       const value = text.trim();
       if (!value) return { kind: "clear" };
-      if (name === "takeoverPresets") {
+      if (name === ROUTES) {
+        const rows = readRoutes(value);
+        if (!rows) return;
+        const checked = checkRoutes(rows);
+        if (!checked.some(row => row.error)) return { kind: "set", value: checked.map(row => row.value) };
+      } else if (name === "takeoverPresets") {
         if (value === "true" || value === "false") return { kind: "set", value: value === "true" };
         const ids = presetIds(value);
         if (ids?.length && ids.every(id => id.trim())) return { kind: "set", value: ids.map(id => id.trim()) };
@@ -511,7 +540,7 @@ window.__ModuleLoader__.load({
         // Keep inheritance distinct from an explicit choice equal to the resolved default.
         format(value) {
           if (!Object.hasOwn(scope.getSnapshot().user ?? {}, name)) return "";
-          if (name === "takeoverPresets" && Array.isArray(value)) return JSON.stringify(value);
+          if ((name === ROUTES || name === "takeoverPresets") && Array.isArray(value)) return JSON.stringify(value);
           return ["boolean", "string", "number"].includes(typeof value) ? String(value) : "";
         },
         parse: (text) => parseSelection(name, text),
@@ -537,6 +566,10 @@ window.__ModuleLoader__.load({
       takeoverPresets: [["接管预设", "选择哪些 Agent 预设使用 Live Compact。"], ["Preset scope", "Choose which presets use Live Compact the next time they load."]],
       showStatusPill: [["显示压缩状态", "在输入栏显示压缩状态。关闭后停止轮询，压缩照常运行。"], ["Show status pill", "Hide the composer indicator to stop polling without stopping compression."]],
       localCut: [["本地小切", "默认从 20K token 起裁剪旧工具结果。高频调试建议开启，排障时可关闭以保留原文。"], ["Local cuts", "Trim older tool results from 20K tokens by default. Useful for frequent tests. Turn off to keep more detail during investigations."]],
+      statelessResponsesRoutes: [
+        ["无状态 Responses 路由", "仅添加每次都能完整重放历史的路由，不确定时请留空。自动模式仅允许对同一路由的纯文本和工具调用历史进行小切或折叠。"],
+        ["Stateless Responses routes", "If unsure, leave this list empty. Add only routes that accept the full history on every request. Auto mode allows cuts and folding only for plain text and tool calls from the same route."],
+      ],
       firstStepPrefix: [["首轮前缀优化", "新会话和独立子代理先保存共享指令。命中率取决于服务商。"], ["First-step prefix optimization", "Move shared instructions first in new sessions and independent subagents. Cache hits depend on the provider."]],
       ingressOffload: [["入站归档", "在大型工具结果进入上下文前归档原文。"], ["Archive on ingress", "Archive large tool outputs before they enter the context."]],
       ingressMinTokens: [["工具结果归档下限", "在动态阈值之上再设一个下限。默认 0，仅使用动态阈值。"], ["Additional ingress token floor", "Default 0 lets Penro calculate the threshold dynamically."]],
@@ -575,6 +608,11 @@ window.__ModuleLoader__.load({
       appendReady: "GPT-6.2+ append-only 已就绪", appendOn: "GPT-6.2+ append-only 已强制开启", appendOff: "GPT-6.2+ append-only 已关闭", preSlim: "官方大压缩路径：自动 pre-slim 已开启",
       previewHint: "保存后请重载预设，已有会话可能仍沿用原配置。", reviewHint: "查看压缩审查报告：",
       allPresets: "全部预设", noPresets: "不接管", somePresets: "指定预设", suggestions: "可选预设", presetId: "预设 ID", presetExample: "预设 ID，如 standard", addPreset: "添加预设", removePreset: "移除预设",
+      advanced: "高级", routesEmpty: "未配置", routesCount: "已配置 {n} 条", routesDraft: "待保存 {n} 条", routesBase: "继承 {n} 条", routesCleared: "已清空", routesInactiveShort: "仅自动模式使用",
+      routeProvider: "服务商 ID", routeModel: "模型 ID", addRoute: "添加路由", removeRoute: "移除路由",
+      routesInactive: "当前保护模式为「{mode}」。可保存列表，切回「自动」后才会使用。",
+      routeRequired: "请填写服务商 ID 和模型 ID，或移除此行。", routeExact: "请填写完整 ID，不支持通配符。", routeDuplicate: "这组服务商和模型已在列表中。",
+      routesInvalid: "无法读取路由列表，请检查原配置。", routesMatch: "按完整 ID 匹配，区分大小写。",
       takeoverInvalid: "请选择预设或填写 ID，移除多余的空行。", basic: "常用", archive: "归档与折叠", limits: "小切参数", summary: "大压缩",
       search: "搜索设置或参数名", none: "没有找到匹配的设置", clear: "清空搜索", sections: "设置分类",
       draftLabel: "有未保存的改动", badInput: "去修正「{name}」", policy: "配置预览", localShort: "本地小切", ingressShort: "入站归档", foldShort: "阶段折叠",
@@ -597,6 +635,11 @@ window.__ModuleLoader__.load({
       appendReady: "GPT-6.2+ append-only ready", appendOn: "GPT-6.2+ append-only forced on", appendOff: "GPT-6.2+ append-only disabled", preSlim: "Official summary path: auto pre-slim enabled",
       previewHint: "Reload presets after saving. Existing sessions may still use their previous settings.", reviewHint: "Review compaction statistics:",
       allPresets: "All presets", noPresets: "No presets", somePresets: "Selected presets", suggestions: "Available presets", presetId: "Preset ID", presetExample: "Preset ID, e.g. standard", addPreset: "Add preset", removePreset: "Remove preset",
+      advanced: "Advanced", routesEmpty: "Not configured", routesCount: "Configured · {n}", routesDraft: "Pending · {n}", routesBase: "Inherited · {n}", routesCleared: "Cleared", routesInactiveShort: "Auto mode only",
+      routeProvider: "Provider ID", routeModel: "Model ID", addRoute: "Add route", removeRoute: "Remove route",
+      routesInactive: "The guard is set to “{mode}”. You can save this list. It applies only in Auto mode.",
+      routeRequired: "Enter both IDs or remove this row.", routeExact: "Enter full IDs without wildcards.", routeDuplicate: "This provider and model are already listed.",
+      routesInvalid: "Cannot read this list. Check the original configuration.", routesMatch: "IDs must match exactly, including case.",
       takeoverInvalid: "Choose a preset or enter its ID. Remove unused rows.", basic: "General", archive: "Archive & fold", limits: "Cut limits", summary: "Compaction",
       search: "Search settings or keys", none: "No matching settings", clear: "Clear search", sections: "Settings categories",
       draftLabel: "Unsaved changes", badInput: "Fix {name}", policy: "Configuration preview", localShort: "Local cuts", ingressShort: "Ingress", foldShort: "Stage folding",
@@ -711,6 +754,33 @@ window.__ModuleLoader__.load({
       .lc-settings .lc-presets > div { display: flex; align-items: center; gap: 5px }
       .lc-settings .lc-remove { font-size: 19px; line-height: 1; padding: 6px }
       .lc-settings .lc-presets .lc-link { justify-self: start }
+      .lc-settings .lc-row:has(+ .lc-routes) { border: none; padding-bottom: 10px }
+      .lc-settings .lc-routes { padding-bottom: 12px }
+      .lc-settings .lc-disclosure {
+        display: flex; align-items: center; gap: 10px; padding: 10px 15px 10px 12px; border: 0; border-radius: 9px;
+        width: 100%; cursor: pointer; text-align: start; color: inherit; background: var(--lc-soft); font: inherit; font-size: 12px;
+      }
+      .lc-settings .lc-disclosure > svg { color: var(--lc-teal); flex: none }
+      .lc-settings .lc-disclosure[aria-expanded=true] { border-radius: 9px 9px 0 0 }
+      .lc-settings .lc-disclosure::after {
+        content: ""; flex: none; width: 7px; height: 7px; border: solid var(--lc-muted); border-width: 0 1.5px 1.5px 0;
+        transform: translateY(-2px) rotate(45deg);
+      }
+      .lc-settings .lc-disclosure[aria-expanded=true]::after { transform: translateY(2px) rotate(225deg) }
+      .lc-settings .lc-route-title { flex: 1; font-size: 13px; font-weight: 550; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px }
+      .lc-settings .lc-route-title span { font-size: 11px; font-weight: 450; padding: 0 6px; border: 1px solid var(--lc-line); border-radius: 5px; color: var(--lc-muted) }
+      .lc-settings .lc-route-count { color: var(--lc-muted) }
+      .lc-settings .lc-route-panel { background: var(--lc-soft); border-radius: 0 0 9px 9px; padding: 0 16px 12px }
+      .lc-settings .lc-route-panel p { margin: 0 }
+      .lc-settings .lc-route { display: grid; grid-template-columns: 1fr 1.3fr auto; gap: 5px 10px; align-items: end; padding-top: 4px }
+      .lc-settings .lc-route label { display: block; font-size: 12px; margin-bottom: 5px }
+      .lc-settings .lc-route .lc-remove { height: 36px; width: 32px; color: var(--lc-muted); border-radius: 8px }
+      .lc-settings .lc-route .lc-error { grid-column: 1 / -1 }
+      .lc-settings .lc-route-actions { display: flex; align-items: center; gap: 6px 16px; flex-wrap: wrap; font-size: 12px; color: var(--lc-muted) }
+      .lc-settings .lc-route-actions .lc-link { white-space: nowrap }
+      .lc-settings .lc-route-actions span { flex: 1 1 12rem }
+      .lc-settings .lc-route .lc-remove:hover:enabled { background: var(--lc-soft); color: var(--lc-error) }
+      .lc-settings .lc-disclosure:hover { background: color-mix(in srgb, currentColor 8%, transparent) }
       .lc-settings .lc-select { position: relative; display: flex; align-items: center }
       .lc-settings .lc-select::after { position: absolute; inset-inline-end: 14px; color: var(--lc-muted) }
       .lc-settings .lc-select[data-enabled]::before { position: absolute; inset-inline-start: 13px; color: var(--lc-muted) }
@@ -753,6 +823,16 @@ window.__ModuleLoader__.load({
         .lc-settings .lc-number > div > input { grid-area: 3 / 1 }
         .lc-settings .lc-heading { margin-inline-end: 0 }
         .lc-settings summary { position: static; margin-top: 4px; padding-bottom: 0 }
+        .lc-settings .lc-disclosure { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px 10px }
+        .lc-settings .lc-disclosure > svg { display: none }
+        .lc-settings .lc-disclosure::after { grid-column: 2; grid-row: 1 / 3 }
+        .lc-settings .lc-route-panel { padding-inline: 12px }
+        .lc-settings .lc-route-actions span { flex-basis: 100%; order: 1 }
+        .lc-settings .lc-route-actions { justify-content: space-between }
+        .lc-settings .lc-route { grid-template-columns: minmax(0,1fr) auto; gap: 8px }
+        .lc-settings .lc-route > div { grid-column: 1 }
+        .lc-settings .lc-route .lc-remove { grid-column: 2; grid-row: 1 / 3; align-self: center }
+        .lc-settings .lc-route + .lc-route { margin-top: 6px; padding-top: 10px; border-top: 1px solid var(--lc-line) }
         .lc-settings .lc-nav { display: grid; grid-template-columns: 1fr 1fr }
       }
     `;
@@ -876,11 +956,85 @@ window.__ModuleLoader__.load({
           })));
     }
 
+    function SettingsRoutesField(props) {
+      const { t, id, open, disabled, inherited, guard, invalid, overridden } = props;
+      const draft = overridden || invalid;
+      const rows = readRoutes(draft ? props.text : JSON.stringify(inherited));
+      const checked = rows && checkRoutes(rows);
+      const status = !rows ? "routesInvalid" : invalid ? "groupError"
+        : !rows.length ? (overridden && inherited.length ? "routesCleared" : "routesEmpty")
+        : !draft ? "routesBase" : props.changed ? "routesDraft" : "routesCount";
+      const edit = list => {
+        // An empty override must mask inherited routes. With no base, removing
+        // the last row should leave an unconfigured installation untouched.
+        const text = JSON.stringify(list);
+        if ((!list.length && !inherited.length && props.saved?.length !== 0) ||
+            (props.saved === undefined && text === JSON.stringify(inherited))) props.onReset();
+        else props.onEdit(text);
+      };
+      const reset = draft && h("button", {
+        type: "button", className: "lc-link", disabled, "aria-label": props.resetLabel + " · " + props.label,
+        onClick: event => { props.onReset(); focusAfterEdit(event, "#" + id); },
+      }, props.resetLabel);
+      const rowId = i => id + "-" + i;
+      const input = (i, key, label) => {
+        const value = rows[i][key];
+        const error = checked[i].error;
+        const bad = !!checked[i].errors[key];
+        const inputId = rowId(i) + "-" + key;
+        return h("div", null,
+          h("label", { htmlFor: inputId }, t(label)),
+          h("input", {
+            id: inputId, type: "text", value, disabled, autoComplete: "off", spellCheck: false, autoCapitalize: "none",
+            "aria-invalid": bad, "aria-describedby": error ? rowId(i) + "-error" : id + "-match",
+            onChange: event => edit(rows.map((row, j) => i === j ? { ...row, [key]: event.target.value } : row)),
+          }));
+      };
+      return h("div", { className: "lc-routes" },
+        h("button", {
+          type: "button", id, className: "lc-disclosure", "aria-expanded": open, "aria-controls": id + "-panel",
+          onClick: () => props.setOpen(!open),
+        },
+        h("svg", { width: 17, height: 17, viewBox: "0 0 20 20", stroke: "currentColor", strokeWidth: 1.6, fill: "none", "aria-hidden": true },
+          h("circle", { cx: 5, cy: 5, r: 2.3 }), h("circle", { cx: 15, cy: 5, r: 2.3 }),
+          h("circle", { cx: 5, cy: 15, r: 2.3 }), h("path", { d: "M5 7.3v5.4M15 7.3c0 5-10 1-10 5.4" })),
+        h("span", { className: "lc-route-title" }, props.label, h("span", null, t("advanced"))),
+        h("span", { className: invalid || !rows ? "lc-error" : props.changed ? "lc-pending" : "lc-route-count" },
+          t(status).replace("{n}", String(rows?.length ?? 0)),
+          !open && rows?.length > 0 && !invalid && guard !== "auto" && " · " + t("routesInactiveShort"))),
+        h("div", { id: id + "-panel", hidden: !open, className: "lc-route-panel" },
+          open && rows && h("div", { className: "lc-inputs" },
+            h("p", { className: "lc-hint", id: id + "-hint" }, props.hint),
+            guard !== "auto" && h("p", { className: "lc-hint lc-pending", role: "status" },
+              t("routesInactive").replace("{mode}", optionText(t, "appendOnlyReasoningGuard", guard))),
+            checked.map(({ error }, i) => h("div", { key: i, className: "lc-route" },
+              input(i, "provider", "routeProvider"), input(i, "model", "routeModel"),
+              h("button", {
+                type: "button", className: "lc-remove", disabled, title: t("removeRoute"), "aria-label": t("removeRoute") + " " + (i + 1),
+                onClick: event => {
+                  edit(rows.filter((_, j) => i !== j));
+                  focusAfterEdit(event, "#" + (rows.length === 1 ? id + "-add" : rowId(Math.min(i, rows.length - 2)) + "-provider"));
+                },
+              }, "×"),
+              error && h("p", { className: "lc-hint lc-error", id: rowId(i) + "-error", role: "alert" }, t(error)))),
+            h("div", { className: "lc-route-actions" },
+              h("button", {
+                type: "button", id: id + "-add", className: "lc-link", disabled: disabled || invalid,
+                onClick: event => {
+                  edit([...rows, { provider: "", model: "" }]);
+                  focusAfterEdit(event, "#" + rowId(rows.length) + "-provider");
+                },
+              }, "+ " + t("addRoute")),
+              h("span", { id: id + "-match" }, t("routesMatch")), reset)),
+          open && !rows && reset));
+    }
+
     function SettingsPage(props) {
       const { t } = props;
       const state = props.useLiveCompact(snapshot => snapshot);
       const [section, setSection] = React.useState("basic");
       const [query, setQuery] = React.useState("");
+      const [routesOpen, setRoutesOpen] = React.useState(false);
       if (props.view === "summary") return t("currentMode") + ": " + t(state.preview.mode);
 
       function renderField(name) {
@@ -889,6 +1043,11 @@ window.__ModuleLoader__.load({
           disabled: !state.writable || state.saving, resetLabel: t("reset"), ...state[name],
           onEdit: text => props.edit(name, text), onReset: () => props.resetField(name),
         };
+        if (name === ROUTES) return h(SettingsRoutesField, {
+          ...common, key: name, t, numeric: false, open: routesOpen, setOpen: setRoutesOpen,
+          inherited: state.inherited[name], saved: state.savedSelections[name],
+          guard: state.preview.appendOnlyReasoningGuard, changed: state.changed.includes(name),
+        });
         if (!Object.hasOwn(SELECT_DEFAULTS, name)) {
           const invalidLabel = name === "activeWorkHysteresis" ? t("activeWorkHysteresisHint")
             : name === "thresholdRatio" ? t("ratioInvalid") : t("integerInvalid").replace("{min}", String(NUMBER_MIN[name]));
@@ -916,12 +1075,19 @@ window.__ModuleLoader__.load({
       }
 
       const search = query.trim().toLowerCase();
-      const matches = name => !search || [name, ...COPY[name].map(([label]) => label)].some(s => s.toLowerCase().includes(search));
+      const matches = (name, term) => [name, ...COPY[name].map(([label]) => label)].some(s => s.toLowerCase().includes(term));
+      const visibleKey = name => !search || matches(name, search);
+      const searchFor = value => {
+        setQuery(value);
+        const term = value.trim().toLowerCase();
+        if (term && matches(ROUTES, term) && !KEYS.some(name => name !== ROUTES && matches(name, term))) setRoutesOpen(true);
+      };
       const firstError = GROUPS.find(group => group.keys.some(name => state[name].invalid));
       const show = id => { setQuery(""); setSection(id); };
       const revealError = event => {
         const root = event.currentTarget.closest(".lc-foot").parentElement;
         show(firstError.id);
+        if (state[ROUTES].invalid) setRoutesOpen(true);
         requestAnimationFrame(() => {
           const group = root.querySelector("#live-compact-group-" + firstError.id);
           (group?.querySelector('input[aria-invalid="true"]') ?? group?.querySelector('[aria-invalid="true"]'))?.focus();
@@ -973,16 +1139,16 @@ window.__ModuleLoader__.load({
             h("svg", { width: 16, height: 16, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.65, "aria-hidden": true },
               h("circle", { cx: 8.5, cy: 8.5, r: 5.75 }), h("path", { d: "m13 13 4.5 4.5", strokeLinecap: "round" })),
             h("input", { type: "search", "aria-label": t("search"), placeholder: t("search"), value: query,
-              onChange: event => setQuery(event.target.value), onKeyDown: event => { if (event.key === "Escape") setQuery(""); } }))),
+              onChange: event => searchFor(event.target.value), onKeyDown: event => { if (event.key === "Escape") setQuery(""); } }))),
         GROUPS.map(({ id, keys }) => {
-          const filtered = keys.filter(matches);
+          const filtered = keys.filter(visibleKey);
           const visible = search ? filtered.length > 0 : id === section;
           return h("section", { key: id, id: "live-compact-group-" + id, hidden: !visible, "aria-label": t(id) },
             search && h("h4", null, t(id)),
             id === "limits" && !preview.local && h("p", { className: "lc-hint" }, t("cutsOff")),
             h("div", { className: !search && id === "limits" ? "lc-fields lc-pairs" : "lc-fields" }, filtered.map(renderField)));
         }),
-        search && !KEYS.some(matches) && h("div", { className: "lc-empty", role: "status" }, t("none"),
+        search && !KEYS.some(visibleKey) && h("div", { className: "lc-empty", role: "status" }, t("none"),
           h("button", { type: "button", className: "lc-link", onClick: () => setQuery("") }, t("clear")))),
       h("div", { className: "lc-settings lc-foot" },
         firstError ? h("button", { type: "button", className: "lc-link lc-error", onClick: revealError }, t("badInput").replace("{name}", t(firstError.keys.find(name => state[name].invalid) + "Label")) + " →")
@@ -1015,16 +1181,17 @@ window.__ModuleLoader__.load({
           }
           return [];
         }
-        const specs = KEYS.map(name => Object.hasOwn(SELECT_DEFAULTS, name) ? selectionField(scope, name) : numberField(name));
+        const specs = KEYS.map(name => name === ROUTES || Object.hasOwn(SELECT_DEFAULTS, name) ? selectionField(scope, name) : numberField(name));
         const model = new SettingsFormModel(scope, specs);
         const store = model.bind(() => {
           const fields = Object.fromEntries(KEYS.map(name => [name, model.field(name)]));
           const snapshot = scope.getSnapshot();
           const inherited = Object.fromEntries(Object.entries(SELECT_DEFAULTS).map(([name, fallback]) => [name, snapshot.base?.[name] ?? fallback]));
+          inherited[ROUTES] = snapshot.base?.[ROUTES] ?? [];
           const effective = (name) => fields[name].overridden && !fields[name].invalid ? parseSelection(name, fields[name].text)?.value ?? inherited[name] : inherited[name];
           const local = effective("localCut"), ingress = effective("ingressOffload"), fold = effective("stageFold");
           const mode = local && ingress && fold ? "modeHybrid" : !local && ingress && fold ? "modePenro" : !local && ingress && !fold ? "modeIngress" : "modeCustom";
-          const savedSelections = Object.fromEntries(Object.keys(SELECT_DEFAULTS).map(name => [name, snapshot.user?.[name]]));
+          const savedSelections = Object.fromEntries(Object.keys(inherited).map(name => [name, snapshot.user?.[name]]));
           const shell = model.shell();
           const changed = shell.dirty ? specs.filter(({ field, format }) => {
             const draft = fields[field];

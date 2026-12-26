@@ -184,7 +184,7 @@ function harness({ roster, writable = true, accept = true, defaults: defaultOver
       },
     },
   };
-  // Only page navigation and the search query live outside the shared form model.
+  // Navigation, disclosure and search state live outside the shared form model.
   const hooks = [];
   let cursor;
   const React = {
@@ -216,7 +216,7 @@ function harness({ roster, writable = true, accept = true, defaults: defaultOver
     const result = [];
     function walk(node) {
       if (!node || typeof node !== "object") return;
-      if (node.type === SettingsValueField || node.type?.name === "SettingsSelectField") result.push(node.props);
+      if (node.type === SettingsValueField || ["SettingsSelectField", "SettingsRoutesField"].includes(node.type?.name)) result.push(node.props);
       for (const child of node.children ?? []) walk(child);
     }
     walk(render("page", locale));
@@ -226,7 +226,7 @@ function harness({ roster, writable = true, accept = true, defaults: defaultOver
     const result = [];
     function walk(node) {
       if (!node || typeof node !== "object") return;
-      if (node.type?.name === "SettingsSelectField") return walk(node.type(node.props));
+      if (["SettingsSelectField", "SettingsRoutesField"].includes(node.type?.name)) return walk(node.type(node.props));
       if (node.type === type) result.push(node);
       for (const child of node.children ?? []) walk(child);
     }
@@ -248,11 +248,11 @@ function harness({ roster, writable = true, accept = true, defaults: defaultOver
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 27);
+  assert.equal(ui.fields().length, 28);
   const floor = ui.fields().find(field => field.id === "live-compact-turnEndMinGain");
   assert.equal(floor.numeric, true);
   assert.equal(floor.text, "");
-  for (const name of ["showStatusPill", "firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "maxOverflowRetries"]) {
+  for (const name of ["showStatusPill", "firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "statelessResponsesRoutes", "maxOverflowRetries"]) {
     assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
   }
   assert.equal(ui.fields().find(field => field.id === "live-compact-firstStepPrefix").label, "首轮前缀优化");
@@ -858,8 +858,8 @@ test("bundle and component pages have one edit session and display the saved pre
   assert.equal(row.options.key, "dsh-live-compact#compaction-spine");
   assert.equal(row.component, ui.entries.get(ui.entry.name).component);
   assert.equal(row.options.inject().hooks.liveCompact, ui.face.hooks.liveCompact);
-  assert.equal(ui.fields().length, 27);
-  assert.equal(new Set(ui.fields().map(f => f.id)).size, 27);
+  assert.equal(ui.fields().length, 28);
+  assert.equal(new Set(ui.fields().map(f => f.id)).size, 28);
   assert.deepEqual(ui.writes, []);
   assert.equal(changeText(ui), "");
   const select = () => ui.nodes("select").find(n => n.props.id === "live-compact-firstStepPrefix");
@@ -886,7 +886,7 @@ test("bundle and component pages have one edit session and display the saved pre
 test("a legacy component entry survives a missing bundle slot, and both depend on the form", () => {
   const old = harness({ bundleSlot: false });
   assert.deepEqual([...old.entries.keys()], ["plugins.row.config"]);
-  assert.equal(old.fields().length, 27);
+  assert.equal(old.fields().length, 28);
   old.dispose();
   const absent = harness({ served: false });
   assert.equal(absent.entries.size, 0);
@@ -935,8 +935,8 @@ test("the first-step control is visible by default and other sections flag inval
 test("settings preview distinguishes a pending draft, a failed save and the saved value", async () => {
   const ui = harness({ selectedSlot: "plugins.bundle.config", accept: false });
   const banner = () => textContent(ui.render().children[0]).replace(/\s+/g, " ");
-  assert.deepEqual(ui.fields().slice(0, 6).map(f => f.id.replace("live-compact-", "")),
-    ["engineMode", "takeoverPresets", "showStatusPill", "localCut", "appendOnlyReasoningGuard", "firstStepPrefix"]);
+  assert.deepEqual(ui.fields().slice(0, 7).map(f => f.id.replace("live-compact-", "")),
+    ["engineMode", "takeoverPresets", "showStatusPill", "localCut", "appendOnlyReasoningGuard", "statelessResponsesRoutes", "firstStepPrefix"]);
   assert.doesNotMatch(banner(), /首轮前缀/);
   assert.match(banner(), /入站归档 · 开启/);
   assert.doesNotMatch(banner(), /有未保存的改动/);
@@ -1018,6 +1018,185 @@ test("bilingual search spans sections and never drops or commits a hidden draft"
   assert.equal(ui.render().props.state.invalid, false);
   assert.equal(ui.render().props.state.dirty, false);
   ui.dispose();
+});
+
+const routesKey = "statelessResponsesRoutes";
+const routeId = "live-compact-" + routesKey;
+function routeEditor(ui) {
+  const event = { currentTarget: { closest: () => ({}) } };
+  const button = id => ui.nodes("button").find(n => n.props.id === id);
+  return {
+    field: () => fieldOf(ui, routesKey),
+    toggle: () => button(routeId).props.onClick(),
+    header: () => button(routeId),
+    add: () => button(routeId + "-add").props.onClick(event),
+    input: (i, key) => ui.nodes("input").find(n => n.props.id === routeId + "-" + i + "-" + key),
+    remove: i => ui.nodes("button").find(n => n.props["aria-label"] === "移除路由 " + (i + 1)).props.onClick(event),
+  };
+}
+
+test("advanced Responses routes start collapsed, empty and untouched, including after add/remove", async () => {
+  const ui = harness();
+  const routes = routeEditor(ui);
+  assert.equal(routes.header().props["aria-expanded"], false);
+  assert.match(textContent(routes.header()), /无状态 Responses 路由.*高级.*未配置/);
+  assert.equal(routes.field().text, "");
+  routes.toggle();
+  assert.equal(routes.header().props["aria-expanded"], true);
+  assert.equal(routes.input(0, "provider"), undefined);
+  assert.equal(ui.render().props.state.dirty, false);
+  routes.add();
+  assert.equal(routes.input(0, "provider").props.value, "");
+  assert.equal(routes.input(0, "model").props.value, "");
+  assert.equal(routes.field().invalid, true);
+  routes.remove(0);
+  assert.equal(ui.render().props.state.dirty, false);
+  change(selectOf(ui, "localCut"), "false");
+  await ui.save();
+  assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: ["localCut"], value: false }]);
+  ui.dispose();
+});
+
+test("exact route pairs preserve case and model paths in one shared draft and save", async () => {
+  const ui = harness({ selectedSlot: "plugins.bundle.config" });
+  const routes = routeEditor(ui);
+  change(searchBox(ui), "  STATELESSRESPONSESROUTES ");
+  assert.equal(routes.header().props["aria-expanded"], true);
+  assert.deepEqual(ui.fields().map(field => field.id), [routeId]);
+  routes.add();
+  change(routes.input(0, "provider"), " Bridge-A  ");
+  change(routes.input(0, "model"), " org/project/gpt-6.3 ");
+  routes.add();
+  change(routes.input(1, "provider"), "bridge-a");
+  change(routes.input(1, "model"), "org/project/gpt-6.3");
+  assert.equal(routes.field().invalid, false);
+  assert.match(textContent(routes.header()), /待保存 2 条/);
+  const other = ui.entries.get("plugins.row.config").options.inject().hooks.liveCompact;
+  assert.equal(other.getSnapshot()[routesKey].text, routes.field().text);
+  nav(ui, "summary").props.onClick();
+  await ui.save();
+  const pairs = [{ provider: "Bridge-A", model: "org/project/gpt-6.3" }, { provider: "bridge-a", model: "org/project/gpt-6.3" }];
+  assert.deepEqual(ui.writes, [{ revision: 7, ops: [{ op: "set", path: [routesKey], value: pairs }] }]);
+  change(searchBox(ui), "无状态");
+  assert.match(textContent(routes.header()), /已配置 2 条/);
+  assert.equal(routes.input(0, "provider").props.value, "Bridge-A");
+  routes.remove(0);
+  assert.equal(routes.input(0, "provider").props.value, "bridge-a");
+  routes.remove(0);
+  await ui.save();
+  assert.deepEqual(ui.writes.at(-1).ops, [{ op: "unset", path: [routesKey] }]);
+  ui.dispose();
+});
+
+test("invalid, wildcard, duplicate or incomplete routes block all saves even when collapsed", async () => {
+  const ui = harness();
+  const routes = routeEditor(ui);
+  for (const input of ["null", "bad JSON", "{}", "[null]", "[{}]", '[{"provider":false,"model":"m"}]',
+    '[{"provider":"x","model":"m","other":true}]']) {
+    routes.field().onEdit(input);
+    assert.equal(routes.field().invalid, true, input);
+    await ui.save();
+  }
+  ui.face.discard();
+  routes.toggle();
+  routes.add();
+  change(routes.input(0, "provider"), "bridge");
+  assert.equal(routes.input(0, "provider").props["aria-invalid"], false);
+  for (const value of [" ", "*", "gpt-?", "project/*"]) {
+    change(routes.input(0, "model"), value);
+    assert.equal(routes.input(0, "model").props["aria-invalid"], true);
+    assert.equal(routes.field().invalid, true);
+    await ui.save();
+  }
+  change(routes.input(0, "model"), "project/gpt-6.3");
+  routes.add();
+  change(routes.input(1, "provider"), " bridge ");
+  change(routes.input(1, "model"), "project/gpt-6.3");
+  assert.ok(ui.nodes("p").some(n => n.props.role === "alert" && textContent(n).includes("已在列表中")));
+  assert.equal(routes.input(1, "provider").props["aria-invalid"], true);
+  routes.toggle();
+  nav(ui, "archive").props.onClick();
+  change(selectOf(ui, "stageFold"), "false");
+  assert.match(textContent(nav(ui, "basic")), /!/);
+  await ui.save();
+  assert.deepEqual(ui.writes, []);
+  ui.nodes("button").find(n => n.props.className === "lc-link lc-error")
+    .props.onClick({ currentTarget: { closest: () => ({ parentElement: {} }) } });
+  assert.deepEqual(visible(ui), ["basic"]);
+  assert.equal(routes.header().props["aria-expanded"], true);
+  change(routes.input(1, "provider"), "bridge2");
+  assert.equal(ui.render().props.state.invalid, false);
+  ui.face.discard();
+  assert.equal(routes.input(0, "provider"), undefined);
+  assert.equal(ui.render().props.state.dirty, false);
+  ui.dispose();
+});
+
+test("removing inherited routes masks the base with [] until restore inheritance unsets the field", async () => {
+  const base = { [routesKey]: [{ provider: "primary", model: "org/gpt-6.3" }] };
+  const ui = harness({ base });
+  const routes = routeEditor(ui);
+  assert.match(textContent(routes.header()), /继承 1 条/);
+  routes.toggle();
+  assert.equal(routes.input(0, "provider").props.value, "primary");
+  routes.add();
+  routes.remove(1);
+  assert.equal(ui.render().props.state.dirty, false);
+  routes.remove(0);
+  assert.equal(routes.input(0, "provider"), undefined);
+  assert.equal(routes.field().invalid, false);
+  await ui.save();
+  assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: [routesKey], value: [] }]);
+  assert.match(textContent(routes.header()), /已清空/);
+  routes.field().onReset();
+  assert.equal(routes.input(0, "model").props.value, "org/gpt-6.3");
+  await ui.save();
+  assert.deepEqual(ui.writes[1].ops, [{ op: "unset", path: [routesKey] }]);
+  assert.equal(routes.field().overridden, false);
+  assert.equal(base[routesKey].length, 1);
+  ui.dispose();
+});
+
+test("non-auto guard modes explain the inactive list without changing the guard or losing rejected edits", async () => {
+  const ui = harness({ accept: false, base: { appendOnlyReasoningGuard: "on" } });
+  const routes = routeEditor(ui);
+  routes.toggle();
+  routes.add();
+  change(routes.input(0, "provider"), "my-bridge");
+  change(routes.input(0, "model"), "m");
+  assert.ok(ui.nodes("p").some(n => /强制开启.*自动/.test(textContent(n))));
+  await ui.save();
+  assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: [routesKey], value: [{ provider: "my-bridge", model: "m" }] }]);
+  assert.equal(ui.render().props.state.failed, true);
+  assert.equal(routes.input(0, "model").props.value, "m");
+  change(selectOf(ui, "appendOnlyReasoningGuard"), "off");
+  assert.ok(ui.nodes("p", "en").some(n => /Off.*Auto mode/.test(textContent(n))));
+  change(selectOf(ui, "appendOnlyReasoningGuard"), "auto");
+  assert.ok(!ui.nodes("p", "en").some(n => /guard is set/.test(textContent(n))));
+  assert.equal(routes.input(0, "model").props.value, "m");
+  ui.dispose();
+});
+
+test("read-only route rows are inspectable and a saved empty override survives unrelated edits", async () => {
+  const ui = harness({ writable: false, user: { [routesKey]: [{ provider: "visible", model: "m" }] } });
+  const routes = routeEditor(ui);
+  routes.toggle();
+  assert.equal(routes.input(0, "provider").props.value, "visible");
+  assert.equal(routes.input(0, "model").props.disabled, true);
+  for (const node of ui.nodes("button").filter(n => n.props.id === routeId + "-add" || /路由/.test(n.props["aria-label"]))) {
+    assert.equal(node.props.disabled, true);
+  }
+  ui.dispose();
+  const empty = harness({ user: { [routesKey]: [] } });
+  const list = routeEditor(empty);
+  list.toggle();
+  list.add();
+  list.remove(0);
+  change(selectOf(empty, "showStatusPill"), "false");
+  await empty.save();
+  assert.deepEqual(empty.writes[0].ops, [{ op: "set", path: ["showStatusPill"], value: false }]);
+  assert.equal(list.field().overridden, true);
+  empty.dispose();
 });
 
 test("preset rows preserve custom IDs, reject incomplete lists and save a typed selection", async () => {
