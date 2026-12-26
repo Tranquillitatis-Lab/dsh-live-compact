@@ -130,6 +130,24 @@ Web 中尚未激活的历史会话可显示「待恢复」及宿主提供的上�
 
 入站归档按**本次操作**选择门槛。DSH 工具可用 `presentCall(args)` 返回 `{ card: "generic", kind: "read", title: "…" }` 表示正在读取正文；同一个工具在写入时可以返回 `kind: "edit"`。也可在 `output.presentationMeta` 中返回 `{ liveCompact: { ingress: "read" } }`，或用 `"default"` 指定普通策略。明确的非读取分类优先。这里只影响内容何时归档，不授予执行权限。
 
+工具作者还可以在 `output.presentationMeta(args, value)` 返回版本化的 `toolOperation`。这是可选的插件间约定，使用已有的 DSH 结果元数据通道，不是宿主权限协议。下面的写法不要求安装 Live Compact：
+
+```js
+presentationMeta(args, value) {
+  const reading = args.op === "get";
+  return {
+    toolOperation: {
+      version: 1,
+      operation: reading ? "read" : "write",
+      mutates: !reading,
+      resultKind: reading ? "content" : "receipt",
+    },
+  };
+}
+```
+
+也可从 `dsh-live-compact/tool-operation` 导入带类型的 `toolOperation({ operation, mutates, resultKind })`，展开到工具原有的元数据对象中。仅 `read`、`mutates: false`、`content` 同时成立时申请读保护。搜索列表、写入回执、诊断、未知版本及相互矛盾的声明走普通策略。声明缺席时沿用上述兼容规则；不投影元数据的旧宿主可继续使用 `presentCall`。
+
 PTC `run_code` 必须有子调用且全部为读取，才能沿用直接读取的 12,000 token 保护下限。搜索、命令、混合或无法识别的调用仍走普通策略。没有声明的旧版内置和 dsh-ops 专用读取工具保留兼容映射。工具名中包含 `read`、可并行执行、参数或输出中的同名字段都不构成读取声明。
 
 PTC 按同一次执行中的子调用 ID 合并开始和结束记录。没有内存分类时，也能读取结束记录的 `meta.liveCompact.ingress`。明确的普通策略优先于读声明及兼容名单；重复、冲突或混入未知操作时，不给整批输出读保护。
