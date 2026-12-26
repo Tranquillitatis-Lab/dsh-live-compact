@@ -5,6 +5,7 @@ import { MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
 import { registerLiveCompactDock } from "./penro-dock.js";
 import { offload } from "./penro-ingress.js";
+import { captureLegacyKind } from "./penro-ingress-kind.js";
 
 const registries = new WeakMap(),
   streams = new WeakMap();
@@ -73,7 +74,7 @@ function register(tools, engines, pairing) {
       return JSON.stringify(await controller.execute(args, exec));
     },
   });
-  let stop, stopGuard;
+  let stop, stopGuard, stopCapture;
   try {
     const denial = (exec) => {
       if (!exec.parent && (!exec.rootCallId || exec.rootCallId === exec.callId)) return;
@@ -89,6 +90,12 @@ function register(tools, engines, pairing) {
         const reason = denial(exec);
         return reason && decision?.kind === "allow" ? { kind: "deny", reason } : decision;
       });
+    if (typeof tools.get === "function") {
+      stopCapture = tools.ctx.on("tools/pre-execute", (exec, next) => {
+        if (!exec.definition && owner(exec.agent)) captureLegacyKind(tools, exec);
+        return next();
+      });
+    }
     // Run downstream policy first. Never override a veto or safe replacement.
     stop = tools.ctx.on("tools/post-execute", async (exec, result, next) => {
       const decision = await next();
@@ -112,12 +119,14 @@ function register(tools, engines, pairing) {
       }
     });
   } catch (error) {
+    stopCapture?.();
     stopGuard?.();
     unregister?.();
     throw error;
   }
   return () => {
     stop?.();
+    stopCapture?.();
     stopGuard?.();
     unregister?.();
   };
