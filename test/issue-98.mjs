@@ -235,6 +235,73 @@ function capture(x) {
 }
 const pin = { summarizationProvider: "summaryroute", summarizationModel: "dedicated" };
 const dedicated = { provider: "summaryroute", model: "dedicated" };
+async function replayPressure(t, config = {}) {
+  const x = await setup(t, { auto: true, ...config });
+  const route = { ...old, maxTokens: 128000 };
+  const context = { ...old, contextWindow: 262000 };
+  x.ctx.llm.resolveModelInfo = async () => ({ context });
+  x.add("request/header", { header: { config: route }, reason: "change" }, 0, {});
+  x.add("request/context", context, 0, {});
+  const protect = (maxTokens = route.maxTokens) => x.engine.appendOnlyGuard(x.agent, { ...route, maxTokens, contextWindow: 262000,
+    messages: [{ role: "assistant", content: [{ type: "thinking", signature: "fixture" }] }] });
+  const append = x.session.append.bind(x.session);
+  t.mock.method(x.session, "append", (...args) => {
+    const event = append(...args);
+    if (event.data?.source?.kind === "compact-checkpoint" && x.calls.length === 1) x.price.set(event.seq, 50000);
+    return event;
+  });
+  const pressure = (trigger = "pressure") => x.engine.compactIfNeeded(x.agent, trigger, x.signal);
+  x.round("initial", 73000);
+  x.round("recent", 1000);
+  assert.ok(protect());
+  assert.ok(await pressure(), "first pressure still uses the normal threshold");
+  const residual = x.measure().totalTokens;
+  assert.ok(residual >= 50000 && residual < 68464);
+  x.round("more", 20000);
+  assert.ok(x.measure().totalTokens >= 68464);
+  return { ...x, pressure, protect };
+}
+
+test("#194: protected replay earns bounded growth after a high-residual summary", async t => {
+  const x = await replayPressure(t);
+  assert.ok(x.protect());
+  assert.equal(await x.pressure(), null);
+  assert.equal(x.calls.length, 1);
+  x.round("enough", 16000);
+  assert.ok(await x.pressure());
+  assert.equal(x.calls.length, 2);
+});
+
+test("#194: a prepared request changing during model lookup cancels the deferral", async t => {
+  const x = await replayPressure(t);
+  assert.ok(x.protect());
+  const resolve = x.ctx.llm.resolveModelInfo;
+  x.ctx.llm.resolveModelInfo = async (...args) => {
+    x.ctx.llm.resolveModelInfo = resolve;
+    x.protect(140000);
+    return resolve(...args);
+  };
+  assert.ok(await x.pressure());
+  assert.equal(x.calls.length, 2);
+});
+
+for (const scenario of ["unprotected", "overflow", "smaller window", "new reserve", "model policy", "replacement"]) {
+  test("#194: normal host pressure resumes for " + scenario, async t => {
+    const x = await replayPressure(t, scenario === "model policy" ? { modelPolicies: [{ ...old, headroomTokens: 65000 }] } : {});
+    if (scenario === "replacement") {
+      const seq = x.session.surface.nodes.at(-1);
+      const event = x.session.eventAt(seq);
+      x.add(event.type, event.data, x.price.get(seq), {
+        surfaceOp: { op: "replace", startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq],
+      });
+    }
+    if (scenario !== "unprotected") assert.ok(x.protect(scenario === "new reserve" ? 140000 : undefined));
+    if (scenario === "smaller window") x.ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 245000 } });
+    assert.ok(await x.pressure(scenario === "overflow" ? "context-overflow" : "pressure"));
+    assert.equal(x.calls.length, 2);
+  });
+}
+
 async function pressureFixture(t, config) {
   // Keep the five-failure plugin backoff scenario below the 0.4 host pause.
   const pause = BasicCompactionEngine.Config.dict.maxPressureFailures ? { maxPressureFailures: 6 } : {};

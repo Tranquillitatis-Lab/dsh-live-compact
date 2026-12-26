@@ -26,7 +26,7 @@ import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { observeBatch, observeUsage } from "./penro-economics.js";
 import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
-import { DEFAULTS, engineConfig, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings, turnEndGainSetting } from "./settings.js";
+import { DEFAULTS, ENGINE_DEFAULTS, engineConfig, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings, turnEndGainSetting } from "./settings.js";
 import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, hasPruneMarker, prunedTextContradictsOriginal, rawExcerptText, rawName, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
 import {
@@ -465,13 +465,16 @@ function observedCache(session, events) {
   return false;
 }
 
-function routePressureLimit(agent, config, request) {
+function routePressureLimit(agent, config, request, prepared) {
   const { session } = agent;
   let route, context;
   try {
     route = session.requestHeader?.()?.config;
-    context = session.requestContext?.();
+    context = session.requestContext?.() ?? prepared;
     if (!modelRoute(route) || !sameRoute(route, context)) return 0;
+    if (prepared && (!sameRoute(route, prepared) ||
+        (prepared.contextWindow != null && prepared.contextWindow !== context.contextWindow) ||
+        (prepared.maxTokens != null && prepared.maxTokens !== route.maxTokens))) return 0;
     // A switch may be pending while both the header and the window still
     // describe the old route. Reuse the existing incremental event cursor.
     const selected = typeof agent.model?.current === "function" ? agent.model.current() : pendingModel(session);
@@ -2423,6 +2426,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   sessionState = new Map();
   officialSummaryFailures = new WeakMap();
   officialPressureRequests = new WeakSet();
+  replayPressure = new WeakMap();
   pressureContexts = new WeakMap();
   // 会话级派生表桶，随会话状态一起建立与释放，不再常驻类级。
   sessionTables = new Map();
@@ -4832,6 +4836,57 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     return this.providerRoute(agent, target);
   }
 
+  // After an ordinary pressure summary, a large residual can leave almost no
+  // space for new work. Never borrow from the output reserve, a custom budget
+  // or the ratio ceiling. Keep at least half the default headroom available.
+  rememberReplayPressure(agent, target) {
+    const { session } = agent;
+    this.replayPressure.delete(session);
+    try {
+      const { thresholdRatio, headroomTokens, modelPolicies } = this.config;
+      if (thresholdRatio !== ENGINE_DEFAULTS.thresholdRatio || headroomTokens !== ENGINE_DEFAULTS.headroomTokens ||
+          modelPolicies?.some(entry => sameRoute(entry, target))) return;
+      const { contentGeneration } = session.surface;
+      const prepared = this.sessionState.get(session.id)?.guardedRequest;
+      const window = session.requestContext?.()?.contextWindow ?? prepared?.contextWindow;
+      const line = routePressureLimit(agent, this.config, target, prepared);
+      const ceiling = Math.min(Math.floor(window * thresholdRatio), line + Math.floor(headroomTokens / 2));
+      if (!(line > 0 && ceiling > line) || !Number.isSafeInteger(contentGeneration)) return;
+      const residual = this.ctx.tokenMeter.measure(session, session.requestHeader()).totalTokens;
+      const next = Math.min(ceiling, residual + Math.floor(line / 2));
+      if (!Number.isSafeInteger(residual) || residual >= line || next <= line) return;
+      this.replayPressure.set(session, { ...modelRoute(target), maxTokens: target.maxTokens,
+        contextWindow: window, generation: contentGeneration, line, next });
+    } catch {
+      // The replacement already committed. Missing telemetry leaves host pressure intact.
+    }
+  }
+
+  async deferReplayPressure(agent, previous, signal) {
+    const { session } = agent;
+    try {
+      const prepared = this.sessionState.get(session.id)?.guardedRequest;
+      if (signal.aborted) return false;
+      if (previous.generation !== session.surface.contentGeneration ||
+          routePressureLimit(agent, this.config, previous, prepared) !== previous.line) {
+        this.replayPressure.delete(session);
+        return false;
+      }
+      const { appendOnlyReasoningGuard, statelessResponsesRoutes } = routeSettings(this.liveConfig);
+      if (appendOnlyReason(this, agent, appendOnlyReasoningGuard, undefined, undefined, statelessResponsesRoutes) !== "protected-replay") return false;
+      const seq = session.seq;
+      const used = this.ctx.tokenMeter.measure(session, session.requestHeader()).totalTokens;
+      if (!Number.isSafeInteger(used) || used < previous.line || used >= previous.next) return false;
+      // A provider can shrink the context window before the next request/context.
+      const info = await this.ctx.llm.resolveModelInfo(previous.provider, previous.model, signal);
+      return !signal.aborted && agent.session === session && session.seq === seq &&
+        this.sessionState.get(session.id)?.guardedRequest === prepared && this.replayPressure.get(session) === previous &&
+        session.surface.contentGeneration === previous.generation && info.context?.contextWindow === previous.contextWindow;
+    } catch {
+      return false;
+    }
+  }
+
   async compactIfNeeded(agent, trigger, signal) {
     if (this.standDown?.()) return null;
     const state = this.stateFor(agent);
@@ -4856,7 +4911,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (target) this.officialPressureRequests.add(owned.signal);
     this.pinLiveAgent(state, agent);
     try {
+      const previous = target && this.replayPressure.get(session);
+      if (previous && await this.deferReplayPressure(agent, previous, owned.signal)) return null;
       const result = await super.compactIfNeeded(agent, trigger, owned.signal);
+      if (result && target && generation !== session.surface.replaceGeneration) this.rememberReplayPressure(agent, target);
       state.reportedPressureConfigError = undefined;
       // Authorize only this exact pre-step after a successful host no-op.
       const check = state.stepCheck;
