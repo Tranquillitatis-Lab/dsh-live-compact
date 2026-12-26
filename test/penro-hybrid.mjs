@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
@@ -9,6 +10,7 @@ import { fidelityContract, POLICY_PRIORS } from "../penro-policy.js";
 import Engine, { isCheckpoint } from "../index.js";
 import { setup, persist, outerCall } from "./helpers/hybrid.mjs";
 import { sessionDir, shadowDirectory } from "../shadow.js";
+import { rawName } from "../raw.js";
 
 const block = (text) => ({ type: "text", text });
 async function ingress(x, callId, text, name = "bash", extra = {}) {
@@ -134,6 +136,58 @@ async function forkFixture(t, x, id, origin = "rewind", at = x.session.seq - 1) 
   };
   return child;
 }
+
+test("#203: retry verified raw recall after transient ancestor churn, never return an unstable read", {
+  skip: process.platform === "linux" && "Linux reads through a pinned directory descriptor",
+}, async t => {
+  const x = await setup(t);
+  if (x.engine.answeredRoute == null) return t.skip("requires V4 fork data");
+  x.begin();
+  x.round("ordinary", "verified result");
+  x.end();
+  x.capture();
+  const child = await forkFixture(t, x, "read-after-churn");
+  const read = () => child.context({ action: "read", target: "ordinary" });
+  const root = shadowDirectory();
+  const raw = join(sessionDir(root, x.session.id), rawName("ordinary"));
+  const outer = fs.realpathSync.native(x.root);
+  const { openSync, statSync } = fs;
+  let opens = 0, changed = outer, until = 2;
+  const open = t.mock.method(fs, "openSync", (path, ...args) => {
+    if (path === raw) opens++;
+    return openSync(path, ...args);
+  });
+  // Model an unrelated sibling creation during each of the first two reads.
+  // Alter only the timestamp, independently of filesystem clock resolution.
+  const stat = t.mock.method(fs, "statSync", (path, options) => {
+    const info = statSync(path, options);
+    if (path === changed && options?.bigint) info.ctimeNs += BigInt(Math.min(opens, until));
+    return info;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await read()).lines[0].text, "verified result");
+    assert.equal(opens, 3);
+    opens = 0;
+    until = Infinity;
+    await assert.rejects(read(), /Inherited archive unavailable/);
+    assert.equal(opens, 3, "persistent churn must stop");
+    opens = 0;
+    changed = fs.realpathSync.native(root);
+    await assert.rejects(read(), /Inherited archive unavailable/);
+    assert.equal(opens, 1, "never retry a change to the shadow root");
+    opens = 0;
+    changed = outer;
+    until = 2;
+    fs.writeFileSync(raw, "corrupt result");
+    await assert.rejects(read(), /Inherited archive unavailable/);
+    assert.equal(opens, 1, "a bad hash is not a timestamp-only conflict");
+  } finally {
+    open.mock.restore();
+    stat.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 test("V4: inherited archives require the exact seeded event and stop at the fork boundary", async (t) => {
   const x = await setup(t);

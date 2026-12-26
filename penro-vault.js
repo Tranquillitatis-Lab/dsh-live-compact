@@ -265,6 +265,7 @@ function lookup(session, target, resultSeq) {
     toolCallId: id,
     expectedDirIdentity,
     includeText: true,
+    eventText: original,
   });
   if (!raw.ok || raw.text !== original) denied();
   if (session[inheritedEvent] && original.includes(`[shadow:${ingress}]\n[Live Compact ingress preview:`)) denied();
