@@ -4526,16 +4526,18 @@ function rotateShadowLocked({
   }
   shadowUsage = null;
   let complete = true;
-  // Charge every file on every shared admission. Directory names also tell us
-  // where sidecars might need sweeping; owner liveness only matters for cleanup.
+  // Charge every file on every shared admission. Keep the early liveness
+  // probe on a recovered fence: another session may revive during discovery.
+  const sharedOverlap = rotationScope.guard?.owned === false;
   const pendingDirs = new Set();
-  const files = scanShadowEntries(root, null, { readdir, stat, onError() { complete = false; } }, pendingDirs);
+  const files = scanShadowEntries(root, sharedOverlap ? alive : null, {
+    readdir, stat, onError() { complete = false; },
+  }, pendingDirs);
   const protect = new Set([protectPath, ...protectPaths].filter(Boolean).map((path) => {
     try { return join(realDirectory(dirname(path)), basename(path)); } catch { return resolve(path); }
   }));
   const current = sanitizeSessionKey(sessionKey);
   const sessionPath = join(root, current);
-  const sharedOverlap = rotationScope.guard?.owned === false;
   const recoveredOwner = sharedOverlap && rotationScope.guard?.record?.id ? rotationScope.guard.record.id : "";
   // Only sweep standalone .pending markers under an exclusive lock; under a
   // non-exclusive shared/recovered lock, unlinking a marker by pathname can
