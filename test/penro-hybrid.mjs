@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import { createUserMessage, isAgentLoopRequest } from "@deepseek-ai/dsh-llm";
 import { fidelityContract, POLICY_PRIORS } from "../penro-policy.js";
 import Engine, { isCheckpoint } from "../index.js";
@@ -935,6 +937,81 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: reject backwards and overl
   await assert.rejects(fold([change(0, 5, "first"), change(5, 8, "overlap")]), /Protected or stale range/);
   assert.equal(x.session.seq, pendingSeq);
   outer.finish();
+});
+
+test("L3 follows the agent loop ESM instance when the profile installs its own LLM peer", async t => {
+  const root = fs.mkdtempSync(join(tmpdir(), "lc-request-brand-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const loop = join(root, "host", "agent-loop");
+  const peer = join(root, "host", "node_modules", "@deepseek-ai", "dsh-llm");
+  fs.mkdirSync(loop, { recursive: true });
+  fs.mkdirSync(peer, { recursive: true });
+  fs.writeFileSync(join(loop, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh-agent-loop", type: "module" }));
+  fs.writeFileSync(join(peer, "package.json"), JSON.stringify({
+    name: "@deepseek-ai/dsh-llm", type: "module", exports: { import: "./brand.js", require: "./wrong.cjs" },
+  }));
+  fs.writeFileSync(join(peer, "brand.js"), [
+    "const requests = new WeakSet();",
+    "export function markAgentLoopRequest(request) { requests.add(request); return request; }",
+    "export function isAgentLoopRequest(request) { return requests.has(request); }",
+  ].join("\n"));
+  fs.writeFileSync(join(peer, "wrong.cjs"), 'throw Error("the loop uses the import condition");');
+  fs.writeFileSync(join(loop, "main.js"), 'export * from "@deepseek-ai/dsh-llm";');
+  // A workspace link can see the LLM peer only from its physical parent.
+  const linked = join(root, "linked-loop");
+  fs.symlinkSync(loop, linked, process.platform === "win32" ? "junction" : "dir");
+  const manifestPath = join(linked, "package.json");
+  const host = await import(pathToFileURL(join(linked, "main.js")).href);
+  const profileDir = join(root, "profile");
+  const packages = {
+    resolution: { profileDir },
+    packageOf(name, from) {
+      if (name === "@deepseek-ai/dsh-agent-loop" && from === pathToFileURL(join(profileDir, "cordis.yml")).href)
+        return { manifestPath };
+    },
+  };
+  const x = await setup(t, {}, undefined, undefined, undefined, packages);
+  x.begin();
+  for (let i = 0; i < 3; i++) x.round("work" + i, "evidence record\n".repeat(600));
+  x.end();
+  x.begin("next phase");
+  const options = { ...x.agent.options, model: "deepseek-v4-pro", contextWindow: 3000,
+    sessionId: x.session.id, messages: Object.freeze([]) };
+  const skipped = overrides => {
+    const request = host.markAgentLoopRequest(Object.freeze({ ...options, ...overrides }));
+    assert.equal(x.llm.stream(request), request);
+    assert.equal(x.controller().grant, null);
+  };
+  skipped({ provider: "magpie-responses", model: "gpt-6.3", api: "magpie-responses" });
+  x.engine.liveConfig = { stageFold: false };
+  skipped();
+  x.engine.liveConfig = {};
+  const state = x.engine.stateFor(x.agent);
+  state.enabled = false;
+  skipped();
+  state.enabled = true;
+  state.frozen = true;
+  skipped();
+  state.frozen = false;
+  const request = host.markAgentLoopRequest(Object.freeze(options));
+  assert.equal(isAgentLoopRequest(request), false, "the two peer instances must actually differ");
+  const seq = x.session.seq;
+  const delivered = x.llm.stream(request);
+  assert.match(delivered.messages.at(-1)?.content[0].text ?? "", /<live_compact_notice>/);
+  assert.ok(host.isAgentLoopRequest(delivered), "the host must recognize the replacement too");
+  assert.equal(request.messages.length, 0);
+  assert.equal(x.session.seq, seq, "the notice itself is transient");
+  assert.equal(x.llm.stream({ ...request }).messages.length, 0, "no identity by shape");
+  assert.equal(x.notice(options).messages.length, 0, "the plugin peer cannot brand host requests");
+  const ids = [...x.controller().grant.spans.keys()];
+  const call = outerCall(x);
+  const { folded } = await x.context({ action: "fold", changes: [
+    { start_id: ids[0], end_id: ids.at(-1), text: "Finished checking the evidence." },
+  ] }, call.exec);
+  call.finish();
+  assert.equal(x.controller().state.stageFoldCount, 1);
+  const page = await x.context({ action: "read", target: folded[0], query: "evidence record", limit: 1 });
+  assert.ok(page.lines[0].text.includes("evidence record"));
 });
 
 for (const mode of ["hybrid", "pure"]) test(`${mode}: branded transient notice, protected ranges and multi-level fold`, async (t) => {

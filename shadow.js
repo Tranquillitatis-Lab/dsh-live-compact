@@ -9,7 +9,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { performance } from "node:perf_hooks";
 import { getEnvironmentData, isMainThread, setEnvironmentData, threadId, workerData } from "node:worker_threads";
 import {
@@ -40,6 +40,7 @@ const DRIVE_ROOT = /^[A-Za-z]:[\\/]/;
 const HYBRID_NAME = /^(?:ingress-[a-f0-9]{64}\.raw|fold-[a-f0-9-]{36}\.txt|(?:fold-[a-f0-9-]{36}|ingress-[a-f0-9]{64})\.json)$/;
 const PLUGIN_NAME = /^(?:(?:cut|official|shadow)-\d+-[0-9a-f]{8}|raw-[0-9a-f]{16}|\d+-[0-9a-f]{8}-[0-9a-f]{8}|\d+-[0-9a-f]{8,16})\.txt$/;
 let cachedSid = "";
+let windowsAclUseIcacls = false;
 const lockedDirs = new Map();
 const lockedFiles = new Map();
 // 锁表硬上界（P1-4）：两张表只是"该路径已完成 ACL 收紧"的记忆缓存，不是锁本身；
@@ -628,6 +629,7 @@ export function recoverTimedOutShadowWorker(root, owner) {
 
 export function resetShadowAccessState() {
   cachedSid = "";
+  windowsAclUseIcacls = false;
   lockedDirs.clear();
   lockedFiles.clear();
   // Test/restart helper only: callers must have no in-flight workers. Keep the
@@ -3346,6 +3348,122 @@ function verifyPosixShadowMode(mode, expected, kind) {
   }
 }
 
+export function isWindowsAmsiCrash(error) {
+  if (!error || typeof error !== "object") return false;
+  const status = Number(error.status);
+  if (status === -1073741819 || status === 3221225477 || status === 0xc0000005) return true;
+  const detail = [error.message, error.stderr, error.stdout]
+    .map((value) => (Buffer.isBuffer(value) ? value.toString("utf8") : typeof value === "string" ? value : ""))
+    .join("\n");
+  return /AmsiScanBuffer|AmsiUtils|hramsi|AccessViolationException/i.test(detail);
+}
+
+function decodeWindowsSddl(buffer) {
+  if (!Buffer.isBuffer(buffer)) return String(buffer ?? "");
+  if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
+    return buffer.subarray(2).toString("utf16le");
+  }
+  if (buffer.includes(0)) return buffer.toString("utf16le");
+  return buffer.toString("utf8");
+}
+
+function normalizeSddlSid(trustee) {
+  if (trustee === "SY") return "S-1-5-18";
+  if (trustee === "BA") return "S-1-5-32-544";
+  return trustee;
+}
+
+export function verifyWindowsSddlDacl(sddlText, userSid, kind) {
+  const plan = shadowAccessPlan("win32", userSid, kind);
+  const lines = String(sddlText ?? "")
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const daclLine = lines.find((line) => /(?:^|[^A-Za-z])D:/.test(line));
+  if (!daclLine) return { ok: false, reason: "missing DACL" };
+  const start = daclLine.indexOf("D:");
+  const afterD = daclLine.slice(start + 2);
+  const saclIdx = afterD.indexOf("S:");
+  const daclSection = (saclIdx >= 0 ? afterD.slice(0, saclIdx) : afterD).trim();
+  const firstParen = daclSection.indexOf("(");
+  if (firstParen < 0) return { ok: false, reason: "empty DACL" };
+  const daclFlags = daclSection.slice(0, firstParen);
+  if (!daclFlags.includes("P")) return { ok: false, reason: "unprotected DACL" };
+  const acesText = daclSection.slice(firstParen);
+  const expected = new Set(plan.allow);
+  let offset = 0;
+  const acePattern = /\(([^()]*)\)/y;
+  let count = 0;
+  while (offset < acesText.length) {
+    acePattern.lastIndex = offset;
+    const match = acePattern.exec(acesText);
+    if (!match) return { ok: false, reason: "malformed ACE" };
+    offset = acePattern.lastIndex;
+    count += 1;
+    const parts = match[1].split(";");
+    if (parts.length !== 6) return { ok: false, reason: "invalid ACE fields" };
+    const [type, flags, rights, objGuid, inheritObjGuid, rawTrustee] = parts;
+    const trustee = normalizeSddlSid(rawTrustee);
+    if (type !== "A") return { ok: false, reason: "non-allow ACE" };
+    if (objGuid || inheritObjGuid) return { ok: false, reason: "unexpected ACE GUID" };
+    if (!/^(?:FA|0x0*1f01ff)$/i.test(rights)) return { ok: false, reason: "unexpected rights" };
+    const flagTokens = flags.match(/.{2}/g) || [];
+    if (flagTokens.join("") !== flags) return { ok: false, reason: "invalid ACE flags" };
+    if (flagTokens.includes("ID")) return { ok: false, reason: "inherited ACE present" };
+    if (kind === "dir") {
+      if ([...flagTokens].sort().join("") !== "CIOI") return { ok: false, reason: "unexpected dir inheritance flags" };
+    } else if (flagTokens.length !== 0) {
+      return { ok: false, reason: "unexpected file inheritance flags" };
+    }
+    if (!expected.delete(trustee)) return { ok: false, reason: "unexpected trustee" };
+  }
+  if (expected.size !== 0 || count !== plan.allow.length) return { ok: false, reason: "missing ACE" };
+  return { ok: true };
+}
+
+function runWindowsIcaclsAcl({ canonical, kind, sid, env, execFile }) {
+  const icaclsPath = win32Tool("icacls.exe", env);
+  const plan = shadowAccessPlan("win32", sid, kind);
+  const grantSuffix = kind === "dir" ? ":(OI)(CI)F" : ":F";
+  const opts = { env, encoding: "utf8", stdio: "pipe", windowsHide: true, timeout: 15000, maxBuffer: 65536 };
+  const saveAndVerify = () => {
+    const verifyFile = join(tmpdir(), `dsh-shadow-acl-verify-${randomBytes(8).toString("hex")}.sddl`);
+    try {
+      execFile(icaclsPath, [canonical, "/save", verifyFile], opts);
+      const raw = readFileSync(verifyFile);
+      return verifyWindowsSddlDacl(decodeWindowsSddl(raw), sid, kind);
+    } finally {
+      try { unlinkSync(verifyFile); } catch {}
+    }
+  };
+  const grantArgs = [canonical, "/inheritance:r"];
+  for (const allowSid of plan.allow) grantArgs.push("/grant:r", `*${allowSid}${grantSuffix}`);
+  execFile(icaclsPath, grantArgs, opts);
+  let verdict = saveAndVerify();
+  if (!verdict.ok) {
+    // Legacy files or directories may retain unrelated explicit ACEs that /grant:r
+    // does not drop. Atomically replace the entire DACL via SDDL /restore, then re-verify.
+    const aceFlags = kind === "dir" ? "OICI" : "";
+    const sddl = "D:P" + plan.allow.map((allowSid) => `(A;${aceFlags};FA;;;${allowSid})`).join("");
+    const restoreFile = join(tmpdir(), `dsh-shadow-acl-restore-${randomBytes(8).toString("hex")}.sddl`);
+    try {
+      const payload = Buffer.concat([
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from(`${basename(canonical)}\r\n${sddl}\r\n`, "utf16le"),
+      ]);
+      writeFileSync(restoreFile, payload, { mode: 0o600, flag: "wx" });
+      execFile(icaclsPath, [dirname(canonical), "/restore", restoreFile], opts);
+    } finally {
+      try { unlinkSync(restoreFile); } catch {}
+    }
+    verdict = saveAndVerify();
+  }
+  if (!verdict.ok) {
+    throw new Error(`spine: shadow icacls DACL verification failed (${verdict.reason})`);
+  }
+}
+
 export function defaultShadowAccessRunner({
   path,
   kind,
@@ -3454,19 +3572,44 @@ export function defaultShadowAccessRunner({
       DSH_SHADOW_ACL_KIND: kind,
       DSH_SHADOW_ACL_SID: sid,
     });
-    let result;
-    try {
-      result = execFile(
-        powershellPath,
-        // Issue #67 reported a build that rejects -EncodedCommand after whoami.
-        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_ACL_SCRIPT],
-        { env: childEnv, encoding: "utf8", stdio: "pipe", windowsHide: true, timeout: 15000, maxBuffer: 65536 },
-      );
-    } catch (execError) {
-      execError.__shadowAclExecFailed = true;
-      throw execError;
+    const preferIcacls = windowsAclUseIcacls ||
+      String(env?.SPINE_WINDOWS_ACL_ENGINE ?? "").trim().toLowerCase() === "icacls";
+    if (preferIcacls) {
+      try {
+        runWindowsIcaclsAcl({ canonical: before.canonical, kind, sid, env, execFile });
+      } catch (execError) {
+        execError.__shadowAclExecFailed = true;
+        throw execError;
+      }
+    } else {
+      let result;
+      try {
+        result = execFile(
+          powershellPath,
+          // Issue #67 reported a build that rejects -EncodedCommand after whoami.
+          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_ACL_SCRIPT],
+          { env: childEnv, encoding: "utf8", stdio: "pipe", windowsHide: true, timeout: 15000, maxBuffer: 65536 },
+        );
+      } catch (execError) {
+        if (isWindowsAmsiCrash(execError)) {
+          // Issue #188: third-party AMSI providers (e.g. Huorong hramsi.dll) can crash
+          // Windows PowerShell 5.1 with AccessViolationException. Switch to native AMSI-free
+          // icacls.exe with full SDDL readback verification instead of tripping the fuse.
+          windowsAclUseIcacls = true;
+          try {
+            runWindowsIcaclsAcl({ canonical: before.canonical, kind, sid, env, execFile });
+            result = "DSH_SHADOW_ACL_OK";
+          } catch (fallbackError) {
+            fallbackError.__shadowAclExecFailed = true;
+            throw fallbackError;
+          }
+        } else {
+          execError.__shadowAclExecFailed = true;
+          throw execError;
+        }
+      }
+      if (String(result).trim() !== "DSH_SHADOW_ACL_OK") throw new Error("spine: shadow DACL verification not confirmed");
     }
-    if (String(result).trim() !== "DSH_SHADOW_ACL_OK") throw new Error("spine: shadow DACL verification not confirmed");
     const after = accessEntry(path, kind);
     if (!sameAccessEntry(before, after)) {
       const err = new Error("spine: shadow permission target identity changed");

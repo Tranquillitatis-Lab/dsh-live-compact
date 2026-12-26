@@ -119,6 +119,9 @@ function checkpoint(stats, event, previous, lastTool, estimate) {
   }
 }
 
+const HISTORY_PAGE = 1024;
+const yieldToHost = () => new Promise(resolve => setImmediate(resolve));
+
 async function summarize(session, end, meter) {
   const start = session.inheritedEventCount ?? 0;
   if (!Number.isSafeInteger(start) || start < 0 || start > end) throw Error("Invalid session boundary");
@@ -140,28 +143,34 @@ async function summarize(session, end, meter) {
     if (event.surfaceOp) lastTool = event.type === "tool/result" ? seq : undefined;
     previous = event;
   };
-  if (typeof session.readEvents === "function") {
-    for (let from = start; from < end; from += 1024) {
-      const to = Math.min(from + 1024, end);
-      const events = await session.readEvents(from, to);
-      if (events.length !== to - from) throw Error("Incomplete session page");
-      for (let i = 0; i < events.length; i++) consume(events[i], from + i);
-    }
-  } else if (start < end) {
-    // Older DSH versions expose only the synchronous snapshot.
-    const events = session.snapshotEvents();
-    for (let i = start; i < end; i++) consume(events[i], i);
+  // V4 readEvents can resolve from memory. Awaiting it alone does not
+  // let the host process a prompt or a timer between pages.
+  const paged = typeof session.readEvents === "function";
+  let snapshot;
+  for (let from = start; from < end; from += HISTORY_PAGE) {
+    if (end - start > HISTORY_PAGE) await yieldToHost();
+    const to = Math.min(from + HISTORY_PAGE, end);
+    if (!paged) snapshot ??= session.snapshotEvents();
+    const events = paged ? await session.readEvents(from, to) : snapshot.slice(from, to);
+    if (events.length !== to - from) throw Error("Incomplete session page");
+    for (let i = 0; i < events.length; i++) consume(events[i], from + i);
   }
   return stats;
 }
 
-export async function restoreStats(state, session, meter, logger) {
+export async function restoreStats(state, session, meter, logger, { dock = false } = {}) {
   const prefix = state.statsPrefix;
   if (!prefix || !Number.isSafeInteger(prefix.end) || prefix.end < 0) return false;
   if (prefix.session.deref() !== session || state.key !== session.id) return false;
   if (prefix.restored || prefix.end === 0) {
     syncCuts(state, session);
     return true;
+  }
+  // After a failed read serve live counts, without replaying the same broken
+  // prefix on every poll. An explicit status command can still retry.
+  if (dock && prefix.warned && !prefix.pending) {
+    syncCuts(state, session);
+    return false;
   }
   // Polls, actions and the slash command share one flight. Merge only after
   // every page succeeds; callbacks may have added live totals while we waited.
@@ -177,6 +186,7 @@ export async function restoreStats(state, session, meter, logger) {
     prefix.warned = true;
     return false;
   }).finally(() => { prefix.pending = null; });
+  if (dock && prefix.end - (session.inheritedEventCount ?? 0) > HISTORY_PAGE) return null;
   const restored = await prefix.pending;
   // A sibling may have committed while the history pages were loading.
   syncCuts(state, session);

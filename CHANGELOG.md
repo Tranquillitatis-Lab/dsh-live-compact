@@ -1,5 +1,15 @@
 # 版本变更
 
+## v1.3.2 (2026-12-26)
+
+- **Windows 火绒 AMSI 崩溃兜底（#188）**：Windows PowerShell 5.1 触发第三方 AMSI（如火绒 `hramsi.dll` `AmsiScanBuffer` / `AccessViolationException` / `0xC0000005`）崩溃时，不再永久熔断 `shadowAccessFused()`，自动切换至不经过 AMSI 的原生 `icacls.exe` 引擎并执行严格 SDDL 回读校验（同时支持设置 `SPINE_WINDOWS_ACL_ENGINE=icacls` 直接跳过 PowerShell）；常规权限或篡改失败仍保持 fail-closed 熔断。
+- **官方压缩备份回查与防编造护栏（#187）**：官方 `compaction/summary` 落盘 `official-*.txt` 备份后，自动在摘要末尾附加 `[shadow:official:<id>]` 指针与「禁止自行编造缺失码表/映射、应先回读归档或询问父代理」提示；`live_compact_context` 新增 `official:<id>` 只读回查（严格校验归属本会话的 `compaction/summary` 事件）并接入 `fold:index`，使非团队子代理在 `read_own_chat`/`recall` 受限时仍能精准恢复初始任务码表。
+- **L3 跨 `dsh-llm` 副本识别修复（#181，PR #182）**：当 Web Profile 独立安装 `dsh-llm` 副本时，从宿主 Agent Loop 的实际包入口解析 `isAgentLoopRequest`/`markAgentLoopRequest`（并兼容 Windows 8.3 短路径与工作区符号链接），解决 L3 静默跳过主请求问题；`/live-compact status` 新增 `l3SinceAttach` 诊断计数。
+- **缓存重写门禁与按操作语义纯读保护（#170，PR #173、PR #185）**：`priceOpening` 因残余尾部返回 `null` 时继续保留 `maxRewriteRatio` 上界保护，避免高重写低收益批次绕过门禁；入站归档按工具单次操作语义（`presentCall` / `presentationMeta.liveCompact.ingress` 与 `dsh-ops` 专用读取工具）识别直接和 PTC 纯读保护。
+- **设置页重构与 Web 输入栏面板升级（#171、#183，PR #172、PR #184、PR #186、PR #189）**：重构 28 项设置页并支持可视化选择接管预设和编辑无状态 Responses 路由（`statelessResponsesRoutes`）；已保存历史会话显示只读「待恢复 / 正在恢复统计」入口并按页异步恢复长历史统计；复用宿主菜单毛玻璃材质并移除冗余关闭按钮；将「禁用本会话动态压缩」移入高级设置，底部保留简洁的暂停按钮。
+
+感谢 @Carvyo、@OrientCOMPASS、@chenzemin、@ggfgfgf-on 的代码贡献，以及 @albertc3h8-droid、@LKyaha、@NateScarlet 的详尽复现与反馈。
+
 ## v1.3.1 (2026-12-26)
 
 - 识别无 HTTP 地址的订阅桥接和实际缓存读写信号。补充 Gemini 系列估价，有余量时默认推迟重写量超过净节省 8 倍的轮末批次（#162）。

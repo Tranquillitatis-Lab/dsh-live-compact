@@ -1,5 +1,6 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
+import { agentLoopMarkers } from "./adapter.js";
 import { hybridSettings } from "./settings.js";
 import { MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
@@ -63,7 +64,7 @@ function register(tools, engines, pairing) {
     name: "live_compact_context",
     host: "independent",
     description:
-      `Read exact archived lines from Live Compact shadow items (action='read', target='ingress:<id>'|'cut:<id>'|'fold:<id>'|'<toolCallId>', optional offset/limit/query), search completed context groups (action='find', queries=[...]), or fold completed multi-stage history ranges (action='fold' or 'replace', changes=[{start_id, end_id?, text}], 1–${MAX_FOLD_CHANGES} changes) ONLY when a <live_compact_notice> is present. Call alone. Use text:null to archive and delete a span. To merge non-adjacent summaries, delete the earlier summary and supply reconciled text for the later span in the same call. Only a single experimental append-only factual correction may proceed without a notice.`,
+      `Read exact archived lines from Live Compact shadow items (action='read', target='ingress:<id>'|'cut:<id>'|'fold:<id>'|'official:<id>'|'<toolCallId>', optional offset/limit/query), search completed context groups (action='find', queries=[...]), or fold completed multi-stage history ranges (action='fold' or 'replace', changes=[{start_id, end_id?, text}], 1–${MAX_FOLD_CHANGES} changes) ONLY when a <live_compact_notice> is present. Call alone. Use text:null to archive and delete a span. To merge non-adjacent summaries, delete the earlier summary and supply reconciled text for the later span in the same call. Only a single experimental append-only factual correction may proceed without a notice.`,
     parameters,
     isConcurrencySafe: () => false,
     output: { schema: { type: "string" }, render: (_args, text) => [{ type: "text", text }] },
@@ -142,19 +143,20 @@ function sessionController(engine, agent, pairing) {
 // Cordis waterfall next() takes *no* arguments. Changing the request inside a
 // listener cannot change the final closure. Intercept the one instance dispatch
 // immediately before the waterfall, preserving the host's prepared registration.
-function wrap(llm, engines, pairing) {
+function wrap(llm, engines, pairing, markers) {
   const key = typeof llm.streamWithRegistration === "function" ? "streamWithRegistration" : "stream";
   const descriptor = Object.getOwnPropertyDescriptor(llm, key);
   const dispatch = llm[key];
   function wrapped(options, ...rest) {
     let request = options;
-    if (options?.sessionId && Array.isArray(options.messages) && pairing.isAgentLoopRequest?.(options)) {
+    if (options?.sessionId && Array.isArray(options.messages) && markers.isAgentLoopRequest?.(options)) {
       for (const engine of engines) {
         const state = engine.sessionState.get(options.sessionId);
         const agent = pairing.liveAgent(state);
         if (!agent || !owns(engine, agent)) continue;
         try {
           const controller = sessionController(engine, agent, pairing);
+          controller.l3SinceAttach.requests++;
           if (paused(state) || engine.appendOnlyGuard(agent, options) || !hybridSettings(engine.liveConfig).stageFold) {
             controller.invalidateGrant();
             controller.configure(agent, options);
@@ -167,7 +169,8 @@ function wrap(llm, engines, pairing) {
               source: { kind: "live-compact-notice" },
             });
             const messages = Object.freeze([...options.messages, notice]);
-            request = Object.freeze(pairing.markAgentLoopRequest({ ...options, messages }));
+            request = Object.freeze(markers.markAgentLoopRequest({ ...options, messages }));
+            controller.l3SinceAttach.notices++;
           }
         } catch (error) {
           engine.ctx.logger?.warn?.("Live Compact notice unavailable: " + error.message);
@@ -235,7 +238,10 @@ export function installHybrid(engine, pairing) {
   let unwrap;
   try {
     const llm = engine.hostService("llm");
-    if (typeof llm?.stream === "function") unwrap = join(streams, llm, engine, (l, set) => wrap(l, set, pairing));
+    if (typeof llm?.stream === "function") unwrap = join(streams, llm, engine, (service, set) => {
+      const markers = agentLoopMarkers(engine.hostService("pluginPackages"), pairing, engine.ctx.logger);
+      return wrap(service, set, pairing, markers);
+    });
   } catch (error) {
     remove();
     throw error;
@@ -254,18 +260,42 @@ const hint = "status | preset latest|paper-v1|experimental|inherit | freeze | un
 function controlsFor(engines, pairing) {
   function run(sessionId, request, invokingAgent) {
     if (!sessionId) return null;
+    let resident = false;
     for (const engine of engines) {
-      const agent = invokingAgent ?? pairing.liveAgent(engine.sessionState.get(sessionId))
-        ?? engine.hostService("agents")?.get?.(sessionId);
-      if (agent?.session?.id !== sessionId || !owns(engine, agent)) continue;
+      const registry = invokingAgent ? null : engine.hostService("agents");
+      // A weak reference can outlive the agent that owned this ID.
+      const agent = invokingAgent ?? (typeof registry?.get === "function"
+        ? registry.get(sessionId) : pairing.liveAgent(engine.sessionState.get(sessionId)));
+      if (!agent) continue;
+      resident = true;
+      if (agent.session?.id !== sessionId || !owns(engine, agent)) continue;
       const controller = sessionController(engine, agent, pairing);
       if (request) changeControls(controller.state, agent, request.action, request.preset);
       return controlStatus(engine, agent, controller, { dock: !invokingAgent });
     }
-    return null;
+    return resident ? null : undefined;
   }
   return {
-    getStatus: id => run(id),
+    async getStatus(id) {
+      const live = run(id);
+      if (live !== undefined) return live;
+      // DSH can show a stored conversation without mounting its Agent. Do not
+      // resume it, open an event reader or derive an archive path from a web ID.
+      for (const engine of engines) {
+        if (engine.disposed || engine.standDown() || !hybridSettings(engine.liveConfig).showStatusPill) continue;
+        const storage = engine.hostService("sessionPersistence");
+        if (typeof storage?.stat !== "function") continue;
+        const stored = await storage.stat(id);
+        const current = run(id);
+        if (current !== undefined) return current;
+        const header = stored?.header;
+        if (!engines.has(engine) || engine.disposed || engine.standDown() ||
+            !hybridSettings(engine.liveConfig).showStatusPill || header?.id !== id || header.cwd === undefined ||
+            header.origin === "subagent" || stored.formatStatus === "migration-required") return null;
+        return { sessionId: id, cold: true };
+      }
+      return null;
+    },
     action: body => run(body.sessionId, body),
     async handler({ agent, rawInput }) {
       const [action, preset, extra] = (String(rawInput ?? "").trim() || "status").split(/\s+/);

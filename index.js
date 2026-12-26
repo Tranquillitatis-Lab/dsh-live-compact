@@ -2077,6 +2077,50 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     return { following, ...projectedDrain(total, chunk, saved, following) };
   };
 
+  // When priceOpening cannot produce an exact non-overlapping plan (e.g.,
+  // overlapping packed windows or residual tail >= chunkMin), bound any
+  // additional savings from remaining non-kept cuttable items after endIndex
+  // so maxRewriteRatio is never silently bypassed while avoiding false vetoes.
+  const priceRewriteBound = (opening, windows) => {
+    if (!draining) return { following: [], residualBound: 0 };
+    const { endIndex } = opening;
+    const covered = new Set();
+    const following = [];
+    let last = endIndex;
+    let overlap = false;
+    for (let i = windows.length - 1; i >= 0; i--) {
+      const next = windows[i];
+      if (next.endIndex <= endIndex) continue;
+      if (next.startIndex <= last) { overlap = true; break; }
+      const gain = quotedGain(next);
+      if (!(gain > 0)) { overlap = true; break; }
+      last = next.endIndex;
+      following.push({ kind: "cut", saved: gain });
+      for (let j = next.startIndex; j <= next.endIndex; j++) covered.add(j);
+    }
+    if (overlap) {
+      covered.clear();
+      following.length = 0;
+    }
+    const kept = new Set();
+    for (const round of rounds) {
+      const rs = visible[round.start]?.index;
+      const re = visible[round.end]?.index;
+      if (!Number.isInteger(rs) || !Number.isInteger(re)) continue;
+      for (let j = rs; j <= re; j++) kept.add(j);
+    }
+    let residualBound = 0;
+    for (let j = endIndex + 1; j < priced.length; j++) {
+      if (kept.has(j) || covered.has(j)) continue;
+      const item = items[j];
+      if (item && (item.type === "user" || item.type === "system")) continue;
+      if (isCheckpoint(session, nodes[j])) continue;
+      residualBound += priced[j]?.tokens || 0;
+    }
+    if (residualBound > 0) following.push({ kind: "cut", saved: residualBound });
+    return { following, residualBound };
+  };
+
   const pickOrdinary = () => {
     if (forceLongRead) {
       for (const candidate of candidates) {
@@ -2119,6 +2163,20 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
           useLong = true;
         }
         context.turnEnd.following = (useLong ? read : ordinary)?.following;
+        const priced = useLong ? read : ordinary;
+        if (!priced && context.turnEnd.maxRewriteRatio > 0) {
+          const fallback = priceRewriteBound(
+            useLong
+              ? { chunk: longChunk, startIndex: nodes.indexOf(longChunk.start), endIndex: longEnd }
+              : ordinaryEntry,
+            useLong ? [] : planned,
+          );
+          context.turnEnd.fallbackFollowing = fallback.following;
+          context.turnEnd.residualBound = fallback.residualBound;
+        } else {
+          context.turnEnd.fallbackFollowing = undefined;
+          context.turnEnd.residualBound = 0;
+        }
       }
       return attachChunkShadow(useLong ? longChunk : ordinaryEntry.chunk);
     }
@@ -3787,7 +3845,13 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             }
             let historicalRetryable = false;
             const turnEnd = !pass && (effectiveTurnEndMinGain || maxRewriteRatio)
-              ? { minGain: effectiveTurnEndMinGain, maxRewriteRatio, id: CompactionId(randomUUID()) } : null;
+              ? {
+                  minGain: effectiveTurnEndMinGain,
+                  maxRewriteRatio,
+                  keepRoundTokens: settings.keepRoundTokens,
+                  id: CompactionId(randomUUID()),
+                }
+              : null;
             const diagnostics = {};
             const chunk = selectNewestChunk(agent.session, measured, state.key, {
               midTurn,
@@ -4272,17 +4336,29 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const compactionId = options.turnEnd?.id ?? CompactionId(randomUUID());
     const source = spineCheckpointSource(compactionId, card.rawPaths || [], card.shadowFile);
     const localPointers = source.backupName ? checkpointPointers(compactionId, messages) : null;
-    if (options.turnEnd?.following) {
+    const usingFallbackFollowing = !options.turnEnd?.following && options.turnEnd?.maxRewriteRatio > 0 &&
+      Array.isArray(options.turnEnd?.fallbackFollowing);
+    const rawFollowing = options.turnEnd?.following ?? (usingFallbackFollowing ? options.turnEnd.fallbackFollowing : null);
+    if (rawFollowing) {
       const blocks = [{ type: "text", text: card.text }];
       if (localPointers) blocks.push(localPointers);
       const framed = this.ctx.tokenMeter.estimateMessage?.(makeSpineCheckpoint(blocks, source));
       const saved = chunk.tokens - framed;
-      const batch = projectedDrain(options.totalTokens, chunk, saved, options.turnEnd.following);
+      const stopAfterOpening = usingFallbackFollowing && (!options.drain ||
+        (Number.isSafeInteger(options.turnEnd.keepRoundTokens) && options.totalTokens - saved <= options.turnEnd.keepRoundTokens));
+      const following = stopAfterOpening ? [] : rawFollowing;
+      const batch = projectedDrain(options.totalTokens, chunk, saved, following);
       if (Number.isSafeInteger(framed) && framed > 0 && saved > 0 && lowGainBatch(batch, options.turnEnd)) {
         state.approvedCard = null;
         this.recordDecision(state, {
           phase: "cut-skip", trigger: "turn-end", reason: "turn-end-low-gain",
-          totalTokens: options.totalTokens, tokens: chunk.tokens, ...batch, drain: options.drain,
+          totalTokens: options.totalTokens, tokens: chunk.tokens, ...batch,
+          ...(usingFallbackFollowing ? {
+            plannedCuts: null,
+            rewriteBound: true,
+            residualBound: stopAfterOpening ? 0 : (options.turnEnd.residualBound || 0),
+          } : {}),
+          drain: options.drain,
         });
         return CUT_SKIPPED;
       }
@@ -6604,6 +6680,24 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       if (officialSaved && existsSync(officialShadowFile)) {
         state.lastCardPath = officialShadowFile;
         officialCompleted = true;
+        const match = /^official-(\d+-[a-f0-9]{8})\.txt$/.exec(basename(officialShadowFile));
+        if (match && officialResult && Array.isArray(officialResult.summary) && officialResult.summary.length) {
+          const officialTarget = `official:${match[1]}`;
+          const alreadyTagged = officialResult.summary.some((block) => {
+            const text = typeof block === "string" ? block : typeof block?.text === "string" ? block.text : "";
+            return text.includes(`[shadow:${officialTarget}]`);
+          });
+          if (!alreadyTagged) {
+            const pointerText = [
+              `[shadow:${officialTarget}]`,
+              `[Live Compact official backup: verbatim pre-compaction context (including initial task definitions, codebooks, schemas, and constraints) is archived as ${officialTarget}. Call live_compact_context {"action":"read","target":"${officialTarget}","query":"..."} to recover exact original details. Never invent or redefine missing codebooks, schemas, or mappings—read the archive or ask the user/parent agent.]`,
+            ].join("\n");
+            officialResult = {
+              ...officialResult,
+              summary: [...officialResult.summary, { type: "text", text: pointerText }],
+            };
+          }
+        }
       }
       return officialResult;
     } finally {

@@ -4,9 +4,23 @@
   <img src="docs/penro-v120-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.0 Capability Matrix" width="100%">
 </p>
 
-Live Compact 是 DSH 的上下文压缩插件。它先备份原文，再在本地归档过长的工具结果、缩短旧输出，保留切点之前的缓存前缀。备份失败时保留原文。只有在阶段折叠更划算或上下文窗口紧张时，插件才提示模型整理摘要。
+**Live Compact（边做边压）** 是面向 DSH（DeepSeek Harness）的四层上下文工程引擎，完整融合 **Penro Loop v1.2.0（[`arXiv:2612.27532`](https://arxiv.org/abs/2612.27532)）缓存经济学决策** 与 **无损 Shadow 归档体系**（所有压缩前强制落盘备份，备份或校验失败即原样保留原文）：
+
+- **L1 入站无损归档**：基于在线复用周期 τ 与回读概率 q 将超长工具输出实时替换为结构化预览卡片（支持 `@@json-layout`、`12K` 纯读 PTC 保护与 Windows/POSIX 语法级重读识别），随时通过 `live_compact_context` 按 ID 精准回读原文；
+- **L2 确定性本地小切**：零模型调用，在完整工具步骤间于安全切点折叠陈旧工具结果，严格保留切点前的 KV 缓存前缀；
+- **L3 经济驱动阶段折叠**：支持 `latest / paper-v1 / experimental` 三档预设，仅在预期缓存节省覆盖重写成本时由模型在安全切点折叠阶段，支持 `text: null` 可逆区间删除、跨段摘要合并及区间简写（`A..B`）；
+- **L4 物理窗口刹车与会话级实时控制**：近窗硬限与追加保护压力提前归档防爆窗，内置 Web 底部双语实时遥测胶囊与会话级 **Freeze 暂停 / 禁用开关**（`/live-compact disable|enable|freeze|unfreeze`）。
 
 > 使用官方 **OpenAI Codex CLI / Desktop**、**Pi** 或 **Antigravity (`agy`)**？推荐同源插件：[codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact) · [pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact) · [agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact)
+
+## v1.3.2 更新摘要（2026-12-26）
+
+本次 `v1.3.2` 整合全部 7 项社区 PR（`#172`、`#173`、`#182`、`#184`、`#185`、`#186`、`#189`）并修复 2 项关键生产缺陷（`#188`、`#187`，完整列表见 [CHANGELOG.md](CHANGELOG.md)）：
+
+- **Windows 火绒 AMSI 崩溃免熔断（`#188`）**：检测到 Windows PowerShell 5.1 触发 AMSI `AccessViolationException`（如 `hramsi.dll` `AmsiScanBuffer`）时，自动切换至原生免 AMSI 的 `icacls.exe` + 严格 SDDL 回读校验，彻底消除长驻进程永久 `ESHADOWACCESS` 熔断（也可设置 `SPINE_WINDOWS_ACL_ENGINE=icacls` 直接使用）。
+- **官方压缩备份可回读与防编造（`#187`）**：官方 `compaction/summary` 备份 `official-*.txt` 自动挂载 `[shadow:official:<id>]` 指针并开放 `live_compact_context` `official:<id>` 回读与 `fold:index` 索引，非团队子代理也可无损找回初始任务码表与约束定义。
+- **L3 宿主 LLM 识别与缓存门禁加固（`#181/#182`、`#185`、`#170/#173`）**：修复 Profile 独立 `dsh-llm` 副本导致 L3 静默跳过的问题并新增 `l3SinceAttach` 诊断计数；修复 `priceOpening` 返回 `null` 时绕过 `maxRewriteRatio` 门禁的问题；入站归档按操作语义兼容 `dsh-ops` 直接与 PTC 纯读。
+- **设置页重构与 Web 面板体验升级（`#171/#189`、`#183/#184`、`#172`、`#186`）**：全新 4 分组设置页支持接管预设与无状态 Responses 路由可视化配置；历史冷会话显示只读「待恢复」并异步恢复统计；复用宿主菜单材质、精简按钮并将禁用开关归入高级设置。
 
 ## v1.3.0 · 双模型前后端 52 题 & 论文对齐实测（arXiv:2612.27532）
 
@@ -21,15 +35,15 @@ Live Compact 是 DSH 的上下文压缩插件。它先备份原文，再在本�
 
 **方式一：DSH 应用内直接添加（桌面端 / Web 网页端推荐）**
 
-左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.3.1` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；检测到 `penro-loop`、`billion-context`、`dsh-lcm` 或 `dsh-compaction-weave` 正在加载或运行时，Live Compact 自动让位）。
+左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.3.2` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；检测到 `penro-loop`、`billion-context`、`dsh-lcm` 或 `dsh-compaction-weave` 正在加载或运行时，Live Compact 自动让位）。
 
 **方式二：命令行安装**
 
 `headless` 和 `web` 是独立的 profile，按需运行对应命令。两端都用就各装一次。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.3.1
-dsh plugin --profile web add dsh-live-compact@1.3.1
+dsh plugin --profile headless add dsh-live-compact@1.3.2
+dsh plugin --profile web add dsh-live-compact@1.3.2
 ```
 
 支持 DSH `>=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <=0.4.0`。
@@ -41,15 +55,15 @@ dsh plugin --profile web add dsh-live-compact@1.3.1
 **全局 CLI（可选）** 可查看版本、用 `stats` 和 `stats --review` 检查小切、用 `economics` 分析用量，或用 `repair-v4` 修复旧会话。
 
 ```sh
-npm install -g dsh-live-compact@1.3.1
+npm install -g dsh-live-compact@1.3.2
 dsh-live-compact --version
 ```
 
 [小切开关建议](#localcut) · [修复 #104 旧会话](#修复-104-旧会话) · [按需安装 1.1.15](#按需安装-1115) · [版本变更](CHANGELOG.md)
 
-> **姐妹项目**：如果你在使用 **Pi（`@earendil-works/pi-coding-agent`）**，请前往 [MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact)（`v0.3.0`）。两者共享同一套“本地就地小切、不调模型、保前缀缓存、切前备份”路线，详见下方 [姐妹项目](#姐妹项目)。
+> **姐妹项目**：同时也在用其他 Agent 宿主？可前往同源家族插件：[MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact)（`v0.3.3`）、[MerkyorLynn/codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact)（`v0.2.2`）、[MerkyorLynn/agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact)（`v0.2.2`），共享同一套缓存经济学与无损归档架构。
 
-## v1.3.0 · Penro Loop v1.2.0 Tier 1 与会话控制
+## v1.3.2 · Penro Loop v1.2.0 Tier 1 与会话控制
 
 本版对齐 [Penro Loop v1.2.0](https://github.com/muzhi-xie/penro-loop) 的完整 Tier 1 功能。策略背景见 [arXiv:2612.27532](https://arxiv.org/abs/2612.27532)。成本倍率 λ 越高，折叠前要求的预期收益越高。
 
@@ -67,13 +81,17 @@ dsh-live-compact --version
 
 点击 DSH Web 输入栏的叠层图标打开 **会话压缩**。栏中的两个数是当前用量和峰值；面板中的进度条按当前用量与上下文窗口计算。**缓存读取 / 统计输入** 展示命中率的分子和分母，只计算上报缓存读取量的请求。统计输入包含普通输入、缓存读取和缓存写入。
 
+Web 中尚未激活的历史会话可显示「待恢复」及宿主提供的上下文用量。面板只查询会话头，不启动 Agent。发送消息后会自动切换到当前会话的统计和设置。
+
+长历史按每页最多 1024 个事件分批恢复。面板先显示「正在恢复统计」，恢复结束后再展示累计值；读取失败则显示本次接管以来的计数，可使用 `/live-compact status` 重试。
+
 **本会话累计** 按当前会话保存的事件统计。重启、重新加载或回收会话状态后，第一次查看时从本会话历史恢复次数、预计节省量、历史输入峰值和缓存读数，后续只累加新操作。同一会话由多个引擎处理时，Web 面板和命令都按实际提交的小切计数，每次只计一次。分叉会话不重复统计从父会话继承的事件。历史不可读时暂时显示「本次接管以来」。
 
 彩条按操作次数分段，表格分别列出 L1 入站归档、L2 本地小切、L3 阶段折叠的次数和预计节省的 token。原生压缩只计次数。`0` 表示已统计且为零，`—` 表示没有对应读数。历史节省量根据归档回执、替换前的 token 计量和当前计量器重估。
 
 面板显示当前生效的**压缩策略**和来源。默认的「自动调节」根据剩余空间、压缩成本和回读情况决定何时折叠。「跟随设置」表示使用插件当前的默认策略；「仅本会话」表示已指定会话策略。展开「高级设置」可查看复用间隔、预计回读概率，也可为对照实验选择论文基准或实验功能。点「恢复跟随设置」会清除本会话的指定策略，保留暂停状态。
 
-点面板底部的「暂停压缩」后，需要再点「确认暂停」才会生效；按 Esc 或点「取消」可放弃。恢复压缩只需点一次。面板仅在宿主支持 `conversation.composer.dock` 时显示，状态和操作接口都要求会话所有者身份。
+点面板右下方的「暂停压缩」后，需要再点「确认暂停」才会生效；按 Esc 或点「取消」可放弃。恢复压缩只需点一次。面板仅在宿主支持 `conversation.composer.dock` 时显示，状态和操作接口都要求会话所有者身份。
 
 <details>
 <summary>查看输入栏和暂停确认示例（深色 / 浅色，使用模拟数据）</summary>
@@ -85,8 +103,8 @@ dsh-live-compact --version
 | 会话命令 | 作用 |
 | --- | --- |
 | `/live-compact status` | 分行查看启用状态、策略、冻结状态和计数。 |
-| `/live-compact disable` | 等同于面板中的「禁用本会话」。停用入站归档、轮中和轮末小切、折叠提示及提交。仍可用 `read` 和 `find` 回查，宿主原生压缩保持可用。 |
-| `/live-compact enable` | 启用本会话。原有冻结状态和策略保持不变，已冻结时另用 `/live-compact unfreeze` 恢复。 |
+| `/live-compact disable` | 等同于面板中的「高级设置 → 禁用本会话动态压缩」。停用入站归档、轮中和轮末小切、折叠提示及提交。仍可用 `read` 和 `find` 回查，宿主原生压缩保持可用。 |
+| `/live-compact enable` | 禁用后可在面板直接点击「启用本会话」。原有冻结状态和策略保持不变，已冻结时另用 `/live-compact unfreeze` 恢复。 |
 | `/live-compact preset latest` | 切换当前会话的预设。也可将 `latest` 换成 `paper-v1` 或 `experimental`。 |
 | `/live-compact preset inherit` | 清除当前会话的策略覆盖，重新跟随插件设置。 |
 | `/live-compact freeze` | 等同于面板中的 **暂停压缩**。保留已有卡片和摘要，暂停新的入站归档、本地小切、折叠提示和提交。仍可回查原文，宿主原生压缩保持可用。 |
@@ -94,7 +112,7 @@ dsh-live-compact --version
 
 命令需要宿主提供命令服务。面板与命令共用一份会话状态。启用状态、冻结和预设覆盖保存在该会话的 Shadow 目录，重新加载后继续生效。预设按会话覆盖、插件设置 `penroPreset`、`SPINE_PENRO_PRESET`、`PENRO_PRESET`、默认值 `latest` 的顺序解析。设置页的 `activeWorkHysteresis` 接受正数，默认 2。
 
-在 DSH 0.4 打开「插件 → 我的 → dsh-live-compact → 设置」。插件详情页 `plugins.bundle.config` 与组件入口 `plugins.row.config` 共用同一份草稿（#147）。高级设置按入站归档与阶段折叠、小切限制与冷却、大压缩与重试分组。`penroPreset` 和 `activeWorkHysteresis` 都在第一组。
+在 DSH 0.4 打开「插件 → 我的 → dsh-live-compact → 设置」。插件详情页（`plugins.bundle.config`）与组件入口（`plugins.row.config`）共用一份草稿（#147）。在「归档与折叠」调整 `penroPreset` 和 `activeWorkHysteresis`，也可直接搜索参数名。[设置页说明与截图](#插件设置)
 
 ### 删除和合并不相邻的摘要
 
@@ -136,6 +154,10 @@ PTC 按同一次执行中的子调用 ID 合并开始和结束记录。没有内
 
 ### 路由和决策日志
 
+L3 只在实际提交折叠后计数，出现提示不会增加面板次数。`/live-compact status` 的 `l3SinceAttach` 只统计本次接管以来识别出的主请求（`requests`）、策略评估（`evaluations`）、附加提示（`notices`）、折叠或替换调用（`submissions`）和已提交的折叠条目（`commits`）。一个请求可提交多个条目。重新加载、重启或回收会话状态会清零这些诊断数，不会清除已有的会话累计 `folds`。
+
+如果连续多个正常步骤后 `requests` 仍为 0，请检查请求识别和宿主绑定。Node Profile 中插件和 Agent Loop 可能各有一份 `dsh-llm`；插件按 Agent Loop 的实际导入来源校验并重新标记请求。`notices` 增加而 `submissions` 为 0 则表示插件附加过提示，但还没有收到折叠提交。
+
 `SPINE_ENGINE_MODE` 是 `SPINE_ENGINE` 的兼容别名（#143）。配置项 `engineMode` 优先，其次是 `SPINE_ENGINE`，最后才读取别名。
 
 同一进程的多个引擎按会话、阶段和已完成步骤去重（#144、#145）。轮中和轮末独立判断。正在执行或已提交的同一步不会重复写 `phase=engine`，未提交的失败仍可重试。排查时在 `spine-decisions.jsonl` 中查看 `cut-skip` 的 `reason`。例如，`seq-advanced` 表示会话已推进，`step-boundary` 表示切段触及受保护的步骤，`shadow-fused` 表示备份权限保护已触发。首次熔断会尝试写入一条 `shadow-fuse`，只记录失败阶段和错误码。日志目录不可写时无法落盘，插件仍保留原文。
@@ -144,7 +166,7 @@ Penro Loop 原作者为 Xiangjin Xie（向近）。改编部分按 Apache-2.0 �
 
 ## 1.2.4 · 代理缓存、推理保护和超长会话
 
-在插件设置页可预览三层融合、纯 Penro Loop、仅入站归档或自定义组合。开关选择“默认”会清除覆盖并继续继承配置。用 `npx dsh-live-compact stats --review` 核对各会话的实际节省。
+在插件设置页可预览三层融合、纯 Penro Loop、仅入站归档或自定义组合。开关选择「继承」会清除覆盖。用 `npx dsh-live-compact stats --review` 核对各会话的实际节省。
 
 - **本机代理**。使用 Magpie、LiteLLM 或 One API 转发云端请求时，可选 `engineMode: cloud`。默认 `auto` 会根据地址判断，在本地地址观察到正数的 `cacheReadTokens` 或 `cacheWriteTokens` 后启用缓存保护。计数是启发式信号，不能证明实际计费。纯本地推理可指定 `local`。三种设置都保留原有窗口安全检查。
 - **推理前缀**。`appendOnlyReasoningGuard` 默认 `auto`。GPT-6.2 及后续版本、o3 和 o4 使用 Responses 适配器时，或活跃历史含加密 reasoning、签名 thinking 或 redacted_thinking 时，暂停本地小切和阶段折叠。仍可入站归档、用 `live_compact_context` 的 `read` 和 `find` 取回原文，并由宿主执行边界压缩。每次请求重新判断，切回普通路由且不再回放受保护内容后恢复。可用 `on` 强制保护，或用 `off` 关闭保护。
@@ -153,6 +175,10 @@ Penro Loop 原作者为 Xiangjin Xie（向近）。改编部分按 Apache-2.0 �
 - **升级 DSH**。在已验证的 0.2 和 0.3 版本中，`compactionRetries` 控制压缩后仍超阈值的额外尝试次数，`maxOverflowRetries` 控制模型请求超窗后的恢复次数。0.4.0-alpha.1 只保留后者，默认 1。升级时显式保存的旧键会映射到新键，两者同时存在时以新键为准。
 
 ### 试验：明确支持无状态完整重放的 Responses 路由
+
+在「常用」中展开「追加式推理保护」下方的「无状态 Responses 路由」，也可以搜索 `statelessResponsesRoutes`。这个高级选项默认收起，列表为空。点「添加路由」，每行填写一组服务商 ID 和模型 ID。两个 ID 都区分大小写，不能使用通配符或重复添加同一组。只有保护模式为「自动」时才检查列表。
+
+移除所有继承的路由并保存，可用空列表覆盖上层配置。点「恢复继承」再保存即可重新使用上层配置。[查看路由编辑示例](docs/live-compact-routes.png)
 
 默认仍保护 GPT-6.2+、o3、o4 等 Responses 路由。如果适配器及上游**每次都接受完整重建的消息历史**，并且不依赖之前的响应、会话状态或推理回放，可以在插件配置中逐条声明。仅凭模型名、`store: false`、服务重启或 DSH 新建请求序列，无法确认这项能力。
 
@@ -248,7 +274,7 @@ V4 分叉回读：`read` 仍用原来的目标，不接受父会话路径或编�
 
 ### 选择压缩模式
 
-在 DSH 桌面设置的「常用」中修改「启用本地确定性小切」，或在 `compaction-spine` 的 `config` 中选择模式。
+在 DSH 插件设置的「常用」中调整「本地小切」，或在 `compaction-spine` 的 `config` 中选择模式。
 
 | 模式 | `localCut` | `ingressOffload` | `stageFold` |
 | --- | --- | --- | --- |
@@ -313,6 +339,9 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 | **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.3.0` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 0.1.8 历史实测，整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 
 > DSH 每组含四模型的 80 场前端构建和 24 场后端排障。Pi 使用三模型 WebUniverse 固定 20 题，每组连续运行并持久化会话。任务集和会话方式不同，绝对通过率不宜跨宿主比较。
+
+<details>
+<summary>历史版本测评归档（v1.1.12 – v1.1.23，含分版本汇总图与原始数据）</summary>
 
 ## 1.1.23 历史测评 · 稳定性与 DSH 0.3 兼容修复
 
@@ -422,6 +451,8 @@ STEP-5 较 1.1.22 多用 2,209.3 秒，其中首个计时流块到助手消息�
 ![OpenCode Aider / Web-Bench 对照](docs/benchmarks-opencode-2026-11-09.png)
 
 ![1.1.12 GLM-5.3 Flash：DSH 原版、DSH Billion 与 Live Compact 三方对照](docs/benchmark-dsh-three-way-glm53-1.1.12-2026-11-17.png)
+
+</details>
 
 
 ## 云端和本地怎么用
@@ -547,11 +578,30 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 
 离线门禁用 `npm run test:gate`。其中 Windows 权限测试用注入的文件系统和命令验证失败分支。真实权限另用两个 Windows 普通账户验证，分别检查写入、可读的对照文件和备份的读取结果。评分器的离线测试用 `npm run test:live-gate`。
 
+## 插件设置
+
+打开「插件 → 我的 → dsh-live-compact → 设置」。也可从组件 `compaction-spine` 进入。顶部预览入站归档、本地小切和阶段折叠的配置。展开「策略详情」可查看推理保护的策略和审查命令。会话覆盖或推理保护可能影响实际执行。
+
+| 想做什么 | 在哪里改 |
+| --- | --- |
+| 选择本地或云端策略、显示压缩状态、开启首轮前缀优化 | 常用 |
+| 指定哪些预设使用 Live Compact | 常用 → 接管预设 → 指定预设。点选 DSH 提供的预设，也可以每行填一个 ID |
+| 声明能完整重放历史的 Responses 路由 | 常用 → 无状态 Responses 路由（高级）。不确定时留空 |
+| 调整入站归档、Penro 预设或阶段折叠 | 归档与折叠 |
+| 改起切阈值、保留轮数、单次上下限或冷却时间 | 小切参数 |
+| 改触发比例、预留空间、重试次数或摘要模型 | 大压缩 |
+
+![Live Compact 常用设置与三层策略预览](docs/live-compact-settings.png)
+
+搜索支持中英文名称和配置键，例如 `minTokens`。切换分类和搜索都会保留改动。分类中的圆点表示有未保存的改动，感叹号表示有无效值。点底部的「去修正」可直接跳到对应字段。
+
+「继承」旁显示继承值。选择「开启」或「关闭」会显式覆盖它，点「恢复继承」可撤销覆盖。保存前可核对下拉项旁的变化，或点「放弃更改」撤销全部草稿。[查看指定预设和修改预览示例](docs/live-compact-presets.png)
+
+保存后重载预设，再用空白会话验证。已有会话可能沿用旧配置，缓存命中以服务端用量为准。
+
 ## 环境变量
 
-在 DSH 0.4 中进入「插件 → 我的 → dsh-live-compact → 设置」。组件 `compaction-spine` 的入口继续保留，两个入口共用草稿和配置。顶部预览入站归档、本地小切和阶段折叠的开关状态。「常用」从运行模式和预设接管开始，首轮前缀优化位于该区末尾。修改下拉选项时，已保存值和待保存值显示在对应选项旁。展开「查看运行策略与审查命令」可看详细策略。重载预设后再用空白会话验证，缓存命中以服务端用量为准。
-
-高级设置分为「入站归档与阶段折叠」「小切限制与冷却」「大压缩与重试」。收起分组后仍能看到无效值提示。常用压缩参数可以直接修改，保留原有环境变量用法。想改小切的起点，用下面的设置界面改 `minTokens`（老的 `SPINE_MIN_TOKENS` 仍然有效）。
+仍可用 `SPINE_MIN_TOKENS` 等环境变量提供未显式配置的值。
 
 | 变量 | 默认值 | 作用 |
 |---|---:|---|
@@ -584,13 +634,13 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 
 **额度耗尽后换模型**　切换到仍有额度的模型后，可在会话空闲时执行 `/compact`，也可以直接继续提问。Live Compact 在 DSH 切换检查或会话中读到新选择时，官方大压缩会跟随新模型。若已配置专用摘要模型，默认仍按目标模型的 `modelPolicies` 和全局摘要配置执行。
 
-如需覆盖专用摘要模型，在插件的「高级设置 → 大压缩与重试」中将「大压缩强制跟随当前模型」选为「开启」并保存，也可在 Live Compact 的配置中设置 `forceCurrentModel: true`。默认值为 `false`。开启后，后续官方大压缩始终使用当前会话的模型。换供应商时，待摘要的历史会发送给新供应商。已有预设使用加载时的配置，修改根设置后需重新加载相应预设。
+如需覆盖专用摘要模型，在插件设置的「大压缩」中将「大压缩使用当前模型」选为「开启」并保存，也可在 Live Compact 的配置中设置 `forceCurrentModel: true`。默认值为 `false`。开启后，后续官方大压缩始终使用当前会话的模型。换供应商时，待摘要的历史会发送给新供应商。已有预设使用加载时的配置，修改根设置后需重新加载相应预设。
 
 这个功能只适用于已由 Live Compact 接管的引擎。插件不会自行挑选可用账号，也不会在新模型失败后自动重试旧模型。若新模型的上下文窗口容不下待摘要内容，仍可能压缩失败。未向宿主提交模型选择的客户端无法仅凭界面上的模型名切换摘要路由。本地小切仍不调用模型。
 
 同一会话的上下文未被替换、摘要路由和端点未变时，官方压力摘要连续失败到第 3 次会输出一次 WARN，提醒再次请求可能重复发送大量上下文。可在 `spine-decisions.jsonl` 按 `reason=pressure-summary-backoff` 查看连续失败次数 `consecutiveFailures` 和最早可再试时间 `retryNotBefore`（UTC）。成功生成可用摘要后重新计数。30 秒等待按实际摘要模型和端点计算。切换对话模型后若仍共用同一专用摘要路由，剩余等待时间继续生效，到点不会主动发送请求。实际用量请以提供方的用量记录为准。
 
-设置界面中的数值留空或重置会清除显式覆盖。优先级是：**显式配置 > 有效环境变量 > 默认值**；空串、纯空白和非数字环境变量视为未配置，显式 `0` 仍对允许零值的字段有效。未配置字段可显示为空，旁边的说明列出默认值。
+设置界面中的数值留空或重置会清除显式覆盖。优先级是：**显式配置 > 有效环境变量 > 默认值**；空串、纯空白和非数字环境变量视为未配置，显式 `0` 仍对允许零值的字段有效。未配置的数值显示「留空继承」，具体默认值见对应说明。
 
 插件小切参数在每次轮后维护开始时取得本引擎的一致快照，保存后下一次维护生效，多个引擎互不覆盖。官方大压缩参数沿用宿主的构造时快照，保存后需要重建引擎或会话。宿主支持的 `retainRatio`、`maxTokens`、摘要模型路由、`modelPolicies`、溢出重试等配置继续由宿主校验并保留；`retainRatio` 与 `retainTokens` 互斥。
 
