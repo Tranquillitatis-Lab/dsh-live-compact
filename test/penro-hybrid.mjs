@@ -151,19 +151,23 @@ test("#203: retry verified raw recall after transient ancestor churn, never retu
   const root = shadowDirectory();
   const raw = join(sessionDir(root, x.session.id), rawName("ordinary"));
   const outer = fs.realpathSync.native(x.root);
-  const { openSync, statSync } = fs;
+  const { openSync, statSync, lstatSync } = fs;
+  const shared = statSync(tmpdir(), { bigint: true });
   let opens = 0, changed = outer, until = 2;
   const open = t.mock.method(fs, "openSync", (path, ...args) => {
     if (path === raw) opens++;
     return openSync(path, ...args);
   });
-  // Model an unrelated sibling creation during each of the first two reads.
-  // Alter only the timestamp, independently of filesystem clock resolution.
-  const stat = t.mock.method(fs, "statSync", (path, options) => {
-    const info = statSync(path, options);
+  // Other test processes create siblings in the shared temp directory. Pin
+  // just its timestamp (including aliases), so the third snapshot is stable.
+  const clock = original => (path, options) => {
+    const info = original(path, options);
+    if (info?.dev === shared.dev && info.ino === shared.ino) info.ctimeNs = shared.ctimeNs;
     if (path === changed && options?.bigint) info.ctimeNs += BigInt(Math.min(opens, until));
     return info;
-  });
+  };
+  const stat = t.mock.method(fs, "statSync", clock(statSync));
+  const lstat = t.mock.method(fs, "lstatSync", clock(lstatSync));
   syncBuiltinESMExports();
   try {
     assert.equal((await read()).lines[0].text, "verified result");
@@ -185,6 +189,7 @@ test("#203: retry verified raw recall after transient ancestor churn, never retu
   } finally {
     open.mock.restore();
     stat.mock.restore();
+    lstat.mock.restore();
     syncBuiltinESMExports();
   }
 });
