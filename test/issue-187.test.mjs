@@ -73,3 +73,30 @@ test("#187 official compaction backup is recallable via live_compact_context off
     /Unknown or unavailable session archive/,
   );
 });
+
+test("#208: index links each visible official checkpoint to its own backup, not an earlier quote", () => {
+  const first = "official:1234567890000-1234abcd", current = "official:1234567891000-abcdef12";
+  const pointer = id => `[shadow:${id}]\n[Live Compact official backup: call live_compact_context]`;
+  const summary = (...blocks) => ({ type: "compaction/summary", data: { summary: blocks.map(text => ({ type: "text", text })) } });
+  const card = seq => ({ type: "user/message", sourceEventSeqs: [seq], data: { source: { kind: "compact-checkpoint" } } });
+  const events = [
+    summary(`Older summary\n${pointer(first)}`), card(0),
+    summary(`Retain the old reference [shadow:${first}]`, pointer(current)), card(2), card(2),
+    { type: "user/message", data: { content: [{ type: "text", text: pointer(first) }] } },
+  ];
+  const list = nodes => {
+    const session = { id: "visible", surface: { nodes }, eventAt: seq => events[seq] };
+    return readArchive(session, { target: "fold:index" }, text => text.length).lines.map(row => row.text);
+  };
+  assert.deepEqual(list([1, 3, 4]), [
+    `x000001 Official compaction backup → ${first}`,
+    `x000003 Official compaction backup → ${current}`,
+  ]);
+  assert.deepEqual(list([3, 5]), [`x000003 Official compaction backup → ${current}`]);
+  events[2] = summary(pointer(first), pointer(current));
+  assert.deepEqual(list([3]), [`x000003 Official compaction backup → ${current}`]);
+  events[2] = summary(`Legacy [shadow:${current}]`);
+  assert.deepEqual(list([3]), [`x000003 Official compaction backup → ${current}`]);
+  events[2] = summary(`[shadow:${first}] or [shadow:${current}]`);
+  assert.deepEqual(list([3, 5]), ["No visible Live Compact checkpoints."]);
+});
