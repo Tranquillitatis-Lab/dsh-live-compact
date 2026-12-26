@@ -3565,10 +3565,13 @@ export function defaultShadowAccessRunner({
     const before = accessEntry(path, kind);
     // Also guard direct runner callers, including legacy files through aliases.
     lockedDirectory(kind === "dir" ? before : accessEntry(dirname(path), "dir"));
+    // Node can create recovery markers beyond MAX_PATH even when the native
+    // ACL tools cannot open their ordinary spelling. Keep identity/cache keys unchanged.
+    const aclPath = before.canonical.length >= 260 ? win32.toNamespacedPath(before.canonical) : before.canonical;
     const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) =>
       !/^DSH_SHADOW_ACL_(PATH|KIND|SID)$/i.test(key)));
     Object.assign(childEnv, {
-      DSH_SHADOW_ACL_PATH: before.canonical,
+      DSH_SHADOW_ACL_PATH: aclPath,
       DSH_SHADOW_ACL_KIND: kind,
       DSH_SHADOW_ACL_SID: sid,
     });
@@ -3576,7 +3579,7 @@ export function defaultShadowAccessRunner({
       String(env?.SPINE_WINDOWS_ACL_ENGINE ?? "").trim().toLowerCase() === "icacls";
     if (preferIcacls) {
       try {
-        runWindowsIcaclsAcl({ canonical: before.canonical, kind, sid, env, execFile });
+        runWindowsIcaclsAcl({ canonical: aclPath, kind, sid, env, execFile });
       } catch (execError) {
         execError.__shadowAclExecFailed = true;
         throw execError;
@@ -3597,7 +3600,7 @@ export function defaultShadowAccessRunner({
           // icacls.exe with full SDDL readback verification instead of tripping the fuse.
           windowsAclUseIcacls = true;
           try {
-            runWindowsIcaclsAcl({ canonical: before.canonical, kind, sid, env, execFile });
+            runWindowsIcaclsAcl({ canonical: aclPath, kind, sid, env, execFile });
             result = "DSH_SHADOW_ACL_OK";
           } catch (fallbackError) {
             fallbackError.__shadowAclExecFailed = true;
