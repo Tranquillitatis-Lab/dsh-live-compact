@@ -8,10 +8,19 @@
 
 - **L1 入站无损归档**：基于在线复用周期 τ 与回读概率 q 将超长工具输出实时替换为结构化预览卡片（支持 `@@json-layout`、`12K` 纯读 PTC 保护与 Windows/POSIX 语法级重读识别），随时通过 `live_compact_context` 按 ID 精准回读原文；
 - **L2 确定性本地小切**：零模型调用，在完整工具步骤间于安全切点折叠陈旧工具结果，严格保留切点前的 KV 缓存前缀；
-- **L3 经济驱动与确定性阶段折叠**：支持 `latest / paper-v1 / experimental` 三档预设与 `foldTriggerMode`（`model` / `deterministic` / `hybrid`）确定性触发，以及 `text: null` 可逆区间删除与跨段摘要合并；
-- **L4 物理窗口刹车与会话级实时控制**：近窗硬限防爆窗，内置 Web 底部实时遥测胶囊与会话级 **Freeze 冻结 / 禁用开关**（`/live-compact disable|enable`）。
+- **L3 经济驱动阶段折叠**：支持 `latest / paper-v1 / experimental` 三档预设，仅在预期缓存节省覆盖重写成本时由模型在安全切点折叠阶段，支持 `text: null` 可逆区间删除、跨段摘要合并及区间简写（`A..B`）；
+- **L4 物理窗口刹车与会话级实时控制**：近窗硬限与追加保护压力提前归档防爆窗，内置 Web 底部双语实时遥测胶囊与会话级 **Freeze 暂停 / 禁用开关**（`/live-compact disable|enable|freeze|unfreeze`）。
 
 > 使用官方 **OpenAI Codex CLI / Desktop**、**Pi** 或 **Antigravity (`agy`)**？推荐同源插件：[codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact) · [pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact) · [agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact)
+
+## v1.3.1 更新摘要（2026-12-26）
+
+本次 `v1.3.1` 合并并修复了社区全部 14 项核心改进与 PR（`#149–#168`，完整列表见 [CHANGELOG.md](CHANGELOG.md) 与 [Release v1.3.1](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.3.1)）：
+
+- **缓存经济学与路由识别加固（`#158`、`#162`、`#164`、`#166`、`#168`）**：识别无 HTTP 地址的订阅桥接与真实缓存读写信号，补齐 Gemini 费率估价，并在窗口有余量时推迟重写量超过净节省 8 倍的轮末批次；区分带外 MCP 与并行调用、停止向不兼容路由重复提示折叠；识别 `pi-ai v2` 签名并保留后续停止前已提交的小切；追加保护期间支持提前归档将触及压力线的新输出；仅为明确声明且通过明文无状态校验的 Responses 路由放行小切和折叠。
+- **回读归因与折叠易用性修复（`#150`、`#155`、`#156`、`#160`）**：折叠工具参数明确起止区间说明并兼容直接粘贴 `A..B` 简写；仅识别独占一行的宿主裁剪标记；按来源与用户轮次统计回读、排除目录和空搜索；`latest` 在无新回读的安静工作轮后逐步衰减旧反馈权重（`0.9×`），避免单次偶发回读长期拖慢后续压缩。
+- **Web 面板与会话控制升级（`#149`、`#151`、`#152`、`#157`、`#161`）**：`/live-compact status` 分行展示；Web 面板支持中英文、窗口与分层节省统计、暂停二次确认、跨引擎去重计数与重启恢复；支持隐藏胶囊并停止轮询（`showStatusPill: false`），新增会话级 `/live-compact disable|enable` 开关。
+- **实测验证进展**：`v1.3.1` 在 `128K` 强压 `DeepSeek-V4.1-Flash` 复测中已逆转 `v1.3.0` 表现——后端马拉松 **`6/6（276/276 满分）`**、LongDS-94 从 `39/94` 跃升至 **`47/94`（五臂横评第 1）**；目前正在跑 **原生 `1M` 窗口三模型论文 §4.2（`LongDS-145 + React-8`）全量实测**，完赛后将第一时间替换下方 `v1.3.0` 基准图。
 
 ## v1.3.0 · 双模型前后端 52 题 & 论文对齐实测（arXiv:2612.27532）
 
@@ -52,9 +61,9 @@ dsh-live-compact --version
 
 [小切开关建议](#localcut) · [修复 #104 旧会话](#修复-104-旧会话) · [按需安装 1.1.15](#按需安装-1115) · [版本变更](CHANGELOG.md)
 
-> **姐妹项目**：同时也在用其他 Agent 宿主？可前往同源家族插件：[MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact)（`v0.3.1`）、[MerkyorLynn/codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact)（`v0.2.1`）、[MerkyorLynn/agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact)（`v0.2.2`），共享同一套缓存经济学与无损归档架构。
+> **姐妹项目**：同时也在用其他 Agent 宿主？可前往同源家族插件：[MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact)（`v0.3.2`）、[MerkyorLynn/codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact)（`v0.2.1`）、[MerkyorLynn/agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact)（`v0.2.2`），共享同一套缓存经济学与无损归档架构。
 
-## v1.3.0 · Penro Loop v1.2.0 Tier 1 与会话控制
+## v1.3.1 · Penro Loop v1.2.0 Tier 1 与会话控制
 
 本版对齐 [Penro Loop v1.2.0](https://github.com/muzhi-xie/penro-loop) 的完整 Tier 1 功能。策略背景见 [arXiv:2612.27532](https://arxiv.org/abs/2612.27532)。成本倍率 λ 越高，折叠前要求的预期收益越高。
 
