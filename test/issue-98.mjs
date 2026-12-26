@@ -159,7 +159,7 @@ async function setup(t, config = {}, Engine = Spine) {
 }
 
 test("L3 uses Agent Loop markers after DSH has cached the profile LLM import", async t => {
-  const home = fs.mkdtempSync(join(dir, "profile-markers-"));
+  const home = fs.realpathSync.native(fs.mkdtempSync(join(dir, "profile-markers-")));
   const host = join(home, "host"), profileDir = join(home, "profiles", "web");
   const loop = "@deepseek-ai/dsh-agent-loop", llm = "@deepseek-ai/dsh-llm";
   const plugin = join(profileDir, "node_modules", "dsh-live-compact");

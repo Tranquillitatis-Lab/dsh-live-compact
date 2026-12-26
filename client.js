@@ -648,7 +648,7 @@ window.__ModuleLoader__.load({
     }
     const zh = dictionary("zh", {
       latest: "latest", "paper-v1": "paper-v1", experimental: "experimental",
-      loaded: "🟢 Live Compact v1.3.1 已加载",
+      loaded: "🟢 Live Compact v1.3.2 已加载",
       currentMode: "当前模式预览", modeHybrid: "三层融合模式（入站归档 + 本地小切 + 阶段折叠）", modePenro: "Pure Penro 模式（入站归档 + 阶段折叠）", modeIngress: "仅入站归档模式", modeCustom: "自定义模式",
       appendReady: "GPT-6.2+ append-only 已就绪", appendOn: "GPT-6.2+ append-only 已强制开启", appendOff: "GPT-6.2+ append-only 已关闭", preSlim: "官方大压缩路径：自动 pre-slim 已开启",
       previewHint: "保存后请重载预设，已有会话可能仍沿用原配置。", reviewHint: "查看压缩审查报告：",
@@ -675,7 +675,7 @@ window.__ModuleLoader__.load({
     });
     const en = dictionary("en", {
       latest: "latest", "paper-v1": "paper-v1", experimental: "experimental",
-      loaded: "🟢 Live Compact v1.3.1 loaded",
+      loaded: "🟢 Live Compact v1.3.2 loaded",
       currentMode: "Current mode preview", modeHybrid: "3-layer fusion mode (ingress archival + local cuts + stage folding)", modePenro: "Pure Penro Loop mode (ingress archival + stage folding)", modeIngress: "Ingress-only mode", modeCustom: "Custom mode",
       appendReady: "GPT-6.2+ append-only ready", appendOn: "GPT-6.2+ append-only forced on", appendOff: "GPT-6.2+ append-only disabled", preSlim: "Official summary path: auto pre-slim enabled",
       previewHint: "Reload presets after saving. Existing sessions may still use their previous settings.", reviewHint: "Review compaction statistics:",

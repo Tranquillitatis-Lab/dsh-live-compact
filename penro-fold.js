@@ -657,7 +657,7 @@ export class PenroSessionController {
         "r=work; x=summary. Each listed entry is a separate surface block. For A..B pass {\"start_id\":\"A\",\"end_id\":\"B\"}. For a single ID omit end_id. Never span across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind. Use text:null to delete an obsolete entry. To reconcile non-adjacent summaries, delete the earlier entry and put the reconciled text in the later entry in the same call.",
         this.policy.settings.preset === "experimental" &&
           "For one summary only: correction:true appends a factual correction at the tail and preserves the original; override:true explicitly permits a non-shrinking in-place rewrite. Use only one mode per change.",
-        this.tier.fidelityContract ? fidelityContract : "Preserve constraints, decisions, evidence, failures and next actions.",
+        this.tier.fidelityContract ? fidelityContract : "Preserve constraints, verbatim task codebooks/schemas/mappings, decisions, evidence, failures and next actions; never fabricate missing definitions.",
       ].filter(Boolean).join("\n");
       const entries = shown.map(({ first, last, tokens }) => {
         const ids = first === last ? first.id : first.id + ".." + last.id;

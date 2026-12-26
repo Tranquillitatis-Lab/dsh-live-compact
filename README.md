@@ -13,14 +13,14 @@
 
 > 使用官方 **OpenAI Codex CLI / Desktop**、**Pi** 或 **Antigravity (`agy`)**？推荐同源插件：[codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact) · [pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact) · [agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact)
 
-## v1.3.1 更新摘要（2026-12-26）
+## v1.3.2 更新摘要（2026-12-26）
 
-本次 `v1.3.1` 合并并修复了社区全部 14 项核心改进与 PR（`#149–#168`，完整列表见 [CHANGELOG.md](CHANGELOG.md) 与 [Release v1.3.1](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.3.1)）：
+本次 `v1.3.2` 整合全部 7 项社区 PR（`#172`、`#173`、`#182`、`#184`、`#185`、`#186`、`#189`）并修复 2 项关键生产缺陷（`#188`、`#187`，完整列表见 [CHANGELOG.md](CHANGELOG.md)）：
 
-- **缓存经济学与路由识别加固（`#158`、`#162`、`#164`、`#166`、`#168`）**：识别无 HTTP 地址的订阅桥接与真实缓存读写信号，补齐 Gemini 费率估价，并在窗口有余量时推迟重写量超过净节省 8 倍的轮末批次；区分带外 MCP 与并行调用、停止向不兼容路由重复提示折叠；识别 `pi-ai v2` 签名并保留后续停止前已提交的小切；追加保护期间支持提前归档将触及压力线的新输出；仅为明确声明且通过明文无状态校验的 Responses 路由放行小切和折叠。
-- **回读归因与折叠易用性修复（`#150`、`#155`、`#156`、`#160`）**：折叠工具参数明确起止区间说明并兼容直接粘贴 `A..B` 简写；仅识别独占一行的宿主裁剪标记；按来源与用户轮次统计回读、排除目录和空搜索；`latest` 在无新回读的安静工作轮后逐步衰减旧反馈权重（`0.9×`），避免单次偶发回读长期拖慢后续压缩。
-- **Web 面板与会话控制升级（`#149`、`#151`、`#152`、`#157`、`#161`）**：`/live-compact status` 分行展示；Web 面板支持中英文、窗口与分层节省统计、暂停二次确认、跨引擎去重计数与重启恢复；支持隐藏胶囊并停止轮询（`showStatusPill: false`），新增会话级 `/live-compact disable|enable` 开关。
-- **实测验证进展**：`v1.3.1` 在 `128K` 强压 `DeepSeek-V4.1-Flash` 复测中已逆转 `v1.3.0` 表现——后端马拉松 **`6/6（276/276 满分）`**、LongDS-94 从 `39/94` 跃升至 **`47/94`（五臂横评第 1）**；目前正在跑 **原生 `1M` 窗口三模型论文 §4.2（`LongDS-145 + React-8`）全量实测**，完赛后将第一时间替换下方 `v1.3.0` 基准图。
+- **Windows 火绒 AMSI 崩溃免熔断（`#188`）**：检测到 Windows PowerShell 5.1 触发 AMSI `AccessViolationException`（如 `hramsi.dll` `AmsiScanBuffer`）时，自动切换至原生免 AMSI 的 `icacls.exe` + 严格 SDDL 回读校验，彻底消除长驻进程永久 `ESHADOWACCESS` 熔断（也可设置 `SPINE_WINDOWS_ACL_ENGINE=icacls` 直接使用）。
+- **官方压缩备份可回读与防编造（`#187`）**：官方 `compaction/summary` 备份 `official-*.txt` 自动挂载 `[shadow:official:<id>]` 指针并开放 `live_compact_context` `official:<id>` 回读与 `fold:index` 索引，非团队子代理也可无损找回初始任务码表与约束定义。
+- **L3 宿主 LLM 识别与缓存门禁加固（`#181/#182`、`#185`、`#170/#173`）**：修复 Profile 独立 `dsh-llm` 副本导致 L3 静默跳过的问题并新增 `l3SinceAttach` 诊断计数；修复 `priceOpening` 返回 `null` 时绕过 `maxRewriteRatio` 门禁的问题；入站归档按操作语义兼容 `dsh-ops` 直接与 PTC 纯读。
+- **设置页重构与 Web 面板体验升级（`#171/#189`、`#183/#184`、`#172`、`#186`）**：全新 4 分组设置页支持接管预设与无状态 Responses 路由可视化配置；历史冷会话显示只读「待恢复」并异步恢复统计；复用宿主菜单材质、精简按钮并将禁用开关归入高级设置。
 
 ## v1.3.0 · 双模型前后端 52 题 & 论文对齐实测（arXiv:2612.27532）
 
@@ -35,15 +35,15 @@
 
 **方式一：DSH 应用内直接添加（桌面端 / Web 网页端推荐）**
 
-左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.3.1` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；检测到 `penro-loop`、`billion-context`、`dsh-lcm` 或 `dsh-compaction-weave` 正在加载或运行时，Live Compact 自动让位）。
+左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.3.2` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；检测到 `penro-loop`、`billion-context`、`dsh-lcm` 或 `dsh-compaction-weave` 正在加载或运行时，Live Compact 自动让位）。
 
 **方式二：命令行安装**
 
 `headless` 和 `web` 是独立的 profile，按需运行对应命令。两端都用就各装一次。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.3.1
-dsh plugin --profile web add dsh-live-compact@1.3.1
+dsh plugin --profile headless add dsh-live-compact@1.3.2
+dsh plugin --profile web add dsh-live-compact@1.3.2
 ```
 
 支持 DSH `>=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <=0.4.0`。
@@ -55,15 +55,15 @@ dsh plugin --profile web add dsh-live-compact@1.3.1
 **全局 CLI（可选）** 可查看版本、用 `stats` 和 `stats --review` 检查小切、用 `economics` 分析用量，或用 `repair-v4` 修复旧会话。
 
 ```sh
-npm install -g dsh-live-compact@1.3.1
+npm install -g dsh-live-compact@1.3.2
 dsh-live-compact --version
 ```
 
 [小切开关建议](#localcut) · [修复 #104 旧会话](#修复-104-旧会话) · [按需安装 1.1.15](#按需安装-1115) · [版本变更](CHANGELOG.md)
 
-> **姐妹项目**：同时也在用其他 Agent 宿主？可前往同源家族插件：[MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact)（`v0.3.2`）、[MerkyorLynn/codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact)（`v0.2.1`）、[MerkyorLynn/agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact)（`v0.2.2`），共享同一套缓存经济学与无损归档架构。
+> **姐妹项目**：同时也在用其他 Agent 宿主？可前往同源家族插件：[MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact)（`v0.3.3`）、[MerkyorLynn/codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact)（`v0.2.2`）、[MerkyorLynn/agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact)（`v0.2.2`），共享同一套缓存经济学与无损归档架构。
 
-## v1.3.1 · Penro Loop v1.2.0 Tier 1 与会话控制
+## v1.3.2 · Penro Loop v1.2.0 Tier 1 与会话控制
 
 本版对齐 [Penro Loop v1.2.0](https://github.com/muzhi-xie/penro-loop) 的完整 Tier 1 功能。策略背景见 [arXiv:2612.27532](https://arxiv.org/abs/2612.27532)。成本倍率 λ 越高，折叠前要求的预期收益越高。
 

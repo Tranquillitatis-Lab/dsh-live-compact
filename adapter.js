@@ -116,10 +116,17 @@ export function agentLoopMarkers(packages, fallback, logger) {
     const loop = packages.packageOf("@deepseek-ai/dsh-agent-loop", root);
     if (typeof loop?.manifestPath !== "string" || !isAbsolute(loop.manifestPath)) return fallback;
     // DSH can return the profile peer from its ESM cache before a Node
-    // resolve hook runs. Start at the physical loop, including for workspace
-    // links, and select its import entry before loading the absolute file.
-    const fromLoop = createRequire(realpathSync(loop.manifestPath));
-    const entry = fromLoop.resolve("@deepseek-ai/dsh-llm", { conditions: new Set(["node", "import"]) });
+    // resolve hook runs. Preserve the host manifest path spelling first (so
+    // Windows 8.3 short paths match the host's ESM module key) and fall back
+    // to its physical path for workspace symlinks whose peer sits above it.
+    let fromLoop = createRequire(loop.manifestPath);
+    let entry;
+    try {
+      entry = fromLoop.resolve("@deepseek-ai/dsh-llm", { conditions: new Set(["node", "import"]) });
+    } catch {
+      fromLoop = createRequire(realpathSync(loop.manifestPath));
+      entry = fromLoop.resolve("@deepseek-ai/dsh-llm", { conditions: new Set(["node", "import"]) });
+    }
     const { isAgentLoopRequest, markAgentLoopRequest } = fromLoop(entry);
     if (typeof isAgentLoopRequest !== "function" || typeof markAgentLoopRequest !== "function")
       throw Error("missing Agent Loop request markers");

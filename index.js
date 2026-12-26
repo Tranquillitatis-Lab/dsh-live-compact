@@ -6680,6 +6680,24 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       if (officialSaved && existsSync(officialShadowFile)) {
         state.lastCardPath = officialShadowFile;
         officialCompleted = true;
+        const match = /^official-(\d+-[a-f0-9]{8})\.txt$/.exec(basename(officialShadowFile));
+        if (match && officialResult && Array.isArray(officialResult.summary) && officialResult.summary.length) {
+          const officialTarget = `official:${match[1]}`;
+          const alreadyTagged = officialResult.summary.some((block) => {
+            const text = typeof block === "string" ? block : typeof block?.text === "string" ? block.text : "";
+            return text.includes(`[shadow:${officialTarget}]`);
+          });
+          if (!alreadyTagged) {
+            const pointerText = [
+              `[shadow:${officialTarget}]`,
+              `[Live Compact official backup: verbatim pre-compaction context (including initial task definitions, codebooks, schemas, and constraints) is archived as ${officialTarget}. Call live_compact_context {"action":"read","target":"${officialTarget}","query":"..."} to recover exact original details. Never invent or redefine missing codebooks, schemas, or mappings—read the archive or ask the user/parent agent.]`,
+            ].join("\n");
+            officialResult = {
+              ...officialResult,
+              summary: [...officialResult.summary, { type: "text", text: pointerText }],
+            };
+          }
+        }
       }
       return officialResult;
     } finally {
