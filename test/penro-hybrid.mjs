@@ -249,6 +249,91 @@ test("V4: inherited folds and catalogs remain navigable after a child refold", a
   await assert.rejects(x.context({ action: "read", target: nested.folded[0] }));
 });
 
+async function officialForkFixture(t) {
+  const x = await setup(t, { localCut: false });
+  if (x.engine.answeredRoute == null) return;
+  x.llm.stream = async function* () {
+    yield { type: "text-delta", index: 0, text: "Reviewed the report." };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+  const e = x.engine;
+  e.listedProviders = () => [{ id: "fixture", visibleModels: ["gpt-5.4"], baseURL: "https://offline.invalid" }];
+  e.providerLayers = e.configurableProviders = e.catalogProviders = () => [];
+  e.profilePatchText = () => "";
+  x.begin();
+  x.round("early", "before the fork");
+  x.end();
+  const before = x.session.seq - 1;
+  x.begin("check codes");
+  const from = x.session.surface.nodes.length;
+  const { seq: end } = x.round("report", "codebook-207\n" + "report line\n".repeat(1200));
+  const start = x.session.surface.nodes[from];
+  x.round("keep", "latest");
+  x.end();
+  x.begin("continue");
+  await e.compactRegion(start, end, x.agent, x.signal);
+  x.end();
+  const summary = x.session.snapshotEvents().find(event => event.type === "compaction/summary");
+  const target = /shadow:(official:[0-9]+-[a-f0-9]{8})/.exec(summary.data.summary.at(-1).text)[1];
+  return { x, before, summary, target };
+}
+
+test("#207: an inherited official checkpoint reads only its verified source archive", async t => {
+  const fixture = await officialForkFixture(t);
+  if (!fixture) return t.skip("requires V4 fork data");
+  const { x, before, summary, target } = fixture;
+  const read = owner => owner.context({ action: "read", target, query: "codebook-207" });
+  const parent = await read(x);
+  assert.equal(parent.lines.length, 1);
+  const child = await forkFixture(t, x, "official-child");
+  assert.ok((await child.context({ action: "read", target: "fold:index" })).lines.some(l => l.text.endsWith(target)));
+  assert.deepEqual(await read(child), parent);
+  const line = parent.lines[0].line;
+  const page = await child.context({ action: "read", target: `${target}#L${line}` });
+  assert.deepEqual(page.lines, parent.lines);
+  const plain = await forkFixture(t, x, "official-plain", null);
+  assert.deepEqual(await read(plain), parent);
+  const service = plain.engine.hostService.bind(plain.engine);
+  plain.engine.hostService = key => key === "sessions" ? { list: () => [x.session, x.session] } : service(key);
+  await assert.rejects(read(plain));
+  const early = await forkFixture(t, x, "official-earlier", "rewind", before);
+  early.begin(`[shadow:${target}]`);
+  await assert.rejects(read(early));
+  await assert.rejects(read(await forkFixture(t, x, "official-subagent", "subagent")));
+
+  child.end();
+  const nested = await forkFixture(t, child, "official-side", "side");
+  const chain = new Map([[child.session.id, child.session], [x.session.id, x.session]]);
+  const host = nested.engine.hostService.bind(nested.engine);
+  nested.engine.hostService = key => key === "sessions" ? { get: id => chain.get(id) } : host(key);
+  assert.deepEqual(await read(nested), parent);
+  const source = child.engine.hostService.bind(child.engine);
+  const storage = await persist(x);
+  const reader = await storage.backend().open(x.session.id, "read");
+  let restored;
+  try { restored = (await reader.read()).events; } finally { await reader.close(); }
+  child.engine.hostService = key => key === "sessions" ? { get: () => undefined } :
+    key === "sessionData" ? { open: async (id, { mode }) => {
+      assert.equal(id, x.session.id);
+      assert.equal(mode, "read");
+      return { header: x.session.header, inheritedEventCount: 0, seq: restored.length,
+        readEvents: async (from, to) => restored.slice(from, to) };
+    } } : source(key);
+  assert.deepEqual(await read(child), parent);
+  for (const seq of [summary.seq, summary.seq + 1]) {
+    child.engine.hostService = key => key === "sessions" ? { get: () => ({
+      header: x.session.header, inheritedEventCount: 0, seq: x.session.seq,
+      readEvents: async (from, to) => (await x.session.readEvents(from, to)).map(event =>
+        event.seq === seq ? { ...event, time: event.time + 1 } : event),
+    }) } : source(key);
+    await assert.rejects(read(child), /Inherited archive unavailable/);
+  }
+  child.engine.hostService = source;
+  const file = join(sessionDir(shadowDirectory(), x.session.id), target.replace(":", "-") + ".txt");
+  fs.unlinkSync(file);
+  await assert.rejects(read(child), /Inherited archive unavailable/);
+});
+
 test("hybrid: Responses call IDs survive ingress, local cut pointers and fold catalogs", async (t) => {
   const x = await setup(t);
   x.begin();
