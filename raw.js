@@ -390,6 +390,11 @@ export function readRawToolResult({ dir, toolCallId, access = {}, tighten = true
         }
         const ancestorsBefore = snapshotAncestorChain(dir, dirBefore);
         if (tighten) {
+          // Rotation may have retired just the raw. Never send a known-missing
+          // target to the Windows ACL runner or read a file that appears later.
+          if (process.platform === "win32" && pathDefinitelyAbsent(file)) {
+            return { ok: false, reason: "missing-file", toolCallId, retryable: true };
+          }
           ensureShadowDir(dir, access);
           tightenShadow(file, "file", access);
           if (!pathDefinitelyAbsent(`${file}.meta.json`)) {

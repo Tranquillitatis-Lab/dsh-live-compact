@@ -213,6 +213,27 @@ test("V4: inherited archives require the exact seeded event and stop at the fork
   await assert.rejects(read(id), /Inherited archive unavailable/);
 });
 
+test("#204: a missing inherited raw denies recall without disabling other sessions", async t => {
+  const x = await setup(t);
+  if (x.engine.answeredRoute == null) return t.skip("requires V4 fork data");
+  const { captureOwnedToolResult, rawName } = await import("../raw.js");
+  const { shadowAccessFused } = await import("../shadow.js");
+  x.begin();
+  x.round("retired", "visible but not a backup");
+  x.end();
+  x.capture();
+  const child = await forkFixture(t, x, "missing-parent-raw");
+  const root = shadowDirectory();
+  const raw = join(sessionDir(root, x.session.id), rawName("retired"));
+  fs.unlinkSync(raw);
+  assert.equal(shadowAccessFused(), false);
+  await assert.rejects(child.context({ action: "read", target: "retired" }), /Inherited archive unavailable/);
+  assert.equal(fs.existsSync(raw), false, "never reconstruct from visible text");
+  assert.equal(shadowAccessFused(), false);
+  const saved = captureOwnedToolResult({ root, dir: sessionDir(root, "unrelated"), toolCallId: "new", text: "other result" });
+  assert.equal(saved.ok, true);
+});
+
 test("V4: inherited folds and catalogs remain navigable after a child refold", async (t) => {
   const x = await setup(t, { localCut: false });
   if (x.engine.answeredRoute == null) return t.skip("requires V4 fork data");
