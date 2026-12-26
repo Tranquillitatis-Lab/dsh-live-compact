@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, parse, toNamespacedPath } from "node:path";
 import { resetShadowAccessState, tightenShadow, writeShadowFile } from "../shadow.js";
 
@@ -47,16 +47,22 @@ tightenShadow(file, "file");
 checkAcl(file, false);
 
 // Exercise a cold ACL check on both backends, even with a short CI temp root.
-for (const engine of ["powershell", "icacls"]) {
-  resetShadowAccessState();
-  const access = { env: { ...process.env, SPINE_WINDOWS_ACL_ENGINE: engine } };
-  const dir = join(process.env.SPINE_SHADOW_DIR, "deep-".repeat(26), engine + "-".repeat(130));
-  const marker = join(dir, "recovered.wxi-test");
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(marker, "");
-  tightenShadow(marker, "file", access);
-  checkAcl(marker, false);
-  tightenShadow(dir, "dir", access);
-  checkAcl(dir, false);
+// Let Node remove the fixture: an outer test runner may still use MAX_PATH.
+const deepRoot = mkdtempSync(join(process.env.SPINE_SHADOW_DIR, "long-"));
+try {
+  for (const engine of ["powershell", "icacls"]) {
+    resetShadowAccessState();
+    const access = { env: { ...process.env, SPINE_WINDOWS_ACL_ENGINE: engine } };
+    const dir = join(deepRoot, "deep-".repeat(26), engine + "-".repeat(130));
+    const marker = join(dir, "recovered.wxi-test");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(marker, "");
+    tightenShadow(marker, "file", access);
+    checkAcl(marker, false);
+    tightenShadow(dir, "dir", access);
+    checkAcl(dir, false);
+  }
+} finally {
+  rmSync(deepRoot, { recursive: true, force: true });
 }
 console.log("NTFS verified protected and inherited ACLs, including long files and directories");
