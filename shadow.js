@@ -2683,16 +2683,15 @@ function sweepSessionPendingDirLocked(dirPath, alive, sharedOverlap, recoveredOw
   }
 }
 
-function sweepOrphanPendingSidecarsLocked(root, sessionPath, currentKey, alive, sharedOverlap, recoveredOwner, protect) {
-  sweepSessionPendingDirLocked(sessionPath, alive, sharedOverlap, recoveredOwner, protect, false);
+function sweepOrphanPendingSidecarsLocked(pendingDirs, sessionPath, alive, sharedOverlap, recoveredOwner, protect) {
+  if (pendingDirs.has(sessionPath)) {
+    sweepSessionPendingDirLocked(sessionPath, alive, sharedOverlap, recoveredOwner, protect, false);
+  }
   // Under a non-exclusive shared/recovered lock, never sweep sibling session
   // directories where a sibling could concurrently revive.
   if (sharedOverlap) return;
-  let entries = [];
-  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return; }
-  for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name === currentKey) continue;
-    const siblingPath = join(root, entry.name);
+  for (const siblingPath of pendingDirs) {
+    if (siblingPath === sessionPath) continue;
     const owner = ownerPid(siblingPath);
     if (!(owner > 0)) continue;
     let live = true;
@@ -4221,6 +4220,7 @@ export function listPluginShadows(dir, {
   stat = statSync,
   onError,
   includeSessionKey = true,
+  pendingDirs,
 } = {}) {
   let names = [];
   try {
@@ -4231,7 +4231,10 @@ export function listPluginShadows(dir, {
   }
   const files = [];
   for (const name of names) {
-    if (!isPluginShadowName(name)) continue;
+    if (!isPluginShadowName(name)) {
+      if (pendingDirs && PENDING_SIDECAR_NAME_RE.test(name)) pendingDirs.add(dir);
+      continue;
+    }
     const path = resolve(dir, name);
     try {
       const info = stat(path);
@@ -4252,12 +4255,16 @@ function byAge(left, right) {
   return left.mtimeMs - right.mtimeMs || left.name.localeCompare(right.name);
 }
 
-export function listShadowEntries(dir, alive = processAlive, {
+export function listShadowEntries(dir, alive = processAlive, options = {}) {
+  return scanShadowEntries(dir, alive, options);
+}
+
+function scanShadowEntries(dir, alive, {
   readdir = readdirSync,
   stat = statSync,
   onError,
   includeSessionKey = false,
-} = {}) {
+}, pendingDirs) {
   const entries = [];
   let names = [];
   try {
@@ -4285,15 +4292,14 @@ export function listShadowEntries(dir, alive = processAlive, {
       continue;
     }
     if (!entry.isDirectory()) continue;
-    const owner = ownerPid(path);
-    let live = owner === null;
-    if (owner > 0) {
-      try { live = alive(owner) !== false; } catch { live = true; }
-    }
-    for (const file of listPluginShadows(path, { readdir, stat, onError, includeSessionKey })) {
+    const live = alive && sessionDirLive(path, alive);
+    for (const file of listPluginShadows(path, { readdir, stat, onError, includeSessionKey, pendingDirs })) {
       // The directory and its owner define deletion authority. Raw tool output
       // is untrusted data and may itself start with a spine-session marker.
-      entries.push({ ...file, legacy: false, live, sessionKey: entry.name });
+      file.legacy = false;
+      file.live = live;
+      file.sessionKey = entry.name;
+      entries.push(file);
     }
   }
   return entries;
@@ -4520,7 +4526,10 @@ function rotateShadowLocked({
   }
   shadowUsage = null;
   let complete = true;
-  const files = listShadowEntries(root, alive, { readdir, stat, onError() { complete = false; } });
+  // Charge every file on every shared admission. Directory names also tell us
+  // where sidecars might need sweeping; owner liveness only matters for cleanup.
+  const pendingDirs = new Set();
+  const files = scanShadowEntries(root, null, { readdir, stat, onError() { complete = false; } }, pendingDirs);
   const protect = new Set([protectPath, ...protectPaths].filter(Boolean).map((path) => {
     try { return join(realDirectory(dirname(path)), basename(path)); } catch { return resolve(path); }
   }));
@@ -4532,7 +4541,7 @@ function rotateShadowLocked({
   // non-exclusive shared/recovered lock, unlinking a marker by pathname can
   // race with a concurrent writer creating a fresh live marker at that path.
   if (!sharedOverlap && readdir === readdirSync && unlink === unlinkSync) {
-    sweepOrphanPendingSidecarsLocked(root, sessionPath, current, alive, sharedOverlap, recoveredOwner, protect);
+    sweepOrphanPendingSidecarsLocked(pendingDirs, sessionPath, alive, sharedOverlap, recoveredOwner, protect);
   }
   let used = files.reduce((sum, file) => sum + file.size, 0);
   const validBytes = [used, incomingBytes, cap].every(Number.isSafeInteger) && used >= 0 && incomingBytes >= 0 && cap > 0;
@@ -4558,6 +4567,7 @@ function rotateShadowLocked({
   const legacy = [];
   const dead = [];
   const mine = [];
+  const liveSiblings = new Map();
   const checkRawPins = Number.isSafeInteger(protectCurrentRawAfterSeq);
   const checkPinRing = Number.isSafeInteger(protectCurrentRawPinRing);
   const pinState = checkRawPins ? readRawPins(sessionPath) : null;
@@ -4593,7 +4603,10 @@ function rotateShadowLocked({
     } else if (!file.legacy) {
       // Under a non-exclusive shared/recovered lock, never reclaim sibling
       // session files: the sibling could revive between the owner check and unlink.
-      if (sharedOverlap || file.live || sessionDirLive(dirname(file.path), alive)) continue;
+      if (sharedOverlap) continue;
+      const dir = dirname(file.path);
+      if (!liveSiblings.has(dir)) liveSiblings.set(dir, sessionDirLive(dir, alive));
+      if (liveSiblings.get(dir) || sessionDirLive(dir, alive)) continue;
     }
     if (file.legacy) legacy.push(file);
     else if (file.sessionKey === current) mine.push(file);
