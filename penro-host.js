@@ -1,5 +1,6 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
+import { agentLoopMarkers } from "./adapter.js";
 import { hybridSettings } from "./settings.js";
 import { MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
@@ -142,19 +143,20 @@ function sessionController(engine, agent, pairing) {
 // Cordis waterfall next() takes *no* arguments. Changing the request inside a
 // listener cannot change the final closure. Intercept the one instance dispatch
 // immediately before the waterfall, preserving the host's prepared registration.
-function wrap(llm, engines, pairing) {
+function wrap(llm, engines, pairing, markers) {
   const key = typeof llm.streamWithRegistration === "function" ? "streamWithRegistration" : "stream";
   const descriptor = Object.getOwnPropertyDescriptor(llm, key);
   const dispatch = llm[key];
   function wrapped(options, ...rest) {
     let request = options;
-    if (options?.sessionId && Array.isArray(options.messages) && pairing.isAgentLoopRequest?.(options)) {
+    if (options?.sessionId && Array.isArray(options.messages) && markers.isAgentLoopRequest?.(options)) {
       for (const engine of engines) {
         const state = engine.sessionState.get(options.sessionId);
         const agent = pairing.liveAgent(state);
         if (!agent || !owns(engine, agent)) continue;
         try {
           const controller = sessionController(engine, agent, pairing);
+          controller.l3SinceAttach.requests++;
           if (paused(state) || engine.appendOnlyGuard(agent, options) || !hybridSettings(engine.liveConfig).stageFold) {
             controller.invalidateGrant();
             controller.configure(agent, options);
@@ -167,7 +169,8 @@ function wrap(llm, engines, pairing) {
               source: { kind: "live-compact-notice" },
             });
             const messages = Object.freeze([...options.messages, notice]);
-            request = Object.freeze(pairing.markAgentLoopRequest({ ...options, messages }));
+            request = Object.freeze(markers.markAgentLoopRequest({ ...options, messages }));
+            controller.l3SinceAttach.notices++;
           }
         } catch (error) {
           engine.ctx.logger?.warn?.("Live Compact notice unavailable: " + error.message);
@@ -235,7 +238,10 @@ export function installHybrid(engine, pairing) {
   let unwrap;
   try {
     const llm = engine.hostService("llm");
-    if (typeof llm?.stream === "function") unwrap = join(streams, llm, engine, (l, set) => wrap(l, set, pairing));
+    if (typeof llm?.stream === "function") unwrap = join(streams, llm, engine, (service, set) => {
+      const markers = agentLoopMarkers(engine.hostService("pluginPackages"), pairing, engine.ctx.logger);
+      return wrap(service, set, pairing, markers);
+    });
   } catch (error) {
     remove();
     throw error;

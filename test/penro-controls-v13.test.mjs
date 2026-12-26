@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import Engine from "../index.js";
 import { owns } from "../penro-host.js";
-import { persist, setup } from "./helpers/hybrid.mjs";
+import { outerCall, persist, setup } from "./helpers/hybrid.mjs";
 import { bindStats, recordLocalCut, restoreStats } from "../penro-history.js";
 import { readControls, changeControls, observePrompt } from "../penro-controls.js";
 import { hybridSettings, engineConfig } from "../settings.js";
@@ -224,6 +224,42 @@ test("per-session state resists sanitized ID collisions and failed writes", asyn
   process.env.SPINE_SHADOW_DIR = blocked;
   assert.throws(() => changeControls(a, null, "unfreeze"));
   assert.equal(a.frozen, true);
+});
+
+test("status distinguishes L3 requests, policy decisions, notices and actual checkpoints", async t => {
+  const x = await setup(t);
+  const run = await commands(x);
+  const report = async () => JSON.parse((await run("status")).text.slice("Live Compact ".length));
+  x.begin();
+  const empty = { requests: 0, evaluations: 0, notices: 0, submissions: 0, commits: 0 };
+  x.llm.stream({ sessionId: x.session.id, messages: [] });
+  assert.deepEqual((await report()).l3SinceAttach, empty);
+  for (let i = 0; i < 3; i++) x.round("work" + i, "completed verification\n".repeat(600));
+  x.end();
+  x.begin("next phase");
+  const opts = { contextWindow: 3000 };
+  await run("freeze");
+  assert.equal(x.notice(opts).messages.length, 0);
+  await run("unfreeze");
+  assert.deepEqual((await report()).l3SinceAttach, { ...empty, requests: 1 });
+  const notice = x.notice(opts).messages.at(-1).content[0].text;
+  assert.match(notice, /<live_compact_notice>/);
+  const offered = { ...empty, requests: 2, evaluations: 1, notices: 1 };
+  assert.deepEqual((await report()).l3SinceAttach, offered);
+  const ids = [...x.controller().grant.spans.keys()];
+  const outer = outerCall(x);
+  const fold = changes => x.context({ action: "fold", changes }, outer.exec);
+  await assert.rejects(fold([{ start_id: "no-such-group", text: "invalid" }]));
+  assert.deepEqual((await report()).l3SinceAttach, { ...offered, submissions: 1 });
+  await fold([{ start_id: ids[0], end_id: ids.at(-1), text: "Completed verification." }]);
+  outer.finish();
+  const done = await report();
+  assert.deepEqual(done.l3SinceAttach, { ...offered, submissions: 2, commits: 1 });
+  assert.equal(done.folds, 1);
+  x.engine.dropSessionState(x.session.id);
+  const restored = await report();
+  assert.deepEqual(restored.l3SinceAttach, empty);
+  assert.equal(restored.folds, 1);
 });
 
 test("status combines real prompt counters and does not leak other sessions", async t => {
