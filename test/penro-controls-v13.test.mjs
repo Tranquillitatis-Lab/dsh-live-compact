@@ -269,6 +269,105 @@ async function dock(x) {
   return { request, routes };
 }
 
+test("stored sessions keep a read-only dock without waking an agent or replaying history", async t => {
+  const x = await setup(t);
+  const { request } = await dock(x);
+  const id = x.session.id;
+  let active, reads = 0, snapshot = { header: { id, cwd: process.cwd() } };
+  const host = x.engine.hostService.bind(x.engine);
+  x.engine.hostService = key => key === "agents" ? { get: () => active } :
+    key === "sessionPersistence" ? { stat: async () => { reads++; return snapshot; } } : host(key);
+  x.engine.dropSessionState(id);
+  assert.equal((await request(null, null, id, { kind: "guest" })).statusCode, 403);
+  assert.equal((await request("freeze")).statusCode, 404);
+  assert.equal(reads, 0);
+  const stored = await request();
+  assert.equal(stored.statusCode, 200);
+  assert.deepEqual(stored.body, { sessionId: id, cold: true });
+  assert.equal(x.engine.sessionState.has(id), false);
+  const valid = snapshot;
+  for (snapshot of [undefined, { header: { id } }, { header: { ...valid.header, id: "other" } },
+    { header: { ...valid.header, origin: "subagent" } }, { ...valid, formatStatus: "migration-required" }]) {
+    assert.equal((await request()).statusCode, 404);
+  }
+  snapshot = valid;
+  x.engine.liveConfig = { showStatusPill: false };
+  assert.equal((await request()).statusCode, 404);
+  x.engine.liveConfig = {};
+  active = x.agent;
+  assert.equal((await request()).body.sessionTotals, true);
+  active = undefined; // A weak reference may still point to the disposed agent.
+  assert.equal((await request()).body.cold, true);
+  assert.equal((await request("disable")).statusCode, 404);
+  assert.equal(x.engine.stateFor(x.agent).enabled, true);
+});
+
+test("a live takeover wins a pending storage lookup, without taking controls from another engine", async t => {
+  const x = await setup(t);
+  const { request } = await dock(x);
+  let active, finish;
+  const host = x.engine.hostService.bind(x.engine);
+  x.engine.hostService = key => key === "agents" ? { get: () => active } :
+    key === "sessionPersistence" ? { stat: () => new Promise(resolve => { finish = resolve; }) } : host(key);
+  const pending = request();
+  active = x.agent;
+  finish(undefined);
+  assert.equal((await pending).body.sessionTotals, true);
+  active = { ...x.agent, ctx: { get: () => ({}) } };
+  assert.equal((await request()).statusCode, 404);
+});
+
+test("polls do not replay an unreadable prefix forever; explicit status can retry", async () => {
+  let attempts = 0;
+  const session = { id: "stored", seq: 1, readEvents: async () => ++attempts === 1 ? [] : [{ seq: 0 }] };
+  const state = { key: session.id };
+  bindStats(state, session);
+  const poll = () => restoreStats(state, session, {}, null, { dock: true });
+  assert.equal(await poll(), false);
+  assert.equal(await poll(), false);
+  assert.equal(attempts, 1);
+  assert.equal(await restoreStats(state, session, {}), true);
+  assert.equal(await poll(), true);
+  assert.equal(attempts, 2);
+});
+
+test("large dock restores yield, share work, and merge live updates without blocking first paint", async t => {
+  const x = await setup(t, { localCut: false });
+  x.begin();
+  for (let i = 0; i < 500; i++) x.round("long-" + i, "small");
+  x.end();
+  const { request } = await dock(x);
+  x.engine.dropSessionState(x.session.id);
+  const state = x.engine.stateFor(x.agent);
+  const measure = x.meter.measure.bind(x.meter);
+  const read = x.session.readEvents?.bind(x.session) ??
+    ((from, to) => x.session.snapshotEvents().slice(from, to));
+  let reads = 0, prices = 0, yielded = false;
+  x.session.readEvents = (...args) => {
+    if (++reads === 1) setImmediate(() => { yielded = true; });
+    else assert.ok(yielded);
+    return read(...args);
+  };
+  x.meter.measure = (...args) => { prices++; return measure(...args); };
+  const [a, b] = await Promise.all([request(), request()]);
+  assert.equal(a.body.restoring, true);
+  assert.deepEqual(a.body, b.body);
+  assert.equal(a.body.offloads, undefined);
+  assert.equal(prices, 0);
+  assert.equal(reads, 0);
+  recordLocalCut(state, x.session, 198);
+  assert.ok(await state.statsPrefix.pending);
+  const done = (await request()).body;
+  assert.ok(yielded);
+  assert.equal(reads, Math.ceil(state.statsPrefix.end / 1024));
+  assert.equal(done.sessionTotals, true);
+  assert.equal(done.cuts, 1);
+  assert.equal(done.savedByLayer.cuts, 198);
+  const scanned = reads;
+  await request();
+  assert.equal(reads, scanned);
+});
+
 test("dock and slash share live cut totals across engines on the same session (#157)", async t => {
   const x = await setup(t);
   const run = await commands(x);

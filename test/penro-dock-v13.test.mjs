@@ -482,6 +482,32 @@ test("session changes abort pending reads and mutations and reject their late re
   client.unmount();
 });
 
+test("the cold dock uses host pressure, stays read-only and switches to live counts in place", async () => {
+  const client = clientHarness({ language: "zh" });
+  const id = "session-a";
+  const props = { ...liveProps(id, false), useProjection: key => key === "contextPressure"
+    ? { projectedTokens: 12500, contextWindow: 128000 } : undefined };
+  client.render(props);
+  client.respond(0, { sessionId: id, cold: true });
+  await client.flush();
+  assert.match(textOf(client.tree()), /12.5K/);
+  const panel = await openPanel(client);
+  assert.match(textOf(panel), /发送消息/);
+  assert.match(textOf(panel), /128K/);
+  assert.doesNotMatch(textOf(panel), /本会话累计|暂停压缩|禁用本会话|自动调节/);
+  client.render({ ...props, ...liveProps(id, true) });
+  client.respond(1, { sessionId: id, restoring: true });
+  await client.flush();
+  assert.match(textOf(client.tree()), /正在恢复/);
+  assert.doesNotMatch(textOf(client.tree()), /缓存命中率|本会话累计|NaN|undefined/);
+  client.tick();
+  client.respond(2, snapshot(id, { sessionTotals: true }));
+  await client.flush();
+  assert.match(textOf(client.tree()), /本会话累计/);
+  assert.ok(button(client.tree(), "暂停压缩"));
+  client.unmount();
+});
+
 test("hidden documents pause polling and unavailable sessions hide the pill", async () => {
   const client = await readyClient();
   client.document.hidden = true;
