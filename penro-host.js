@@ -45,15 +45,24 @@ const parameters = {
   },
 };
 
-export function owns(engine, agent) {
-  if (!agent?.session?.id || engine.disposed || engine.standDown()) return false;
+function compactionOwner(agent) {
   // In 0.3 the Agent's scope can see the global provider while its preset
   // owns a separate service. Follow the Agent's bound revision across HMR.
-  const ctx = agent.ctx;
-  const active = typeof ctx?.get === "function"
+  const ctx = agent?.ctx;
+  return typeof ctx?.get === "function"
     ? ctx.get("agentPresets")?.serviceFor?.(agent, "compaction") ?? ctx.get("compaction")
     : ctx?.compaction;
-  return original(active) === original(engine);
+}
+
+export function owns(engine, agent) {
+  if (!agent?.session?.id || engine.disposed || engine.standDown()) return false;
+  return original(compactionOwner(agent)) === original(engine);
+}
+
+// Automatic hooks are broadcast. Detached agents may have no service lookup.
+export function ownedElsewhere(engine, agent) {
+  const owner = compactionOwner(agent);
+  return owner != null && original(owner) !== original(engine);
 }
 
 function register(tools, engines, pairing) {

@@ -13,7 +13,7 @@
  * Above 650000, small cuts stop for the host gate.
  */
 import { appendOnlyReason } from "./penro-route.js";
-import { installHybrid, installControls, owns } from "./penro-host.js";
+import { installHybrid, installControls, owns, ownedElsewhere } from "./penro-host.js";
 import { bindControls as bindSessionControls, paused, readControls } from "./penro-controls.js";
 import { appendCutCheckpoint, bindStats, observePrompt, recordLocalCut } from "./penro-history.js";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -2711,7 +2711,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       });
       ctx.on("agent/status", ({ agent, status }) => {
         if (status !== "idle" || !hybridSettings(this.liveConfig).localCut) return;
-        if (this.standDown?.()) return;
+        if (this.standDown?.() || ownedElsewhere(this, agent)) return;
         const state = this.stateFor(agent);
         if (paused(state) || state.turnEndScheduled) return;
         const events = agent.session.snapshotEvents();
@@ -2726,7 +2726,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       });
       ctx.on("agent/pre-step", async (event, next) => {
         const { agent, signal } = event;
-        if (this.stateFor(agent).enabled === false) return next?.();
+        if (ownedElsewhere(this, agent) || this.stateFor(agent).enabled === false) return next?.();
         await this.waitForMaintenance(agent, signal);
         if (typeof next !== "function") return;
         const settings = hybridSettings(this.liveConfig);
@@ -2756,6 +2756,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         }
       }, { prepend: true });
       ctx.on("agent/turn-stopping", async ({ agent, signal, turn }) => {
+        if (ownedElsewhere(this, agent)) return;
         await this.runTurnStoppingMaintenance(agent, signal, turn);
       });
     } catch (error) {
@@ -2958,7 +2959,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   startTurnMaintenance(agent, events = agent.session.snapshotEvents()) {
     if (!hybridSettings(this.liveConfig).localCut) return false;
-    if (this.standDown?.()) return;
+    if (this.standDown?.() || ownedElsewhere(this, agent)) return;
     const state = this.stateFor(agent);
     if (paused(state)) return false;
     const boundaryCompleted = Number.isInteger(state.turnEndSeq) && state.turnEndSeq >= 0;
@@ -4675,7 +4676,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   // A switch can bypass compactIfNeeded. Scope both paths to a fresh
   // operation signal, even when concurrent agents share the caller signal.
   async compactPressure(agent, header, signal, requireBelowThreshold, summaryPaused = false) {
-    if (this.standDown?.()) return null;
+    if (this.standDown?.() || ownedElsewhere(this, agent)) return null;
     this.ensurePruneGuard();
     const target = requireBelowThreshold ? modelRoute(header?.config) : undefined;
     if (requireBelowThreshold && !target) throw new Error("spine: incomplete model switch target");
@@ -4833,7 +4834,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   async compactIfNeeded(agent, trigger, signal) {
-    if (this.standDown?.()) return null;
+    if (this.standDown?.() || ownedElsewhere(this, agent)) return null;
     const state = this.stateFor(agent);
     const session = agent.session;
     const target = trigger === "pressure" ? session.requestHeader?.()?.config : undefined;

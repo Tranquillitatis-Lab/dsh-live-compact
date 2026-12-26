@@ -646,13 +646,13 @@ async function preset102(t, { native = false } = {}) {
       return import(name);
     },
   };
-  async function register(id) {
+  async function register(id, config = {}) {
     const rows = [{
       id: "compaction", name: "cordis:group", group: true,
       isolate: { compaction: true, toolResultPruner: true },
       config: [
         { id: "off", name: STOCK_ENGINE, disabled: true },
-        { id: "basic", name: native ? "dsh-live-compact" : STOCK_ENGINE, config: { thresholdRatio: 0.6, ...(id === "fish" ? { retainTokens: 1024 } : { retainRatio: 0.05 }) } },
+        { id: "basic", name: native ? "dsh-live-compact" : STOCK_ENGINE, config: { thresholdRatio: 0.6, ...(id === "fish" ? { retainTokens: 1024 } : { retainRatio: 0.05 }), ...config } },
         { id: "cmd", name: "@deepseek-ai/dsh-command-compact" },
         { id: "pruner", name: "@deepseek-ai/dsh-compaction-tool-result-pruner" },
       ],
@@ -913,6 +913,38 @@ function verify102(x, p, changed) {
   }
   assert.equal(x.info.filter(s => s.includes(p.id) && s.includes("dsh-live-compact")).length, 1);
 }
+
+test("#195: automatic hooks follow the mounted preset, not a lower global threshold", async t => {
+  const x = await preset102(t);
+  const root = new Spine(x.ctx, { auto: true, thresholdRatio: 0.2, headroomTokens: 0, retainTokens: 1024, maxTokens: 4096 });
+  await root.answeredRoute;
+  const p = await x.register("standard", { maxTokens: 16000 });
+  await x.install();
+  await settle102();
+  const owner = p.group.ctx.get("compaction");
+  assert.ok(owner instanceof Spine);
+  const raw = engine => engine[Symbol.for("cordis.original")] ?? engine;
+  assert.ok(raw(p.agent.ctx.get("compaction")) === raw(root));
+  assert.ok(raw(x.ctx.agentPresets.serviceFor(p.agent, "compaction")) === raw(owner));
+  root.engineFor = owner.engineFor = () => ({ engine: "cloud", source: "fixture" });
+  const step = () => x.ctx.waterfall("agent/pre-step",
+    { agent: p.agent, signal: x.signal, modelSelection: old, turn: 1, step: 3 }, async () => ({ kind: "enter" }));
+  x.round("between-thresholds", 50000);
+  x.round("tail", 3000);
+  const before = x.session.seq;
+  assert.deepEqual(await step(), { kind: "enter" });
+  assert.equal(x.session.seq, before);
+  assert.deepEqual(x.calls, []);
+
+  x.round("over-both", 85000);
+  x.round("retained", 15000);
+  assert.equal(await root.compactPressure(p.agent, { config: next }, x.signal, true), null);
+  assert.equal(await root.compactIfNeeded(p.agent, "context-overflow", x.signal), null);
+  assert.deepEqual(await step(), { kind: "enter" });
+  assert.equal(x.calls.length, 1);
+  const summary = x.session.snapshotEvents().find(e => e.type === "compaction/summary");
+  assert.equal(summary.data.maxTokens, 16000);
+});
 
 test("preset102: official /compact runs the rebound command and writes its decision", { timeout: 8000 }, async t => {
   const x = await preset102(t);
