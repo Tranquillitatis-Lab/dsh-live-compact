@@ -15,9 +15,11 @@
 import { replayEditScope, unrestricted } from "./penro-replay-boundary.js";
 export { registerReplayBoundary } from "./penro-replay-boundary.js";
 import { appendOnlyReason } from "./penro-route.js";
+import { pendingIngressMetrics } from "./penro-ingress.js";
 import { installHybrid, installControls, owns, ownsAutomatic } from "./penro-host.js";
 import { bindControls as bindSessionControls, paused, readControls } from "./penro-controls.js";
-import { appendCutCheckpoint, bindStats, observePrompt, recordLocalCut, recordNativeCompaction, withPendingNativeCompaction } from "./penro-history.js";
+import { appendCutCheckpoint, bindStats, observeNativeStep, observePrompt, recordLocalCut,
+  recordNativeCompaction, withPendingNativeCompaction } from "./penro-history.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -28,7 +30,7 @@ import { isDeepStrictEqual } from "node:util";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { observeBatch, observeUsage } from "./penro-economics.js";
-import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
+import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext, usesWindowPressure } from "./adapter.js";
 import { DEFAULTS, ENGINE_DEFAULTS, configSnapshot, engineConfig, finite, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings, turnEndGainSetting } from "./settings.js";
 import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, hasPruneMarker, prunedTextContradictsOriginal, rawExcerptText, rawName, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
@@ -227,6 +229,18 @@ function initialContextKind(message) {
   }
 }
 
+function initialTask(source) {
+  return source?.kind === "user" ||
+    (source?.kind === "agent-message" && source.form === "relay" && nonempty(source.senderSessionId));
+}
+
+// Describe the committed order, not the decision returned to the waterfall.
+// Another listener can still change which messages the host admits.
+function firstStepKind(message) {
+  if (message?.role !== "user" || !nonempty(message.id)) return;
+  return initialTask(message.source) ? "task" : initialContextKind(message);
+}
+
 function orderFirstStep(engine, event, decision) {
   try {
     if (decision?.kind !== "enter" || event.signal?.aborted || !owns(engine, event.agent)) return decision;
@@ -238,8 +252,7 @@ function orderFirstStep(engine, event, decision) {
     const source = task?.source;
     if (!Array.isArray(event.messages) || event.messages.length !== 1 || task?.role !== "user" || !nonempty(task.id) ||
         !Array.isArray(input) || input[0] !== task || input.length < 2 || input.length > 5) return decision;
-    if (source?.kind !== "user" &&
-        !(source?.kind === "agent-message" && source.form === "relay" && nonempty(source.senderSessionId))) return decision;
+    if (!initialTask(source)) return decision;
     const blocks = new Map();
     const ids = new Set([task.id]);
     for (const message of input.slice(1)) {
@@ -346,6 +359,7 @@ async function loadPiAiCatalog() {
 }
 
 const { BasicCompactionEngine } = await loadBase();
+const windowPressure = usesWindowPressure();
 const { CompactionId, toolPairingBalancedAfter, toolPairingBalancedBefore } = await loadCompaction();
 const { createUserMessage, isAgentLoopRequest, markAgentLoopRequest } = await loadLlm();
 
@@ -476,10 +490,13 @@ function pressureFields(config, route, window, reserve = route?.maxTokens) {
   const thresholdRatio = policy?.thresholdRatio ?? config.thresholdRatio;
   const headroomTokens = policy?.headroomTokens ?? config.headroomTokens;
   const maxTokens = policy?.maxTokens ?? config.maxTokens;
-  const fields = { thresholdRatio, headroomTokens, maxTokens };
+  const minSummaryTokens = policy?.minSummaryTokens ?? config.minSummaryTokens;
+  const fields = { thresholdRatio, headroomTokens, maxTokens, minSummaryTokens };
   if (!Number.isSafeInteger(window) || window <= 0 || !Number.isSafeInteger(reserve) || reserve < 0) return fields;
   const messageBudgetTokens = window - reserve;
-  const thresholdTokens = Math.floor(Math.min(window * thresholdRatio, messageBudgetTokens - headroomTokens));
+  // Since 0.4 RC, only ratio retention uses the message budget.
+  const pressureBudget = windowPressure ? window : messageBudgetTokens;
+  const thresholdTokens = Math.floor(Math.min(window * thresholdRatio, pressureBudget - headroomTokens));
   const retention = policy?.retainRatio != null || policy?.retainTokens != null ? policy : config;
   const retainTokens = (policy?.retainTail ?? config.retainTail) === false ? 0 :
     retention.retainTokens ?? Math.floor(messageBudgetTokens * retention.retainRatio);
@@ -499,21 +516,31 @@ function implicitPressureDefaults(engine, route) {
   const live = configSnapshot(engine.liveConfig);
   if (policy?.headroomTokens != null || engine.config.headroomTokens !== ENGINE_DEFAULTS.headroomTokens ||
       (live.headroomTokens != null && !live.implicitHeadroomTokens) || finite(process.env.SPINE_HEADROOM_TOKENS) != null) return;
-  return { implicitMax: policy?.maxTokens == null && live.maxTokens == null };
+  // Basic RC validates the fitted summary output at the pressure line.
+  // Allow a quarter of the remaining room for pricing error (at most 32K).
+  const dedicated = policy?.summarizationProvider ?? engine.config.summarizationProvider;
+  const sameModel = !dedicated || forceCurrentModel(engine.liveConfig);
+  const min = windowPressure && sameModel ? (policy?.minSummaryTokens ?? engine.config.minSummaryTokens ?? 0) : 0;
+  const minRoom = min + Math.min(32768, Math.ceil(min / 3));
+  return { implicitMax: policy?.maxTokens == null && live.maxTokens == null, minRoom };
 }
 
 // Share the exact capacity and validity checks between Basic's pressure
 // receiver, ingress and deferral. Only scan replay when the line can move.
 function effectivePressureConfig(engine, agent, defaults, base, window) {
+  if (!defaults) return engine.config;
   const budget = base.messageBudgetTokens;
-  const effective = Math.min(base.headroomTokens, Math.max(16384, Math.floor(budget * 0.15)));
-  if (defaults && budget > base.headroomTokens && base.retainTokens < base.thresholdTokens &&
+  if (budget <= 0) return engine.config;
+  const effective = Math.min(base.headroomTokens, Math.max(16384, defaults.minRoom, Math.floor(budget * 0.15)));
+  if ((windowPressure ? window : budget) > base.headroomTokens && base.retainTokens < base.thresholdTokens &&
       effective < base.headroomTokens && base.thresholdTokens < Math.floor(window * base.thresholdRatio) &&
       engine.appendOnlyGuard(agent)) {
     // Basic normally derives the output cap from headroom at construction.
     // Preserve explicit user/policy caps, even ones equal to the old default.
+    // Basic validates the minimum even when a dedicated model summarizes.
+    const cap = Math.max(effective, base.minSummaryTokens ?? 0);
     return Object.freeze({ ...engine.config, headroomTokens: effective,
-      ...(defaults.implicitMax ? { maxTokens: Math.min(base.maxTokens, effective) } : {}) });
+      ...(defaults.implicitMax ? { maxTokens: Math.min(base.maxTokens, cap) } : {}) });
   }
   return engine.config;
 }
@@ -707,7 +734,7 @@ const shadowWorkers = new Map();
 function shadowWorkerFor(root) {
   const key = String(root);
   let entry = shadowWorkers.get(key);
-  if (entry) return entry;
+  if (entry && !entry.retiring) return entry;
   // DSH Tauri starts the host with --input-type=module --eval. Passing a
   // filtered execArgv array makes Node re-parse host-only V8 flags such as
   // --max-old-space-size and can throw ERR_WORKER_INVALID_EXEC_ARGV. An eval
@@ -734,13 +761,17 @@ function shadowWorkerFor(root) {
     recoverTimedOutShadowWorker(key, ownerToken);
     throw error;
   }
-  entry = { worker, root: key, ownerToken, nextId: 1, pending: new Map(), idleTimer: null, recoveryTimer: null, retired: false, timedOut: false, inflightTasks: 0, inflightBytes: 0, waiters: [] };
+  entry = {
+    worker, root: key, ownerToken, owners: new Set(), retiring: false, retired: false,
+    nextId: 1, pending: new Map(), waiters: [], inflightTasks: 0, inflightBytes: 0,
+    idleTimer: null, recoveryTimer: null, timedOut: false,
+  };
   const removeEntry = () => {
     if (shadowWorkers.get(key) === entry) shadowWorkers.delete(key);
   };
   entry.removeEntry = removeEntry;
   const scheduleIdleExit = () => {
-    if (entry.retired || entry.pending.size || entry.idleTimer) return;
+    if (entry.retired || entry.pending.size || entry.waiters.length || entry.idleTimer) return;
     entry.idleTimer = setTimeout(() => {
       entry.idleTimer = null;
       if (entry.pending.size) return;
@@ -832,7 +863,7 @@ function shadowWorkerFor(root) {
   });
   worker.on("error", (error) => fail(error));
   worker.on("exit", (code) => {
-    if (entry.pending.size || (!entry.retired && code !== 0)) {
+    if (entry.pending.size || entry.waiters.length || (!entry.retired && code !== 0)) {
       fail(Object.assign(new Error(`spine: shadow worker exited ${code}`), { code: "ESHADOWWORKER" }));
     } else {
       entry.retired = true;
@@ -947,6 +978,8 @@ function drainShadowWaiters(entry) {
   if (!entry || entry.retired) return;
   while (entry.waiters.length && entry.inflightTasks < SHADOW_WORKER_MAX_INFLIGHT_TASKS) {
     const waiter = entry.waiters[0];
+    if (waiter.deferred) return;
+    // An oversized head may run alone once the window is empty.
     if (entry.inflightTasks > 0 && entry.inflightBytes + waiter.bytes > SHADOW_WORKER_MAX_INFLIGHT_BYTES) return;
     entry.waiters.shift();
     dispatchShadowTask(entry, waiter.payload, waiter.task);
@@ -969,64 +1002,72 @@ function failShadowWaiters(entry, error) {
   }
 }
 
-// Engine dispose: retire every pooled worker. Queued
-// waiters fail immediately; in-flight writes are awaited via allSettled before
-// terminate so no write is lost mid-flight. Bounded by the 30s task timeout.
-function retireShadowWorkerEntry(entry) {
-  if (!entry || entry.retired) return Promise.resolve();
-  failShadowWaiters(entry, Object.assign(new Error("spine: shadow worker retired"), { code: "ESHADOWWORKER" }));
-  const promises = [];
-  for (const task of entry.pending.values()) {
-    if (task?.promise) promises.push(task.promise);
+function shadowWorkerTasks(entry) {
+  return [...entry.pending.values(), ...entry.waiters.map(waiter => waiter.task)];
+}
+
+// Close admission synchronously. Already accepted waiters (including deferred
+// metrics) still dispatch on this FIFO until it drains or the worker fails.
+async function retireShadowWorkerEntry(entry) {
+  entry.retiring = true;
+  entry.removeEntry();
+  while (entry.pending.size || entry.waiters.length) {
+    await Promise.allSettled(shadowWorkerTasks(entry).map(task => task.promise));
+    // A timed-out write can still own the rotation lock. Leave it to recovery
+    // or a late acknowledgement, without spinning on its rejected promise.
+    if (entry.retired || entry.timedOut) return;
   }
-  return (async () => {
-    if (promises.length) await Promise.allSettled(promises);
-    if (entry.retired) return;
-    entry.retired = true;
-    if (entry.idleTimer) {
-      clearTimeout(entry.idleTimer);
-      entry.idleTimer = null;
-    }
-    if (entry.recoveryTimer) {
-      clearTimeout(entry.recoveryTimer);
-      entry.recoveryTimer = null;
-    }
-    entry.pending.clear();
-    resetShadowWindow(entry);
-    entry.removeEntry?.();
-    entry.worker.terminate()
-      .then(() => recoverTimedOutShadowWorker(entry.root, entry.ownerToken))
-      .catch(() => {});
-  })();
+  entry.retired = true;
+  if (entry.idleTimer) clearTimeout(entry.idleTimer);
+  entry.idleTimer = null;
+  await entry.worker.terminate()
+    .then(() => recoverTimedOutShadowWorker(entry.root, entry.ownerToken))
+    .catch(() => {});
 }
 
-function retireAllShadowWorkers() {
-  const entries = [...shadowWorkers.values()];
-  if (!entries.length) return Promise.resolve();
-  return Promise.all(entries.map((entry) => retireShadowWorkerEntry(entry)));
+function releaseShadowWorkers(owner) {
+  const closing = [];
+  for (const entry of shadowWorkers.values()) {
+    if (!entry.owners.delete(owner)) continue;
+    if (!entry.owners.size) closing.push(retireShadowWorkerEntry(entry));
+    else {
+      // A sibling still owns this FIFO. Only wait for our own accepted work.
+      const own = shadowWorkerTasks(entry).filter(task => task.owner === owner);
+      closing.push(Promise.allSettled(own.map(task => task.promise)));
+    }
+  }
+  return Promise.all(closing);
 }
 
-function runShadowWorker(payload, onMainThreadReclaim = null) {
+function runShadowWorker(engine, payload, onMainThreadReclaim = null) {
+  if (engine.disposed) {
+    return Promise.reject(Object.assign(new Error("spine: engine disposed"), { code: "ESHADOWWORKER" }));
+  }
   const entry = shadowWorkerFor(payload.shadow);
   if (entry.timedOut) {
     return Promise.reject(Object.assign(new Error("spine: shadow worker is finishing a timed-out transaction"), { code: "ESHADOWWORKER" }));
   }
+  entry.owners.add(engine.shadowWorkerOwner);
   if (entry.idleTimer) {
     clearTimeout(entry.idleTimer);
     entry.idleTimer = null;
     entry.worker.ref?.();
   }
   const bytes = Buffer.byteLength(payload?.body ?? "");
-  const task = { resolve: null, reject: null, timer: null, timedOut: false, bytes, released: false, promise: null, onMainThreadReclaim };
+  const task = { owner: engine.shadowWorkerOwner, timer: null, timedOut: false, bytes, released: false, onMainThreadReclaim };
   const promise = new Promise((resolve, reject) => {
     task.resolve = resolve;
     task.reject = reject;
-    if (entry.inflightTasks >= SHADOW_WORKER_MAX_INFLIGHT_TASKS ||
-      (entry.inflightTasks > 0 && entry.inflightBytes + bytes > SHADOW_WORKER_MAX_INFLIGHT_BYTES)) {
-      entry.waiters.push({ payload, bytes, task });
-      return;
-    }
-    dispatchShadowTask(entry, payload, task);
+    // Only the head may claim capacity, even if a later, smaller body fits.
+    // Reserve the FIFO position now, but let the host synchronously capture
+    // the accepted tool result before metrics start rotating the same root.
+    const waiter = { payload, bytes, task, deferred: payload.operation === "ingress-metrics" };
+    entry.waiters.push(waiter);
+    if (waiter.deferred) scheduleImmediate(() => {
+      waiter.deferred = false;
+      drainShadowWaiters(entry);
+    });
+    else drainShadowWaiters(entry);
   });
   task.promise = promise;
   return promise;
@@ -2632,6 +2673,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   pendingCatchups = new Map();
   pendingCatchupJobs = new Set();
   pendingCuts = new Set();
+  // A pool entry must not keep an engine or its session tables alive.
+  shadowWorkerOwner = Symbol();
   pruneHub = null;
   catalogCache = [];
   catalogPromise = null;
@@ -2822,13 +2865,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       ctx.effect(() => async () => {
         await Promise.allSettled([...this.pendingCuts, ...this.pendingCaptures, ...this.pendingCatchupJobs]);
         this.restorePruneGuard();
-        await retireAllShadowWorkers();
+        this.disposed = true;
+        await releaseShadowWorkers(this.shadowWorkerOwner);
         this.clearSessionTables();
       });
       const pairing = {
         before: toolPairingBalancedBefore, after: toolPairingBalancedAfter,
         genuineUser: (session, seq) => classifyUserEvent(session, seq).isGenuineUserBoundary,
-        createUserMessage, checkpoint: makeSpineCheckpoint, liveAgent: liveAgentOf,
+        createUserMessage, checkpoint: makeSpineCheckpoint, liveAgent: liveAgentOf, firstStepKind,
         isAgentLoopRequest, markAgentLoopRequest, visibleTodoUpdates, protectedTodoIndex,
       };
       const bindHybrid = () => {
@@ -2869,8 +2913,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           }
           this.noteEvent(session, event);
           const state = this.sessionState.get(session.id);
+          observeNativeStep(state, session, event);
           observeUsage(state, session, event);
-          observePrompt(state, event);
+          observePrompt(state, event, session);
           const penro = state?.penro;
           // Our checkpoint hooks apply the measured delta after append returns.
           // A synchronous session/event must not discard the provider baseline first.
@@ -2901,8 +2946,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           this.pendingCaptureKeys.add(key);
           let job;
           job = new Promise((resolve) => {
-            scheduleImmediate(() => {
+            scheduleImmediate(async () => {
               try {
+                let metrics;
+                while ((metrics = pendingIngressMetrics())) await metrics;
                 if (paused(state) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
                 if (!this.ownsSession(session)) return;
                 const current = this.cachedCaptureFor(session, event);
@@ -2995,6 +3042,42 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const peers = activeCompactionPeers(this.ctx);
     if (peers.length) warnCompactionStandDown(this.ctx);
     return peers.length > 0;
+  }
+
+  // Archive on the managed FIFO. No synchronous retry: a lost reply may still mean a committed pair.
+  async saveIngressAsync(agent, archive) {
+    if (this.disposed || this.standDown() || shadowAccessFused()) return;
+    const session = agent.session, sessionKey = session.id;
+    const state = this.sessionState.get(sessionKey);
+    if (!state || liveAgentOf(state) !== agent) return;
+    const shadow = shadowDirectory(), cap = shadowMaxBytes();
+    const saves = this.inflightSessionSaves ??= new Map();
+    saves.set(sessionKey, (saves.get(sessionKey) || 0) + 1);
+    try {
+      const pair = await runShadowWorker(this, {
+        operation: "ingress", shadow, cap, sessionKey, ...archive,
+        protection: this.shadowProtection(state, session),
+      });
+      if (!pair?.fileId || !pair.metaId) return;
+      return {
+        current: () => !this.disposed && agent.session === session && session.id === sessionKey &&
+          this.sessionState.get(sessionKey) === state && liveAgentOf(state) === agent &&
+          shadowDirectory() === shadow && shadowMaxBytes() === cap && !shadowAccessFused() &&
+          shadowFileIdentity(pair.file) === pair.fileId && shadowFileIdentity(pair.meta) === pair.metaId,
+        // Stage a write without dispatching it. Only the adopting hook may commit.
+        record: (details) => {
+          const protection = this.shadowProtection(state, session);
+          protection.protectPaths.push(pair.file, pair.meta);
+          const warn = () => this.ctx.logger?.warn?.("Live Compact metrics unavailable");
+          return () => runShadowWorker(this, { operation: "ingress-metrics", shadow, cap, sessionKey, details, protection })
+            .then((ok) => { if (!ok) warn(); }, warn);
+        },
+      };
+    } finally {
+      const left = (saves.get(sessionKey) || 1) - 1;
+      if (left) saves.set(sessionKey, left);
+      else saves.delete(sessionKey);
+    }
   }
 
   recordDecision(state, record = {}) {
@@ -3140,7 +3223,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     let state = this.sessionState.get(key);
     if (state) {
       if (state.statsPrefix?.session.deref() !== agent.session) bindSessionControls(state, agent.session);
-      bindStats(state, agent.session);
+      bindStats(state, agent.session, firstStepKind);
       state.liveAgent = toLiveRef(agent);
       this.sessionState.delete(key);
       this.sessionState.set(key, state);
@@ -3175,7 +3258,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       cardRawPaths: [],
       cardRawPathsStructured: false,
     };
-    bindStats(state, agent.session);
+    bindStats(state, agent.session, firstStepKind);
     bindSessionControls(state, agent.session);
     this.sessionState.set(key, state);
     this.enforceSessionLimits(key);
@@ -4345,6 +4428,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   async flushPendingCaptures(session = null, ids = null) {
+    const metrics = pendingIngressMetrics();
+    if (metrics) await metrics;
     if (!session) {
       if (!this.pendingCaptures?.size) return;
       await Promise.allSettled([...this.pendingCaptures]);
@@ -6897,7 +6982,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       const cap = shadowMaxBytes();
       const effectiveRotationIO = defaultRotationIO(shadow, warnKey, rotationIO);
       let handledOnMainThread = false;
-      const result = await runShadowWorker({
+      const result = await runShadowWorker(this, {
         shadow,
         file,
         body,

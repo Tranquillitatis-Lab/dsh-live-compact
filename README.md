@@ -13,6 +13,12 @@
 
 > 使用官方 **OpenAI Codex CLI / Desktop**、**Pi** 或 **Antigravity (`agy`)**？推荐同源插件：[codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact) · [pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact) · [agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact)
 
+## v1.3.4 更新摘要（2026-12-27）
+
+- 插件列表新增叠层图标。Web 面板可查看单个子代理的压缩统计，并分别显示本会话首步、直属子代理首步和原生压缩后首步的缓存读取。
+- 适配 DSH 0.4.0-rc.1 的窗口压力计算。默认摘要上限保留配置的最小输出量。
+- 超长工具输出归档和相应的决策日志写入移到后台队列。历史统计按批次计算跨段摘要合并的净节省量。
+
 ## v1.3.3 更新摘要（2026-12-27）
 
 - 根引擎和预设同时加载时，只有会话绑定的引擎执行自动压缩和维护。预设指定的摘要模型、输出上限和阈值随会话生效。感谢 @RechildIce 提供 #195 的完整复现。
@@ -42,15 +48,15 @@
 
 **方式一：DSH 应用内直接添加（桌面端 / Web 网页端推荐）**
 
-左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.3.3` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；检测到 `penro-loop`、`billion-context`、`dsh-lcm` 或 `dsh-compaction-weave` 正在加载或运行时，Live Compact 自动让位）。
+左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.3.4` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；检测到 `penro-loop`、`billion-context`、`dsh-lcm` 或 `dsh-compaction-weave` 正在加载或运行时，Live Compact 自动让位）。
 
 **方式二：命令行安装**
 
 `headless` 和 `web` 是独立的 profile，按需运行对应命令。两端都用就各装一次。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.3.3
-dsh plugin --profile web add dsh-live-compact@1.3.3
+dsh plugin --profile headless add dsh-live-compact@1.3.4
+dsh plugin --profile web add dsh-live-compact@1.3.4
 ```
 
 支持 DSH `>=0.2.0-rc.2 <0.3.0-0 || 0.2.2-rc.1 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <=0.4.0`。
@@ -62,7 +68,7 @@ dsh plugin --profile web add dsh-live-compact@1.3.3
 **全局 CLI（可选）** 可查看版本、用 `stats` 和 `stats --review` 检查小切、用 `economics` 分析用量，或用 `repair-v4` 修复旧会话。
 
 ```sh
-npm install -g dsh-live-compact@1.3.3
+npm install -g dsh-live-compact@1.3.4
 dsh-live-compact --version
 ```
 
@@ -88,15 +94,29 @@ dsh-live-compact --version
 
 点击 DSH Web 输入栏的叠层图标打开 **会话压缩**。栏中的两个数是当前用量和峰值；面板中的进度条按当前用量与上下文窗口计算。**缓存读取 / 统计输入** 展示命中率的分子和分母，只计算上报缓存读取量的请求。统计输入包含普通输入、缓存读取和缓存写入。
 
-Web 中尚未激活的历史会话可显示「待恢复」及宿主提供的上下文用量。面板只查询会话头，不启动 Agent。发送消息后会自动切换到当前会话的统计和设置。
+开启「首轮前缀优化」后，展开 **首轮前缀缓存**，可查看首个任务前有哪些稳定内容（工作区指令、技能目录），以及第一轮第一步最终完成请求的缓存读取量、输入量和命中率。失败重试、工具续步和后续轮次不会覆盖这条读数。首步数据已包含在上方会话统计中，覆盖整次请求，无法单独推算调整顺序带来的额外命中或费用节省。
+
+「未前置」表示任务排在稳定内容之前或没有可前置的内容。「未上报」表示已观察到前置顺序，但没有完整的缓存读数。服务商明确上报零读取时显示 0%。继承会话、首步中断、重试前替换上下文或记录不完整时显示「无法确认」。
+
+这行只统计当前会话，独立子代理各自记录。已开启优化时，即使当前预设仍沿用旧设置，面板也会保留已确认的首步读数。看到「当前预设未启用」时请检查预设覆盖并重新加载预设。看到「未收到统计」时请在更新插件后完全退出 DSH 再打开。首步没有读数时，面板不会用会话累计命中率代替。
+
+Web 中尚未激活的历史会话可显示「待恢复」及宿主提供的上下文用量。面板收起时只查询会话头，不启动 Agent。发送消息后会自动切换到当前会话的统计和设置。
 
 长历史按每页最多 1024 个事件分批恢复。面板先显示「正在恢复统计」，恢复结束后再展示累计值；读取失败则显示本次接管以来的计数，可使用 `/live-compact status` 重试。
 
 **本会话累计** 按当前会话保存的事件统计。重启、重新加载或回收会话状态后，第一次查看时从本会话历史恢复次数、预计节省量、历史输入峰值和缓存读数，后续只累加新操作。同一会话由多个引擎处理时，Web 面板和命令都按实际提交的小切计数，每次只计一次。分叉会话不重复统计从父会话继承的事件。历史不可读时暂时显示「本次接管以来」。
 
+启用「首轮前缀优化」后，分层统计里的 **最近压缩后首步** 显示最近一次原生压缩后首个完成请求的缓存命中率。展开可核对读取量和输入量。两种原生摘要都计入，摘要生成、本地小切、阶段折叠和中断的请求都不会覆盖读数。这里统计的是整个请求，已经包含在会话累计中。
+
 彩条按操作次数分段，表格分别列出 L1 入站归档、L2 本地小切、L3 阶段折叠的次数和预计节省的 token。原生压缩只计次数。`0` 表示已统计且为零，`—` 表示没有对应读数。历史节省量根据归档回执、替换前的 token 计量和当前计量器重估。
 
+**子代理首轮缓存** 只列直属子代理。点开这一行时读取一次，展开后可点「刷新」更新。按首步缓存读取量之和除以输入量之和计算合计命中率。只有前置记录和读数都完整的首步参与统计，真实的零命中也计入。子代理读数不会并入主会话累计。
+
+历史会话展开时通过宿主只读接口核对，不启动 Agent。插件最多统计 4,096 条事件，历史更长时仅核对首步，有宿主累计读数时另行标出。列表每个子代理最多核对开头 256 条事件。宿主可能会在打开历史记录时加载完整日志。
+
 面板显示当前生效的**压缩策略**和来源。默认的「自动调节」根据剩余空间、压缩成本和回读情况决定何时折叠。「跟随设置」表示使用插件当前的默认策略；「仅本会话」表示已指定会话策略。展开「高级设置」可查看复用间隔、预计回读概率，也可为对照实验选择论文基准或实验功能。点「恢复跟随设置」会清除本会话的指定策略，保留暂停状态。
+
+打开子代理会话可单独查看**子代理统计**。可继续对话且已由插件接管时，按钮只作用于这个子代理。单次任务和模式未确认的子代理只展示统计。暂时取不到插件明细时，面板使用 DSH 提供的本子代理上下文和累计用量，不推算节省量。
 
 点面板右下方的「暂停压缩」后，需要再点「确认暂停」才会生效；按 Esc 或点「取消」可放弃。恢复压缩只需点一次。面板仅在宿主支持 `conversation.composer.dock` 时显示，状态和操作接口都要求会话所有者身份。
 
@@ -333,7 +353,7 @@ V4 分叉回读：`read` 仍用原来的目标，不接受父会话路径或编�
 
 启动前也可设 `SPINE_LOCAL_CUT=0`。另两个开关对应 `SPINE_INGRESS_OFFLOAD` 和 `SPINE_STAGE_FOLD`。显式布尔配置优先，环境变量接受 `0/false/off/no` 和 `1/true/on/yes`，忽略大小写及首尾空白。仅设置 `SPINE_MID_TURN=0` 仍允许轮末小切。
 
-`ingressOffload` 和 `stageFold` 默认开启，可分别关闭。`ingressMinTokens` 默认值为 0，正整数可提高动态归档下限。配置项优先于 `SPINE_INGRESS_MIN_TOKENS`。`foldConservatism` 支持 `auto`、`standard`、`light` 和正数倍率。自动模式下 Flash 等轻量模型的成本倍率为 2，提示中附带保真要求。活跃工作触发倍率由 `activeWorkHysteresis` 控制，`paper-v1` 固定为 2。未提供精确费率时，Step-5 和 HY4-Flash 分别借用 Step-3.7-Flash 和 HY4-Preview 的参考值，仅用于策略估算。`dsh-live-compact stats --json` 显示各层累计计数。
+`ingressOffload` 和 `stageFold` 默认开启，可分别关闭。`ingressMinTokens` 默认值为 0，正整数可提高动态归档下限。配置项优先于 `SPINE_INGRESS_MIN_TOKENS`。`foldConservatism` 支持 `auto`、`standard`、`light` 和正数倍率。自动模式下 Flash 等轻量模型的成本倍率为 2，提示中附带保真要求。活跃工作触发倍率由 `activeWorkHysteresis` 控制，`paper-v1` 固定为 2。未提供精确费率时，Step-5 和 HY4-Flash 分别使用 Step-3.7-Flash 和 HY4 系列的参考费率，仅用于策略估算。`dsh-live-compact stats --json` 显示各层累计计数。
 
 ### 推理前缀受保护时，工具输出如何处理？
 
@@ -360,7 +380,7 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 各自宿主实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| 0.2.2-rc.1 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <=0.4.0`，headless / 网页端 / 桌面端) | `v1.3.3` | 默认融合动态归档、本地小切和阶段折叠，支持 `repair-v4` 修复旧会话 | `dsh plugin --profile headless add dsh-live-compact@1.3.3` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
+| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| 0.2.2-rc.1 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <=0.4.0`，headless / 网页端 / 桌面端) | `v1.3.4` | 默认融合动态归档、本地小切和阶段折叠，支持 `repair-v4` 修复旧会话 | `dsh plugin --profile headless add dsh-live-compact@1.3.4` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
 | **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.3.0` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 0.1.8 历史实测，整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 
 > DSH 每组含四模型的 80 场前端构建和 24 场后端排障。Pi 使用三模型 WebUniverse 固定 20 题，每组连续运行并持久化会话。任务集和会话方式不同，绝对通过率不宜跨宿主比较。
@@ -372,7 +392,7 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 
 **1.1.23**针对 [#98](https://github.com/Tranquillitatis-Lab/dsh-live-compact/issues/98) 适配 DSH 0.3。切换模型后如需官方摘要，可设置专用摘要路由。启用 forceCurrentModel 时优先使用当前选择。目标窗口不足时，请改用更大窗口，或关闭强制选项并指定可用的专用摘要模型。针对 [#101](https://github.com/Tranquillitatis-Lab/dsh-live-compact/issues/101)，切换模型时若压缩已无法继续缩短上下文，只有实测用量严格低于目标窗口扣除预留输出后的消息预算，才会放行。官方摘要仍可能重建系统提示，实际缓存命中取决于服务端。
 
-开发验证时，0.2 使用 `npm run test:gate` 和 `npm run test:compat41`。0.3 和 0.4 在隔离环境中安装对应版本的宿主依赖，运行 `npm run test:compat03` 和 `npm run test:issue104`。这些测试使用真实宿主组件和本地模拟的模型响应。CI 覆盖 0.3.0-rc.2 至 rc.5 及 0.4.0-alpha.1，0.3.0 和 0.4.0 正式版只检查版本规则。
+开发验证时，0.2 使用 `npm run test:gate` 和 `npm run test:compat41`。0.3 和 0.4 在隔离环境中安装对应版本的宿主依赖，运行 `npm run test:compat03` 和 `npm run test:issue104`。这些测试使用真实宿主组件和本地模拟的模型响应。CI 覆盖 0.3.0-rc.2 至 rc.5 及 0.4.0-alpha.1、0.4.0-rc.1，0.3.0 和 0.4.0 正式版只检查版本规则。
 
 修复切换模型时的摘要路由和消息预算检查。压力摘要连续失败时按实际路由退避。已挂载的隔离预设可在启动时接管，轮中小切保护未完成的待办清单。
 

@@ -156,6 +156,25 @@ function groupsOf(engine, session, pairing, firstEditable = 0, measurement = eng
   return result;
 }
 
+// Only adjacent groups of the same kind can share a checkpoint.
+function foldRanges(groups, include) {
+  const ranges = [];
+  let range;
+  for (const g of groups) {
+    if (!g.complete || g.kind === "user" || !include(g)) {
+      range = undefined;
+    } else if (range?.last.kind === g.kind) {
+      range.groups.push(g);
+      range.last = g;
+      range.tokens += g.tokens;
+    } else {
+      range = { first: g, last: g, tokens: g.tokens, groups: [g] };
+      ranges.push(range);
+    }
+  }
+  return ranges;
+}
+
 // Host notices still separate ranges, but do not replace the user who received the grant.
 function activeUserSeq(groups) {
   return groups.findLast((g) => g.kind === "user" && g.genuineUser !== false)?.start ??
@@ -410,7 +429,7 @@ export class PenroSessionController {
     // The next host boundary can await correctionFlush; keep an unobserved rejection contained.
     this.correctionFlush.catch(() => {});
   }
-  log(kind, details) {
+  log(kind, details, record) {
     const state = this.state;
     const count = {
       "ingress-offload": "ingressOffloadCount",
@@ -421,6 +440,7 @@ export class PenroSessionController {
     if (kind === "stage-fold") this.l3SinceAttach.commits++;
     state.ingressSavedTokens = (state.ingressSavedTokens ?? 0) + (details.ingressSavedTokens ?? 0);
     try {
+      if (record) return record(details);
       this.engine.recordDecision(state, { ...details, kind });
       recordHybridStats(shadowDirectory(), count, details.ingressSavedTokens ?? 0);
     } catch {
@@ -451,6 +471,7 @@ export class PenroSessionController {
     this.requestSeq = -1;
   }
   resetFoldRejections() {
+    this.ignoredUrgent = 0;
     this.turnFoldRejections = 0;
     this.consecutiveFoldRejections = 0;
     this.foldPausedForTurn = false;
@@ -505,6 +526,7 @@ export class PenroSessionController {
     this.policy.onSurfaceDelta(delta);
   }
   onLocalPrune(info, session) {
+    this.ignoredUrgent = 0;
     this.foldCooldownUntilStep = 0;
     const delta = Number.isFinite(info.afterTokens) && Number.isFinite(info.beforeTokens)
       ? info.afterTokens - info.beforeTokens
@@ -536,6 +558,7 @@ export class PenroSessionController {
     }
     if (this.pendingCorrection && event.type !== "tool/result") this.flushCorrection(session, event);
     if (event.type === "turn/start") {
+      this.ignoredUrgent = 0;
       this.turnFoldRejections = 0;
       this.foldPausedForTurn = false;
       this.invalidateGrant();
@@ -662,13 +685,31 @@ export class PenroSessionController {
     // already includes the anchor; do not add it twice or feed it back as usage.
     const pressure = Math.max(this.latest, measured);
     this.state.peakTokens = Math.max(this.state.peakTokens ?? 0, pressure);
+    // Do not let many tiny completed turns satisfy the relief target on
+    // paper when no individual range can pay for its own checkpoint.
+    const id = "00000000-0000-0000-0000-000000000000";
+    const directory = `<penro_directory>\n- a [1 tok] → fold:${id}#L1-L1\n</penro_directory>`;
+    const minimum = this.engine.ctx.tokenMeter.estimateMessage(foldCheckpoint(this.pairing, id, "a", directory));
+    const profitable = range => range.tokens - minimum >= minimumSaving(range.tokens);
+    const boundary = groups.findLast(g => g.kind === "user");
+    if (boundary) {
+      const completed = foldRanges(groups, g => g.kind === "work" && g.start < boundary.start);
+      for (const range of completed) {
+        if (!profitable(range)) for (const g of range.groups) g.foldable = false;
+      }
+    }
     const decision = this.policy.decide(groups, pressure);
     this.l3SinceAttach.evaluations++;
     const last = groups.at(-1);
     const followsRetryStep = prior && last?.complete && last.start === prior.retryStep &&
       prior.user === user && prior.session.deref() === session &&
       prior.provider === options.provider && prior.window === this.contextWindow;
+    // Count only completed work after an urgent prompt. Repeated request
+    // hooks and the one bounded find/validation retry are not refusals.
+    if (prior?.decision.urgent && prior.user === user && prior.retryStep == null &&
+        last?.kind === "work" && last.complete && last.start >= prior.end) this.ignoredUrgent++;
     const retry = !decision.shouldNotify || !!followsRetryStep;
+    if (!retry && decision.urgent && this.ignoredUrgent >= 2) return;
     if (retry) {
       // A find or validation rejection earns one immediate follow-up, even
       // under urgent pressure, never the old grant or a larger scope.
@@ -679,26 +720,7 @@ export class PenroSessionController {
     if (!eligible.length) return;
     if (retry && (eligible.length !== prior.spans.size ||
         eligible.some((g) => prior.spans.get(g.id) !== g.seqs.join(",")))) return;
-    const ranges = [];
-    let previous;
-    for (const g of groups) {
-      if (!g.complete || g.kind === "user" || !allowed.has(g.id)) {
-        previous = null;
-        continue;
-      }
-      const prev = ranges.at(-1);
-      if (prev && previous === prev.last && g.kind === prev.last.kind) {
-        prev.groups.push(g);
-        prev.last = g;
-        prev.tokens += g.tokens;
-      } else ranges.push({ first: g, last: g, tokens: g.tokens, groups: [g] });
-      previous = g;
-    }
-    // Price the same envelope used by commit, after joining adjacent small groups.
-    const id = "00000000-0000-0000-0000-000000000000";
-    const directory = `<penro_directory>\n- a [1 tok] → fold:${id}#L1-L1\n</penro_directory>`;
-    const minCheckpointTokens = this.engine.ctx.tokenMeter.estimateMessage(foldCheckpoint(this.pairing, id, "a", directory));
-    const foldable = ranges.filter(({ tokens }) => tokens - minCheckpointTokens >= minimumSaving(tokens));
+    const foldable = foldRanges(groups, g => allowed.has(g.id)).filter(profitable);
     if (!foldable.length) return;
     const headroom = Math.max(0, Math.round((this.policy.cfg.usableWindow - pressure) / 1000));
     const removable = retry ? prior.decision.removableTokens : decision.removableTokens;
@@ -752,6 +774,7 @@ export class PenroSessionController {
         authorizedSummaryIds: decision.authorizedSummaryIds.filter(inRange),
       },
       retry,
+      end: session.seq,
       provider: options.provider,
       window: this.contextWindow,
       user,

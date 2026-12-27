@@ -210,3 +210,74 @@ test("latest: repeated genuine misses reinforce protection without changing L1 t
     assert.equal(e.getDonePaybackTau(), POLICY_PRIORS.INIT_REUSE_TAU);
   }
 });
+
+function emergencyFixture() {
+  const policy = new PolicyController({ usableWindow: 100000, rates, rentCost: () => 0 });
+  const user = node("u", "user", 100);
+  const work = Array.from({ length: 20 }, (_, i) => node("r" + i, "work", 5000));
+  const initial = [user, ...work.slice(0, 4)];
+  const urgent = policy.decide(initial, 99999);
+  assert.equal(urgent.emergencyTailRelaxed, true);
+  assert.equal(urgent.protectedTailStartId, "r3");
+  assert.deepEqual(urgent.authorizedWorkIds, ["r0", "r1", "r2"]);
+  return { policy, user, work, initial };
+}
+
+test("emergency work authorization follows the tail when the old boundary leaves the protected suffix", () => {
+  const { policy, user, work, initial } = emergencyFixture();
+  const quiet = policy.decide(initial, 60000);
+  assert.equal(quiet.mode, "none");
+  assert.equal(quiet.protectedTailStartId, "r3");
+  assert.deepEqual(quiet.authorizedWorkIds, ["r0", "r1", "r2"]);
+  const advanced = policy.decide([user, ...work], 60000);
+  assert.equal(advanced.mode, "none");
+  assert.ok(advanced.authorizedWorkIds.includes("r3"));
+  const end = advanced.authorizedWorkIds.length;
+  assert.equal(advanced.protectedTailStartId, work[end].id);
+  assert.deepEqual(advanced.authorizedWorkIds, work.slice(0, end).map(n => n.id));
+  assert.equal(policy.emergencyTailStartId, undefined);
+  assert.equal(validateDeletionBoundary(advanced, [work[end].id]), false);
+  policy.onUserTurn();
+  const next = policy.decide([user, ...work], 60000);
+  assert.equal(next.protectedTailStartId, "r0");
+  assert.deepEqual(next.authorizedWorkIds, []);
+});
+
+for (const foldOnly of [false, true]) test((foldOnly ? "summary-only" : "completed-work") +
+  " notice revokes emergency access to active work, including on the next quiet step", () => {
+  const { policy, initial } = emergencyFixture();
+  const completed = node("done", "work", foldOnly ? 500 : 45000);
+  const prefix = foldOnly ? [node("x1", "summary", 18000), node("x2", "summary", 18000)] : [];
+  const nodes = [...prefix, completed, ...initial];
+  if (foldOnly) policy.updateConfig({ ...policy.cfg, rentCost: ({ pool }) => pool === "fold" ? 1e8 : 0 });
+  const decision = policy.decide(nodes, foldOnly ? 60000 : 99999);
+  policy.updateConfig({ ...policy.cfg, rentCost: () => 0 });
+  assert.equal(decision.mode, foldOnly ? "fold" : "urgent");
+  assert.equal(policy.activeSplitUnlocked, false);
+  assert.equal(policy.emergencyTailStartId, undefined);
+  for (const d of [decision, policy.decide(nodes, 60000)]) {
+    assert.equal(d.protectedTailStartId, "r0");
+    assert.equal(d.foldOnlyAuthorized, foldOnly);
+    assert.deepEqual(d.authorizedWorkIds, foldOnly ? [] : ["done"]);
+    assert.equal(validateDeletionBoundary(d, ["r0"]), false);
+  }
+});
+
+test("a work-only decision or new turn independently revokes summary authorization", () => {
+  for (const reset of ["turn", "decision"]) {
+    const policy = new PolicyController({ usableWindow: 100000, rates, rentCost: () => 0 });
+    const summaries = [node("x0", "summary", 18000), node("x1", "summary", 18000)];
+    const user = node("u", "user", 100);
+    assert.equal(policy.decide([...summaries, user], 99999).mode, "fold");
+    if (reset === "turn") policy.onUserTurn();
+    const nodes = [...summaries, node("r3", "work", 45000), user, node("x5", "summary", 18000)];
+    const next = policy.decide(nodes, reset === "turn" ? 60000 : 99999);
+    assert.equal(next.mode, reset === "turn" ? "none" : "urgent");
+    assert.equal(next.piggybackFold, false);
+    for (const d of [next, policy.decide(nodes, 60000)]) {
+      assert.equal(d.foldOnlyAuthorized, false);
+      assert.deepEqual(d.authorizedSummaryIds, []);
+      assert.deepEqual(d.authorizedIds, ["r3"]);
+    }
+  }
+});

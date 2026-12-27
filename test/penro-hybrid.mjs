@@ -6,10 +6,11 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { createUserMessage, isAgentLoopRequest } from "@deepseek-ai/dsh-llm";
+import { usesWindowPressure } from "../adapter.js";
 import { fidelityContract, POLICY_PRIORS } from "../penro-policy.js";
 import Engine, { isCheckpoint } from "../index.js";
 import { setup, persist, outerCall } from "./helpers/hybrid.mjs";
-import { sessionDir, shadowDirectory } from "../shadow.js";
+import { DECISIONS_NAME, readCutStats, sessionDir, shadowAccessFuseBuffer, shadowDirectory } from "../shadow.js";
 import { rawName } from "../raw.js";
 
 const block = (text) => ({ type: "text", text });
@@ -58,6 +59,205 @@ test("hybrid: separate engines admit one mid-turn maintenance per session step",
   x.round("later-complete-step");
   await other.tryMidTurnCut({ ...request, step: step + 2 }, x.session.seq);
   assert.deepEqual(calls, ["first", "other"], "a later completed step remains eligible");
+});
+
+test("hybrid: ingress archives and decision scans stay off the Host thread", async t => {
+  const x = await setup(t);
+  x.begin();
+  const read = fs.readdirSync;
+  let scans = 0;
+  const spy = t.mock.method(fs, "readdirSync", (path, ...args) => {
+    if (path === shadowDirectory()) scans++;
+    return read(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = await ingress(x, "worker", huge);
+    assert.match(result.content[0].text, /shadow:ingress:worker/);
+    // A subsequent duplicate is a FIFO barrier for the adopted preview’s decision and statistics.
+    assert.equal((await ingress(x, "worker", huge)).content, undefined);
+    assert.equal(scans, 0);
+    const stats = readCutStats(shadowDirectory());
+    assert.equal(stats.ingressOffloadCount, 1);
+    assert.equal(stats.ingressSavedTokens, x.engine.stateFor(x.agent).ingressSavedTokens);
+    const log = fs.readFileSync(join(shadowDirectory(), DECISIONS_NAME), "utf8");
+    assert.equal(log.trim().split("\n").map(line => JSON.parse(line)).filter(row => row.kind === "ingress-offload").length, 1);
+    const page = await x.context({ action: "read", target: "ingress:worker#L6301-L6301" });
+    assert.equal(page.lines[0].text, "Error: first diagnostic");
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("hybrid: unacknowledged or stale ingress never publishes or charges savings", async t => {
+  const x = await setup(t);
+  x.begin();
+  const engine = x.engine, state = engine.stateFor(x.agent);
+  const save = engine.saveIngressAsync.bind(engine);
+  const abort = new AbortController();
+  let afterSave;
+  const fuse = new Int32Array(shadowAccessFuseBuffer());
+  const original = x.agent.ctx;
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  const root = shadowDirectory();
+  let receipts = 0;
+  t.mock.method(engine, "saveIngressAsync", async (...args) => {
+    const receipt = await save(...args);
+    if (receipt) receipts++;
+    afterSave();
+    return receipt;
+  });
+  const cases = [
+    ["abort", () => abort.abort()],
+    ["freeze", () => { state.frozen = true; }],
+    ["disable", () => { engine.liveConfig = { ingressOffload: false }; }],
+    ["owner", () => { x.agent.ctx = { get: () => ({}) }; }],
+    ["session", () => { x.agent.session = { id: x.session.id }; }],
+    ["limit", () => { process.env.SPINE_SHADOW_MAX_BYTES = "4096"; }],
+    ["root", () => { process.env.SPINE_SHADOW_DIR = join(root, "other"); }],
+    ["lost", () => { throw Object.assign(Error("lost receipt"), { code: "ESHADOWWORKER" }); }],
+    ["fuse", () => { Atomics.store(fuse, 0, 1); }],
+  ];
+  for (const [id, change] of cases) {
+    afterSave = change;
+    try {
+      const extra = id === "abort" ? { exec: { signal: abort.signal } } : {};
+      assert.equal((await ingress(x, id, huge, "bash", extra)).content, undefined, id);
+      assert.equal(state.penro.pending.size, 0, id);
+      assert.equal(state.ingressOffloadCount ?? 0, 0, id);
+      assert.equal(readCutStats(root).ingressOffloadCount ?? 0, 0, id);
+      assert.equal(engine.inflightSessionSaves.size, 0, id);
+    } finally {
+      x.agent.ctx = original;
+      x.agent.session = x.session;
+      process.env.SPINE_SHADOW_DIR = root;
+      if (previous === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
+      else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+      state.frozen = false;
+      engine.liveConfig = {};
+      if (id === "fuse") Atomics.store(fuse, 0, 0);
+    }
+  }
+  assert.equal(receipts, cases.length);
+  assert.equal(fs.existsSync(join(root, DECISIONS_NAME)), false);
+});
+
+for (const race of ["owner", "fuse", "session", "abort", "freeze", "disable"]) {
+  test("hybrid: stale ingress during delayed metrics retains original output: " + race, async t => {
+    const x = await setup(t);
+    x.begin();
+    const { engine, agent } = x, state = engine.stateFor(agent);
+    const root = shadowDirectory(), fuse = new Int32Array(shadowAccessFuseBuffer());
+    const ctx = agent.ctx, config = engine.liveConfig, abort = new AbortController();
+    const ready = Promise.withResolvers(), release = Promise.withResolvers();
+    const save = engine.saveIngressAsync.bind(engine);
+    t.mock.method(engine, "saveIngressAsync", async (...args) => {
+      const receipt = await save(...args);
+      return { ...receipt, async record(details) {
+        const result = await receipt.record(details);
+        ready.resolve();
+        await release.promise;
+        return result;
+      } };
+    });
+    const result = { content: [block(huge)], isError: false };
+    const original = { kind: "accept" };
+    const hook = x.tools.ctx.waterfall("tools/post-execute", {
+      agent, callId: race, name: "bash", arguments: { command: "pwd" }, signal: abort.signal,
+    }, result, () => original);
+    try {
+      await Promise.race([ready.promise, hook.then(() => assert.fail("metrics were never awaited"))]);
+      assert.equal(state.penro.pending.size, 0);
+      assert.equal(state.ingressOffloadCount ?? 0, 0);
+      assert.equal(fs.existsSync(join(root, DECISIONS_NAME)), false);
+      switch (race) {
+        case "owner": agent.ctx = { get: () => ({}) }; break;
+        case "fuse": Atomics.store(fuse, 0, 1); break;
+        case "session": agent.session = { id: x.session.id }; break;
+        case "abort": abort.abort(); break;
+        case "freeze": state.frozen = true; break;
+        case "disable": engine.liveConfig = { ingressOffload: false }; break;
+      }
+      release.resolve();
+      const decision = await hook;
+      assert.equal(decision.content, undefined);
+      assert.equal(decision, original);
+      assert.deepEqual(result.content, [block(huge)]);
+      assert.equal(state.ingressOffloadCount ?? 0, 0);
+      assert.equal(state.ingressSavedTokens ?? 0, 0);
+      assert.equal(state.penro.pending.size, 0);
+    } finally {
+      release.resolve();
+      agent.ctx = ctx;
+      agent.session = x.session;
+      state.frozen = false;
+      engine.liveConfig = config;
+      if (race === "fuse") Atomics.store(fuse, 0, 0);
+    }
+    assert.equal(readCutStats(root).ingressOffloadCount ?? 0, 0);
+    assert.equal(fs.existsSync(join(root, DECISIONS_NAME)), false);
+  });
+}
+
+test("hybrid: immediate raw capture retains the adopted preview before metrics rotate the root", async t => {
+  const x = await setup(t);
+  x.begin();
+  const preview = (await ingress(x, "capture", huge)).content[0].text;
+  const event = x.round("capture", preview);
+  const record = x.engine.captureOne(x.session, event);
+  assert.equal(record.ok, true);
+  assert.equal(fs.readFileSync(record.path, "utf8"), preview);
+  await x.engine.flushPendingCaptures(x.session);
+  assert.equal(readCutStats(shadowDirectory()).ingressOffloadCount, 1);
+});
+
+test("hybrid: adopted ingress metrics fence other sessions sharing the shadow root", async t => {
+  const parent = await setup(t);
+  parent.begin();
+  const child = await setup(t, { localCut: false }, undefined, shadowDirectory());
+  child.begin();
+  child.notice();
+  const execute = t.mock.method(child.controller(), "execute");
+  const release = Promise.withResolvers();
+  const save = parent.engine.saveIngressAsync.bind(parent.engine);
+  t.mock.method(parent.engine, "saveIngressAsync", async (...args) => {
+    const receipt = await save(...args);
+    return { ...receipt, async record(details) {
+      const commit = await receipt.record(details);
+      return async () => {
+        await commit();
+        await release.promise;
+      };
+    } };
+  });
+  let find;
+  try {
+    assert.ok((await ingress(parent, "shared", huge)).content);
+    find = child.context({ action: "find", queries: ["evidence"] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(execute.mock.callCount(), 0, "the parent still owns the rotation window");
+  } finally {
+    release.resolve();
+    await find;
+  }
+  assert.equal(execute.mock.callCount(), 1);
+  assert.equal(readCutStats(shadowDirectory()).ingressOffloadCount, 1);
+});
+
+test("hybrid: a warm ingress worker cannot use a stale larger capacity", async t => {
+  const x = await setup(t);
+  x.begin();
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  try {
+    assert.ok((await ingress(x, "initial", huge)).content);
+    process.env.SPINE_SHADOW_MAX_BYTES = "4096";
+    assert.equal((await ingress(x, "too-big", huge)).content, undefined);
+    assert.equal(x.engine.stateFor(x.agent).ingressOffloadCount, 1);
+  } finally {
+    if (previous === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+  }
 });
 
 test("hybrid: ingress is reversible, session scoped, and fails open", async (t) => {
@@ -707,7 +907,7 @@ test("local cuts: only repeat settled jobs touching this cut, even within a turn
 
 test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
   async function run(t, {
-    floor = 2000, window = 256000, growth = 0, route = "fixture", config = {}, shortTail = false,
+    floor = 2000, window = 256000, projected, route = "fixture", config = {}, shortTail = false,
     work = (x) => x.round("small", "ok\n".repeat(1500)), pending = false,
   } = {}) {
     const x = await setup(t, { turnEndMinGain: floor, ...config });
@@ -721,7 +921,10 @@ test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
     else if (pending) x.agent.model = { current: () => ({ provider: route, model: "new-model" }) };
     x.session.requestContext = () => ({ ...x.agent.options, provider: route, contextWindow: window });
     const state = x.engine.stateFor(x.agent);
-    state.turnBase = x.meter.measure(x.session).totalTokens - growth;
+    const total = x.meter.measure(x.session).totalTokens;
+    const growth = (projected ?? total) - total;
+    assert.ok(growth >= 0 && growth <= total);
+    state.turnBase = total - growth;
     const before = [...x.session.surface.nodes];
     const save = t.mock.method(x.engine, "saveShadowBodyAsync");
     const done = await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
@@ -823,6 +1026,12 @@ test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
   await t.test("leave the original ranking alone when disabled", async (t) => {
     await checkOpening(t, 0, 62000, false);
   });
+  // 224k minus headroom. Only pre-RC hosts also subtract the 8,192 output reserve.
+  const line = usesWindowPressure() ? 158464 : 150272;
+  for (const delta of [-1, 0]) await t.test("projected pressure " + (line + delta), async (t) => {
+    const { cuts } = await run(t, { window: 224000, projected: line + delta });
+    assert.equal(cuts.length, delta === 0 ? 1 : 0);
+  });
   for (const [name, options] of [
     ["pending model selection before request header changes", { pending: true }],
     ["headless selection without an agent model reader", { pending: "event" }],
@@ -830,7 +1039,6 @@ test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
     ["route pressure override", { config: {
       modelPolicies: [{ provider: "fixture", model: "gpt-5.4", thresholdRatio: 0.35 }],
     } }],
-    ["projected pressure", { growth: 90000 }],
     ["unknown window", { window: null }],
     ["changed route", { route: "different" }],
     ["sufficient gain", { floor: 100 }],
@@ -1790,7 +1998,7 @@ test("hybrid: dynamic tool ingress, exact read/error boundaries and request pric
   const error = { result: { isError: true } };
   assert.equal((await ingress(x, "err", exact(floor), "bash", error)).content, undefined);
   assert.ok((await ingress(x, "err", exact(floor + 1), "bash", error)).content);
-  const vault = { exec: { arguments: { command: "cat " + shadowDirectory() + "/a.raw" } } };
+  const vault = { exec: { arguments: { command: "cat " + JSON.stringify(join(shadowDirectory(), "a.raw")) } } };
   assert.equal((await ingress(x, "recursion", huge, "bash", vault)).content, undefined);
   x.engine.liveConfig = { ingressMinTokens: 5000 };
   assert.equal((await ingress(x, "override", medium)).content, undefined);

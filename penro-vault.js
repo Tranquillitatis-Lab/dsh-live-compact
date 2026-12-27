@@ -130,11 +130,24 @@ export function archive(engine, agent, target, text, extra = {}) {
 }
 
 export function archiveBatch(engine, agent, items, verify) {
+  return commitArchiveBatch(agent.session, items, () => engine.shadowProtection(engine.stateFor(agent), agent.session), verify);
+}
+
+// A repeated tool ID cannot replace the archive referenced by its first result.
+export function archiveIngress(session, { target, body, extra }, getProtection) {
+  try {
+    return commitArchiveBatch(session, [{ target, text: body, extra }], getProtection)[0];
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+}
+
+function commitArchiveBatch(session, items, getProtection, verify) {
   const cap = shadowMaxBytes();
   const writes = new Map();
   let remaining = 0;
   const destinations = items.map(({ target, text, extra }) => {
-    const { root, dir, sid, file, meta } = location(agent.session, target);
+    const { root, dir, sid, file, meta } = location(session, target);
     if (typeof text !== "string" || !text.isWellFormed() || writes.has(file) || writes.has(meta)) denied();
     const bytes = Buffer.byteLength(text);
     const record = JSON.stringify({ ...extra, sid, target, sha256: digest(text), bytes });
@@ -147,7 +160,7 @@ export function archiveBatch(engine, agent, items, verify) {
   });
   if (!destinations.length) return [];
   const { root, dir, sid } = destinations[0];
-  const protection = engine.shadowProtection(engine.stateFor(agent), agent.session);
+  const protection = getProtection();
   ensureShadowDir(root);
   ensureShadowDir(dir);
   return withShadowRoot(root, () => {

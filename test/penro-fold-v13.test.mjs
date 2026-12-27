@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createAssistantMessage, createToolResultMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
-import { SessionEstimators, resolveModelConservatism } from "../penro-policy.js";
+import { PenroSessionController } from "../penro-fold.js";
+import { SessionEstimators, resolveModelConservatism, validateDeletionBoundary } from "../penro-policy.js";
 import { policySettings, resolvePreset } from "../penro-presets.js";
 import { readable, recoverBody } from "../penro-structure-view.js";
 import { archive, loadArchive } from "../penro-vault.js";
@@ -19,6 +20,46 @@ function addSummary(x, text) {
     content: [{ type: "text", text: "Archived context" }, { type: "text", text }],
   }), { surfaceOp: "append" });
 }
+
+test("v13: an urgent work-only notice supersedes a prior fold-only grant", async t => {
+  const x = await setup(t, { localCut: false });
+  const user = text => x.append("user/message", createUserMessage({
+    source: { kind: "user" }, content: [{ type: "text", text }],
+  }), { surfaceOp: "append" });
+  addSummary(x, sourceText("first"));
+  addSummary(x, sourceText("second"));
+  x.append("step/start", { turn: 1, step: 1 });
+  x.notice(urgent);
+  const resumed = x.controller();
+  assert.equal(resumed.grant.decision.mode, "fold");
+  assert.deepEqual(resumed.grant.decision.authorizedIds, ["x000000", "x000001"]);
+  x.append("assistant/message", {
+    turn: 1, step: 1, stream: [], message: createAssistantMessage({
+      source: x.agent.options, content: [{ type: "text", text: sourceText("work").repeat(10) }],
+    }),
+  }, { surfaceOp: "append" });
+  const turn = x.append("turn/start", { turn: 2 });
+  emit(x, turn);
+  addSummary(x, sourceText("new"));
+  user("second request");
+  const fresh = new PenroSessionController(x.engine, resumed.state, resumed.pairing);
+  const options = { contextWindow: Math.floor(x.meter.measure(x.session).totalTokens / 0.85) };
+  const expected = fresh.notice(x.agent, options);
+  const actual = resumed.notice(x.agent, options);
+  for (const controller of [fresh, resumed]) {
+    const { decision, allowed } = controller.grant;
+    assert.equal(decision.urgent, true);
+    assert.deepEqual(decision.candidateIds, ["r000003"]);
+    assert.equal(decision.piggybackFold, false);
+    assert.equal(validateDeletionBoundary(decision, ["x000005"]), false);
+    assert.equal(validateDeletionBoundary(decision, ["r000003"]), true);
+    assert.deepEqual(decision.authorizedSummaryIds, []);
+    assert.deepEqual(decision.authorizedIds, ["r000003"]);
+    assert.deepEqual([...allowed], ["r000003"]);
+  }
+  assert.equal(actual, expected);
+  assert.deepEqual(resumed.grant.spans, fresh.grant.spans);
+});
 
 async function summaries(t, config = {}, count = 1) {
   const x = await setup(t, { localCut: false, ...config });
@@ -181,6 +222,43 @@ test("v13: nonadjacent summaries transfer deleted evidence to reconciled survivo
   assert.ok(textOf(survivor).includes(folded[0] + ":catalog"));
   assert.ok(loadArchive(x.session, folded[1]).record.catalog.includes(folded[0] + ":catalog"));
   assert.deepEqual(loadArchive(x.session, folded[0]).record.messages, [x.sources[0].data]);
+  const replay = { key: x.session.id };
+  bindStats(replay, x.session);
+  assert.ok(await restoreStats(replay, x.session, x.meter));
+  assert.equal(replay.stageFoldCount, c.state.stageFoldCount);
+  assert.equal(replay.foldSavedTokens, c.state.foldSavedTokens);
+});
+
+test("v13: fold savings net a batch across history pages but never across calls", async () => {
+  const events = Array.from({ length: 1022 }, (_, seq) => ({ seq, type: "step/end" }));
+  function pair(delta, kind = "spine-fold") {
+    const seq = events.length, id = "fold-" + seq;
+    events.push({ seq, type: "compaction/prune", data: {
+      shadowedRange: { start: 0, end: 0 }, shadowedSeqs: [0], shadowedTokenCount: 100,
+    } }, { seq: seq + 1, type: "user/message", data: { size: 100 - delta, source: {
+      kind, foldId: id, compactionId: id,
+    } }, surfaceOp: { op: "replace", startSeq: 0, endSeq: 0 }, sourceEventSeqs: [seq, 0] });
+  }
+  pair(80);
+  pair(-30); // Next page, same call: 50 saved.
+  events.push({ seq: events.length, type: "step/end" });
+  pair(-80); // A separate override cannot consume an earlier saving.
+  pair(10, "spine-checkpoint");
+  pair(-20);
+  pair(40); // Growth first: 20 saved.
+  events.push({ seq: events.length, type: "step/end" });
+  pair(25);
+  pair(35); // Both shrink: 60 saved, including the last pair in history.
+  const session = { id: "replay", seq: events.length, readEvents: async (from, to) => events.slice(from, to) };
+  const state = { key: session.id };
+  bindStats(state, session);
+  for (let i = 0; i < 2; i++) {
+    assert.ok(await restoreStats(state, session, { estimateMessage: message => message.size }));
+    assert.equal(state.stageFoldCount, 7);
+    assert.equal(state.foldSavedTokens, 130);
+    assert.equal(state.localCutCount, 1);
+    assert.equal(state.cutSavedTokens, 10);
+  }
 });
 
 for (const count of [0, 19, 20, 21]) test(`v13: find reports the ${count}-match cap accurately`, async (t) => {

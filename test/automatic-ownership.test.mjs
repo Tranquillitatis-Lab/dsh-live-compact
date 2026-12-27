@@ -3,12 +3,19 @@ import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import Spine from "../index.js";
+import { usesWindowPressure } from "../adapter.js";
 import { createAssistantMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
 import { setup } from "./helpers/hybrid.mjs";
 import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
 import { rewritePresetConfig } from "../gate.js";
 import Entry from "../shell.js";
 import { owns, ownsAutomatic } from "../penro-host.js";
+
+// A 262k window, a 128k output reservation and 65,536 default headroom.
+// Keep the trigger expectations independent of the plugin's calculations.
+const windowPressure = usesWindowPressure();
+const [baseLine, protectedLine, adjustedRoom] = windowPressure
+  ? [196464, 209600, 21846] : [68464, 113900, 20100];
 
 const mini = { provider: "minimax-cn", model: "MiniMax-M4", maxTokens: 32000 };
 const reasoningRoute = { provider: "openai", model: "reasoning-model", maxTokens: 128000 };
@@ -132,18 +139,18 @@ test("#190 foreign engines keep all automatic hooks, including overflow and swit
   assert.equal(calls.length, 0);
 });
 
-test("#194 pressure alone uses the 15% reserve while protected", async t => {
+test("#194 pressure alone adjusts the reserve while protected", async t => {
   const x = await fixture(t);
-  for (const total of [69000, 84000, 105000, 113899]) assert.equal(await x.pressure(total), null);
+  for (const total of [69000, 84000, 105000, protectedLine - 1]) assert.equal(await x.pressure(total), null);
   assert.equal(x.calls.length, 0);
-  assert.ok(await x.pressure(113900));
+  assert.ok(await x.pressure(protectedLine));
   assert.equal(x.calls.length, 1);
-  assert.equal(x.calls[0].maxTokens, 20100);
+  assert.equal(x.calls[0].maxTokens, adjustedRoom);
   assert.equal(x.engine.config.maxTokens, 65536);
   assert.equal(x.engine.config.headroomTokens, 65536);
   const log = decisions().find(row => row.reason === "protected-replay-headroom");
   assert.deepEqual([log.previousThresholdTokens, log.thresholdTokens, log.headroomTokens, log.messageBudgetTokens],
-    [68464, 113900, 20100, 134000]);
+    [baseLine, protectedLine, adjustedRoom, 134000]);
 });
 
 test("#194 signed replay under auto uses an inherited implicit reserve, even after Schemastery", async t => {
@@ -171,7 +178,7 @@ test("#194 signed replay under auto uses an inherited implicit reserve, even aft
   assert.equal(x.engine.stateFor(x.agent).appendOnlyReason, "protected-replay");
   assert.equal(x.calls.length, 0);
   const log = decisions();
-  assert.ok(log.some(row => row.thresholdTokens === 113900));
+  assert.ok(log.some(row => row.thresholdTokens === protectedLine));
   assert.doesNotMatch(JSON.stringify(log), /opaque-fixture/);
 });
 
@@ -189,7 +196,8 @@ test("#194 explicit global, route and environment headroom win, including 65536"
       t.after(() => { if (previous == null) delete process.env[key]; else process.env[key] = previous; });
     }
     const x = await fixture(t, config);
-    assert.ok(await x.pressure(69000));
+    assert.equal(await x.pressure(baseLine - 1), null);
+    assert.ok(await x.pressure(baseLine));
     assert.equal(x.calls.length, 1);
     assert.equal(decisions().some(row => row.result === "adjusted"), false);
   });
@@ -201,14 +209,15 @@ test("#194 a route-specific threshold and the 16K floor remain effective", async
   assert.equal(await x.pressure(77519), null);
   assert.ok(await x.pressure(77520));
   const log = decisions().find(row => row.reason === "protected-replay-headroom");
-  assert.deepEqual([log.thresholdTokens, log.headroomTokens], [77520, 16384]);
+  if (windowPressure) assert.equal(log, undefined, "the ratio already wins on RC");
+  else assert.deepEqual([log.thresholdTokens, log.headroomTokens], [77520, 16384]);
 });
 
 test("#194 invalid message, pressure and retention budgets reach the original host error", async t => {
   for (const [window, config, detail] of [
-    [128000, {}, /no message budget/],
-    [193536, {}, /no pressure budget/],
-    [262000, { retainTail: true, retainTokens: 70000 }, /retainTokens/],
+    [128000, windowPressure ? { retainTail: true, retainTokens: undefined, retainRatio: 0.1 } : {}, /no message budget/],
+    [windowPressure ? 65536 : 193536, {}, /no pressure budget/],
+    [262000, { retainTail: true, retainTokens: windowPressure ? 200000 : 70000 }, /retainTokens/],
   ]) await t.test(detail.source, async t => {
     if (!BasicCompactionEngine.Config.dict.retainTail) delete config.retainTail;
     const x = await fixture(t, config, reasoningRoute, window);
@@ -232,7 +241,7 @@ test("#194 recovery, manual compact and model switch keep their host budgets", a
       const modelSelection = { ...reasoningRoute, model: "alternate" };
       if (x.engine.answeredRoute == null)
         await x.ctx.waterfall("agent/request", { agent: x.agent, signal: x.signal }, () => modelSelection);
-      else await x.step(69000, { modelSelection });
+      else await x.step(baseLine, { modelSelection });
     } else await x.pressure(69000, mode);
     assert.equal(x.calls.length, 1, JSON.stringify(x.warnings));
     assert.equal(decisions().some(row => row.result === "adjusted"), false);
@@ -368,16 +377,19 @@ test("#194 six 12K messages at 96K keep the complete summary request inside the 
   const x = await fixture(t, config, { ...reasoningRoute, maxTokens: 8192 }, 96000, seed);
   const estimate = x.meter.estimateMessage.bind(x.meter);
   x.meter.estimateMessage = message => message.content[0]?.text?.startsWith("Twelve thousand tokens ") ? 12000 : estimate(message);
-  assert.ok(await x.pressure(72000));
+  // At 96k the RC output margin needs at least 21,846 tokens of room.
+  const line = windowPressure ? 74154 : 71424;
+  assert.equal(await x.pressure(line - 1), null);
+  assert.ok(await x.pressure(windowPressure ? line : 72000));
   assert.equal(x.calls.length, 1);
   const [options] = x.calls;
   const prices = options.messages.map(message => x.meter.estimateMessage(message));
   assert.deepEqual(prices.slice(0, 5), Array(5).fill(12000));
   assert.ok(prices.length > 5 && prices.at(-1) > 0, "include the appended summary instruction");
-  assert.ok(options.maxTokens > 0 && options.maxTokens <= 16384);
+  assert.ok(options.maxTokens > 0 && options.maxTokens <= (windowPressure ? 21846 : 16384));
   assert.ok(prices.reduce((sum, tokens) => sum + tokens, 0) + options.maxTokens < 96000);
   assert.equal(x.engine.config.maxTokens, 65536);
-  assert.equal(decisions().find(row => row.reason === "protected-replay-headroom").thresholdTokens, 71424);
+  assert.equal(decisions().find(row => row.reason === "protected-replay-headroom").thresholdTokens, line);
 });
 
 test("#194 implicit headroom respects explicit global and route summary limits", async t => {
@@ -386,7 +398,7 @@ test("#194 implicit headroom respects explicit global and route summary limits",
     ["route override", { modelPolicies: [{ ...reasoningRoute, maxTokens: 32768 }] }, 32768],
   ]) await t.test(name, async t => {
     const x = await fixture(t, config);
-    assert.ok(await x.pressure(113900));
+    assert.ok(await x.pressure(protectedLine));
     assert.equal(x.calls[0].maxTokens, max);
   });
 });
@@ -401,14 +413,14 @@ test("#194 invalid SPINE_HEADROOM_TOKENS is absent for config and protected pres
   const x = await fixture(t);
   assert.equal(x.engine.config.headroomTokens, 65536);
   assert.equal(await x.pressure(69000), null);
-  assert.equal(decisions().find(row => row.reason === "protected-replay-headroom").thresholdTokens, 113900);
+  assert.equal(decisions().find(row => row.reason === "protected-replay-headroom").thresholdTokens, protectedLine);
   assert.equal(x.calls.length, 0);
 });
 
-test("#194 ingress agrees with protected pressure at 113900 instead of 68464", async t => {
+test("#194 ingress agrees with the host protected pressure boundary", async t => {
   const x = await fixture(t);
   const request = { ...reasoningRoute, contextWindow: 262000 };
-  for (const [used, expected] of [[67000, false], [112000, true], [113100, false]]) {
+  for (const [used, expected] of [[67000, false], [protectedLine - 1900, true], [protectedLine - 800, false]]) {
     t.mock.method(x.meter, "measure", () => ({ totalTokens: used }));
     assert.equal(x.engine.avoidsGuardedPressure(x.agent, request, 4000, 800), expected, String(used));
     t.mock.restoreAll();
@@ -428,7 +440,7 @@ test("#191 malformed hook elements fall back before dispatch and checkpoint pric
     x.engine.peerSummaryProfile = {
       instruction: "Fallback instruction", replaceInstruction: () => messages, extract: () => summary,
     };
-    assert.ok(await x.pressure(113900));
+    assert.ok(await x.pressure(protectedLine));
     assert.equal(x.calls[0].messages.at(-1).content[0].text, "Fallback instruction");
     const event = x.session.snapshotEvents().find(event => event.type === "compaction/summary");
     assert.match(event.data.summary[0].text, /Completed the first phase/);
@@ -466,7 +478,7 @@ test("#195 a detached host with no provider can still capture and compact", asyn
   await task.promise;
   assert.ok(batch.mock.callCount() > 0);
   assert.equal(task.failed, false);
-  await x.pressure(113900);
+  await x.pressure(protectedLine);
   assert.equal(x.calls.length, 1);
   assert.equal(x.session.surface.replaceGeneration, 1);
 });
@@ -588,7 +600,7 @@ for (const unbind of [false, true]) {
             ++checks === index + 1) x.switchOwner();
         return info;
       };
-      await assert.rejects(x.pressure(113900), /ownership lost/);
+      await assert.rejects(x.pressure(protectedLine), /ownership lost/);
       assert.equal(checks, index + 1);
       assert.equal(stream.mock.callCount(), 0);
       assert.equal(registered.mock.callCount(), 0);
@@ -613,7 +625,7 @@ for (const unbind of [false, true]) {
       }
       if (switched && event.surfaceOp?.op === "replace") stale++;
     });
-    await assert.rejects(x.pressure(113900), /ownership lost/);
+    await assert.rejects(x.pressure(protectedLine), /ownership lost/);
     assert.equal(switched, true);
     assert.equal(x.calls.length, 1, "only the request preceding compaction/summary was dispatched");
     assert.equal(stream.mock.callCount(), 0);
@@ -649,9 +661,33 @@ for (const change of ["preset handover", "Session replacement", "unbinding to un
       for await (const chunk of this.ctx.llm.streamWithRegistration(options, {})) assert.fail(chunk);
       assert.fail("stale registered stream completed");
     });
-    await assert.rejects(x.pressure(113900), /ownership lost/);
+    await assert.rejects(x.pressure(protectedLine), /ownership lost/);
     assert.ok(switched);
     assert.equal(dispatch.mock.callCount(), 0);
     assert.equal(x.session.surface.replaceGeneration, 0);
+  });
+}
+
+if (BasicCompactionEngine.Config.dict.minSummaryTokens) {
+  test("#194 an implicit cap cannot undercut the minimum summary output", async t => {
+    const minSummaryTokens = 32768;
+    const peer = { summarizationProvider: "summary", summarizationModel: "fast" };
+    const target = { provider: reasoningRoute.provider, model: reasoningRoute.model };
+    for (const [name, config, provider] of [
+      ["same model", { minSummaryTokens }, target.provider],
+      ["dedicated", { ...peer, minSummaryTokens }, peer.summarizationProvider],
+      ["forced current model", { ...peer, minSummaryTokens, forceCurrentModel: true }, target.provider],
+      ["model policy", { modelPolicies: [{ ...target, ...peer, minSummaryTokens }] }, peer.summarizationProvider],
+    ]) await t.test(name, async t => {
+      const x = await fixture(t, config);
+      // When a cap is too small Basic may attempt to shorten tool results
+      // before reporting SummaryTooLargeError. The fixture has no pruner.
+      x.ctx.get("toolResultPruner").pruneContent = () => null;
+      assert.ok(await x.pressure(210000));
+      assert.equal(x.calls.length, 1);
+      assert.equal(x.calls[0].provider, provider);
+      assert.ok(x.calls[0].maxTokens >= minSummaryTokens);
+      assert.equal(x.engine.config.maxTokens, 65536);
+    });
   });
 }

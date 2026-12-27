@@ -1,5 +1,8 @@
 import { parentPort, workerData } from "node:worker_threads";
-import { attachShadowAccessFuse, attachShadowRawPinBus, registerSelfWorkerOwner, saveShadowTransaction, unregisterSelfWorkerOwner } from "./shadow.js";
+import {
+  appendDecision, attachShadowAccessFuse, attachShadowRawPinBus, recordHybridStats, registerSelfWorkerOwner,
+  saveShadowTransaction, shadowAccessFused, shadowDirectory, shadowFileIdentity, shadowMaxBytes, unregisterSelfWorkerOwner,
+} from "./shadow.js";
 
 const managed = workerData?.spineWorker === 1;
 if (managed) {
@@ -26,12 +29,32 @@ function normalizeShadowBody(payload) {
   return payload;
 }
 
+// Workers inherit an environment snapshot. Never admit against a stale root or capacity.
+async function ingressTask(payload) {
+  const { shadow, sessionKey: sid, cap, protection } = payload;
+  if (!managed || shadow !== shadowDirectory() || cap !== shadowMaxBytes() || shadowAccessFused()) return false;
+  if (payload.operation === "ingress-metrics") {
+    const { details } = payload;
+    const recorded = appendDecision(shadow, { sid, ...details, kind: "ingress-offload" }, protection);
+    recordHybridStats(shadow, "ingressOffloadCount", details.ingressSavedTokens);
+    return recorded;
+  }
+  const { archiveIngress } = await import("./penro-vault.js");
+  const { target, body, extra } = payload;
+  if (!target.startsWith("ingress:")) return false;
+  const text = typeof body === "string" ? body : body.toString("utf8");
+  const pair = archiveIngress({ id: sid }, { target, body: text, extra }, () => protection);
+  if (pair) return { ...pair, fileId: shadowFileIdentity(pair.file), metaId: shadowFileIdentity(pair.meta) };
+}
+
 let reclaimGate = null;
 
 async function handle(id, payload) {
   if (!managed) registerSelfWorkerOwner();
   try {
-    const result = saveShadowTransaction(normalizeShadowBody(payload));
+    const normalized = normalizeShadowBody(payload);
+    const result = normalized.operation === "ingress" || normalized.operation === "ingress-metrics"
+      ? await ingressTask(normalized) : saveShadowTransaction(normalized);
     if (managed && result?.reason === "retry-main-thread-reclaim") {
       // Hold FIFO queue position until the parent completes its synchronous
       // main-thread reclaim transaction, preventing the next queued worker save

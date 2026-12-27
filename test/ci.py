@@ -18,6 +18,7 @@ HOST = {
     "0.3.0-rc.4": ("4.2.1", "1.2.1", "1.2.1", "1.2.1", "3.20.1"),
     "0.3.0-rc.5": ("4.2.1", "1.2.1", "1.2.1", "1.2.1", "3.20.1"),
     "0.4.0-alpha.1": ("4.2.2-alpha.3", "1.2.2-alpha.3", "1.2.2-alpha.3", "1.2.2-alpha.3", "3.20.2-alpha.3"),
+    "0.4.0-rc.1": ("4.3.0", "1.3.0", "1.3.0", "1.3.0", "3.21.0"),
 }
 
 
@@ -40,7 +41,7 @@ def peers(version):
             launch-environment llm-retry settings timeout typert-protocol user-approval""".split()
     if version.startswith(("0.3.", "0.4.")):
         modules += """session-store session-data tool-todo tool-registry-ptc working-directory""".split()
-    if version in ("0.3.0-rc.5", "0.4.0-alpha.1"):
+    if version in ("0.3.0-rc.5", "0.4.0-alpha.1", "0.4.0-rc.1"):
         modules += ["host-webserver", "client-ui-conversation"]
     versions.update({"dsh-" + name: version for name in modules})
     return ["@deepseek-ai/" + name + "@" + v for name, v in versions.items()] + [
@@ -100,7 +101,7 @@ def check(root, version):
     run(package, NPM, "run", "test:release131")
     run(package, NPM, "run", "test:release133")
     if version.startswith(("0.3.", "0.4.")):
-        if version in ("0.3.0-rc.5", "0.4.0-alpha.1"):
+        if version in ("0.3.0-rc.5", "0.4.0-alpha.1", "0.4.0-rc.1"):
             run(package, "node", "test/ci-dock.mjs", version)
         run(package, NPM, "run", "test:compat03")
         run(package, NPM, "run", "test:issue104")

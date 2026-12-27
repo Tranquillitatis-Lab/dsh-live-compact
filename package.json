@@ -1,6 +1,7 @@
 {
   "name": "dsh-live-compact",
-  "version": "1.3.3",
+  "version": "1.3.4",
+  "icon": "./icon.svg",
   "description": "In-place newest-turn compaction for DeepSeek Harness. Compress while the task runs and keep the prefix.",
   "license": "MIT",
   "author": "MerkyorLynn <268568828+MerkyorLynn@users.noreply.github.com>",
@@ -11,6 +12,7 @@
   },
   "exports": {
     ".": "./shell.js",
+    "./icon": "./icon.svg",
     "./client": "./client.js",
     "./engine": "./index.js",
     "./gate": "./gate.js",
@@ -21,6 +23,7 @@
   },
   "files": [
     "CHANGELOG.md",
+    "icon.svg",
     "shell.js",
     "adapter.js",
     "settings.js",
@@ -44,6 +47,7 @@
     "NOTICE",
     "LICENSE-PENRO",
     "penro-*.js",
+    "penro-subagents.js",
     "penro-tool-operation.d.ts",
     "repair-v4.js"
   ],

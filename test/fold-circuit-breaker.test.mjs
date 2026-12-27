@@ -224,3 +224,45 @@ test("busy counts once, logging cannot mask it, and aborting a commit does not c
   assert.equal(log.mock.callCount(), 1);
   outer.finish();
 });
+
+test("ignored urgent notices stop within the turn without consuming the rejection cooldown", async t => {
+  const x = await fixture(t);
+  const first = prompt(x);
+  assert.equal(prompt(x), first, "the same request cannot count as an ignored notice");
+  const c = x.controller();
+  for (let step = 1; step <= 12; step++) {
+    x.round("ordinary-" + step, "continuing work");
+    if (step === 1) prompt(x);
+    else {
+      assert.equal(x.notice(urgent).messages.length, 0);
+      assert.equal(c.grant, null);
+    }
+  }
+  assertReset(c);
+  nextTurn(x);
+  prompt(x);
+});
+
+test("separate tiny completed turns cannot mask profitable emergency work", async t => {
+  const x = await setup(t, { localCut: false });
+  for (let i = 0; i < 15; i++) {
+    x.begin("small " + i);
+    x.round("tiny-" + i, "ok");
+    x.end();
+  }
+  x.begin("continue");
+  const older = x.round("older", "evidence\n".repeat(800));
+  const newest = x.round("newest", "recent");
+  const measure = x.meter.measure.bind(x.meter);
+  t.mock.method(x.meter, "measure", session => {
+    const { nodes } = measure(session);
+    return { totalTokens: 8500, nodes: nodes.map(n => ({ ...n, tokens: n.seq === older.seq ? 5000 : 100 })) };
+  });
+  const notice = x.notice({ contextWindow: 12000 }).messages.at(-1)?.content[0].text;
+  assert.match(notice, /Low headroom/);
+  const grant = x.controller().grant;
+  assert.equal(grant.spans.size, 1);
+  assert.equal([...grant.spans.values()][0].split(",").at(-1), String(older.seq));
+  assert.equal(grant.decision.protectedTailStartId, "r" + String(newest.seq - 2).padStart(6, "0"));
+  assert.equal(grant.decision.emergencyTailRelaxed, true);
+});
