@@ -334,11 +334,52 @@ function tables(raw) {
   } catch { /* Mixed logs are not a table. */ }
 }
 
+const fieldThreshold = 192;
+
+// For unequal edit spans, position alone cannot identify a predecessor.
+// Compare the literal layout (including units and strings), masking only
+// validated number tokens. A layout must occur once on *each* side.
+function uniqueLayouts(rows) {
+  const positions = new Map();
+  for (const [i, raw] of rows.entries()) {
+    const fields = jsonFields(raw, true);
+    if (!fields) continue;
+    let cursor = 0, layout = "";
+    for (const { start, end } of fields.values()) {
+      if (!/[-0-9]/.test(raw[start])) continue;
+      layout += raw.slice(cursor, start) + "#";
+      cursor = end;
+    }
+    if (!cursor) continue;
+    layout += raw.slice(cursor);
+    positions.set(layout, positions.has(layout) ? -1 : i);
+  }
+  return positions;
+}
+
+function alignRows(previous, current) {
+  const old = uniqueLayouts(previous), aligned = new Map();
+  for (const [layout, i] of uniqueLayouts(current)) {
+    const j = old.get(layout);
+    if (i >= 0 && j >= 0) aligned.set(i, previous[j]);
+  }
+  return aligned;
+}
+
 // A path identifies a literal in the current row, never an object across
 // reads. Report numbers only, and only at unambiguous corresponding paths.
-function changedNumbers(before, after, add) {
+function changedNumbers(before, after, shifted, add) {
   const a = jsonFields(before, true), b = jsonFields(after, true);
   if (!a || !b) return;
+  if (shifted) {
+    // Identical shapes without a single surviving literal are insufficient.
+    let anchored = false;
+    for (const [path, { start, end }] of b) {
+      const old = a.get(path);
+      if (old && before.slice(old.start, old.end) === after.slice(start, end)) { anchored = true; break; }
+    }
+    if (!anchored) return;
+  }
   for (const [path, { start, end }] of b) {
     const old = a.get(path);
     if (!old || !/[-0-9]/.test(after[start]) || !/[-0-9]/.test(before[old.start])) continue;
@@ -355,6 +396,10 @@ function currentRows(groups) {
   for (const { base, edits, offset, path } of groups) {
     for (const { start, current, remove, insert } of edits) {
       count += insert.length;
+      if (items.length === 24) continue;
+      const shifted = remove !== insert.length;
+      const aligned = shifted && remove > 0 && alternatives < 24 && insert.some(row => row.length > fieldThreshold)
+        ? alignRows(base.slice(start, start + remove), insert) : undefined;
       for (const [i, literal] of insert.entries()) {
         if (items.length === 24) break;
         const place = offset ? `line ${offset + current + i}` : `${path}[${current + i}]`;
@@ -364,8 +409,9 @@ function currentRows(groups) {
           item.line = place + " " + literal;
           size += literal.length;
         }
-        if (literal.length > 192 && remove === insert.length && alternatives < 24) {
-          changedNumbers(base[start + i], literal, field => {
+        const previous = shifted ? aligned?.get(i) : base[start + i];
+        if (literal.length > fieldThreshold && previous != null && alternatives < 24) {
+          changedNumbers(previous, literal, shifted, field => {
             if (field.length > 1024 || size + field.length > 8192) return true;
             item.fields.push(place + field);
             size += field.length;
@@ -381,25 +427,27 @@ function currentRows(groups) {
 function observedText(before, after, file) {
   const a = file ? { kind: "file", data: new Map([["", fileRows(before, file.a)]]) } : tables(before);
   const b = file ? { kind: "file", data: new Map([["", fileRows(after, file.b)]]) } : tables(after);
-  if (!a || !b || a.kind !== b.kind || a.data.size !== b.data.size) return;
+  if (!a || !b || a.kind !== b.kind) return;
   const groups = [];
-  let fewer = 0;
+  // Compare each exact path independently. A missing table or a changed
+  // short vector cannot invalidate verified observations of its siblings.
+  let skipped = a.data.size !== b.data.size, fewer = 0;
   for (const [path, values] of b.data) {
     const base = a.data.get(path);
-    if (!base || !values) return;
+    if (!base || !values) { skipped = true; continue; }
     const edits = differences(base, values);
     if (!edits.length) continue;
     const rebuilt = splice(base, edits);
     if (rebuilt.length !== values.length || !rebuilt.every((s, i) => s === values[i])) return;
     const changed = edits.reduce((sum, edit) => sum + Math.max(edit.insert.length, edit.remove), 0);
-    if (changed > Math.min(base.length, values.length) / 4) return;
+    if (changed > Math.min(base.length, values.length) / 4) { skipped = true; continue; }
     fewer += base.length - values.length;
     groups.push({ base, edits, path, offset: file?.b.offset });
   }
   if (!groups.length) return;
   const header = "Current rows vs previous observation (not a version claim)." +
     (fewer > 0 ? ` ${fewer} fewer rows.` : "");
-  return { header, ...currentRows(groups) };
+  return { header, skipped, ...currentRows(groups) };
 }
 
 function declaredText(request, changes, original) {
@@ -424,7 +472,7 @@ export function priceNotice(candidate, estimate, fallback) {
     shown.push(line);
     return true;
   };
-  let partial = candidate.declared || items.length !== count;
+  let partial = candidate.declared || candidate.skipped || items.length !== count;
   const omitted = [];
   for (const { place, line, fields } of items) {
     if (show(line)) continue;

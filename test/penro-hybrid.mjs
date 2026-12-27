@@ -2128,6 +2128,28 @@ test("table revisions: nested arrays use exact paths and preserve both distant c
   assert.doesNotMatch(skip.view, /observation|-12[.]875/);
 });
 
+test("table revisions: changes to sibling arrays do not hide an independently matched path", async t => {
+  const x = await setup(t);
+  x.begin("继续");
+  x.notice({ contextWindow: 32000 });
+  const make = (value, extra) => `{${extra}"data":{"parts":${encodeRows(revisionRows(value))}}}`;
+  const origin = '"origin":[0,0,1],';
+  await revisionResult(x, "first", make("-12.875", origin));
+  const oversized = `"wide":[${"0,".repeat(8192)}0],`;
+  const variants = ['"origin":[0,0,2],', "", origin, '"unrelated":[7],', oversized, oversized];
+  for (const [i, extra] of variants.entries()) {
+    const value = `${240 + i}.5000`;
+    const raw = make(value, extra);
+    const { view } = await revisionResult(x, "change" + i, raw);
+    assert.ok(view.includes('$["data"]["parts"][731] ' + revisionRows(value)[731]), `lost row on change ${i}`);
+    assert.match(view, /partial/i);
+    assert.doesNotMatch(view, /-12[.]875|Table delta|\$\["(?:origin|unrelated)"\]/);
+    assert.ok(x.controller().estimate(view) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+  }
+  const next = await revisionResult(x, "other", make("-80.875", origin), undefined, "another_source");
+  assert.doesNotMatch(next.view, /observation|-80[.]875/);
+});
+
 test("table revisions: long rows show exact current numeric fields and never a fabricated patch", async t => {
   for (const declared of [false, true]) {
     const x = await setup(t);
@@ -2148,6 +2170,48 @@ test("table revisions: long rows show exact current numeric fields and never a f
     assert.doesNotMatch(view, /-12[.]875|9007199254740992|Table delta/);
     const page = await x.context({ action: "read", target: "edited", column: raw.indexOf("240.5000"), limit: 1 });
     assert.ok(page.lines[0].text.startsWith("240.5000"));
+  }
+});
+
+test("table revisions: adjacent inserts and deletes retain a unique long row at its current position", async () => {
+  const { revisionText, priceNotice, tableDelta, applyDelta } = await import("../penro-revisions.js");
+  const points = Array.from({ length: 380 }, (_, i) => i);
+  const row = value => `{"points":[${points}],"transform":{"height":${value}},"unit":"mm"}`;
+  const make = (value, at) => {
+    const rows = revisionRows("0");
+    rows[731] = row(value);
+    if (at != null) rows.splice(at, 0, '{"added":1.7500}');
+    return encodeRows(rows);
+  };
+  for (const [from, to] of [[null, 731], [null, 732], [731, null], [732, null]]) {
+    const before = make("-12.875", from), after = make("240.5000", to);
+    assert.equal(applyDelta(before, tableDelta(before, after)), after);
+    for (const observation of [true, false]) {
+      const request = { observation, inline: before, base: { id: "part", revision: 1 }, label: "part@2" };
+      const result = priceNotice(revisionText("test", request, after), s => Math.ceil(s.length / 4));
+      assert.ok(result.includes(`[${to === 731 ? 732 : 731}]["transform"]["height"] 240.5000`));
+      assert.equal(result.includes("1.7500"), to != null);
+      assert.match(result, /partial/i);
+      assert.doesNotMatch(result, /-12[.]875|Table delta/);
+    }
+  }
+});
+
+test("table revisions: ambiguous long rows in an unequal edit stay partial without guessing a pairing", async () => {
+  const { revisionText, priceNotice } = await import("../penro-revisions.js");
+  const row = (v, s = "mm") => `{"u":"${s}","p":[${"0,".repeat(550)}${v}]}`;
+  const wrap = rows => encodeRows(["0", "1", "2", "3", ...rows, "4", "5", "6", "7", "8"]);
+  const old = row("-12.875"), next = row("240.5000"), peer = row("777.3750");
+  const allChanged = (n, value) => `[${(n + ",").repeat(550)}${value}]`;
+  for (const [a, b] of [
+    [[old, peer], [next]], [[old], [peer, next]], [[old], ["11", row("240.5000", "cm")]],
+    [[allChanged("0", "-12.875")], ["11", allChanged("1", "240.5000")]],
+  ]) {
+    const candidate = revisionText("test", { observation: true, inline: wrap(a) }, wrap(b));
+    const hint = priceNotice(candidate, s => Math.ceil(s.length / 4));
+    assert.match(hint, /partial/i);
+    assert.match(hint, /omitted row:/i);
+    assert.doesNotMatch(hint, /-12[.]875|240[.]5000|777[.]3750/);
   }
 });
 
