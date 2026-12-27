@@ -298,6 +298,20 @@ function lookup(session, target, resultSeq) {
   return { text: raw.text, source: "raw:" + event.seq };
 }
 
+// query is a line filter. Do not seek the normal page to the match: existing
+// readers concatenate lines using nextOffset/nextColumn. Add a separate,
+// bounded source slice on the first page of a clipped matching line.
+function matchWindow(line, number, query) {
+  const matchColumn = line.indexOf(query);
+  let column = Math.max(0, matchColumn - 128);
+  let end = Math.min(line.length, matchColumn + query.length + 192);
+  // All archive columns are zero-based UTF-16 offsets.
+  if (column && /[\uDC00-\uDFFF]/.test(line[column])) column--;
+  if (end < line.length && /[\uD800-\uDBFF]/.test(line[end - 1])) end++;
+  return { line: number, column, matchColumn, text: line.slice(column, end),
+    more: line.indexOf(query, matchColumn + 1) >= 0 };
+}
+
 export function readArchive(session, args, estimate, origin, onContent) {
   if (origin) {
     if (origin.target !== args.target) denied();
@@ -336,10 +350,27 @@ export function readArchive(session, args, estimate, origin, onContent) {
         result.lines.pop();
         break;
       }
-      while (!fits() && row.text.length) row.text = row.text.slice(0, Math.floor(row.text.length / 2));
-      if (!row.text.isWellFormed()) row.text = row.text.slice(0, -1);
+      const trimPage = () => {
+        while (row.text) {
+          if (!row.text.isWellFormed()) row.text = row.text.slice(0, -1);
+          result.nextColumn = start + row.text.length;
+          if (fits()) break;
+          row.text = row.text.slice(0, Math.floor(row.text.length / 2));
+        }
+      };
+      trimPage();
       if (!row.text) denied();
-      result.nextColumn = start + row.text.length;
+      if (query && !start && !row.text.includes(query)) {
+        const original = row.text;
+        result.hit = matchWindow(lines[i], row.line, query);
+        trimPage();
+        if (!row.text) {
+          // A hint must never prevent ordinary paging.
+          delete result.hit;
+          row.text = original;
+          result.nextColumn = original.length;
+        }
+      }
       break;
     }
   }
