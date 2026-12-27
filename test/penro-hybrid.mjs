@@ -2160,7 +2160,7 @@ test("table revisions: outer scalars cannot revive absent values or manufacture 
   assert.equal(hint('{"unit":"m","renamed":[1,2,3,4,6]}'), undefined);
   const big = hint(`{"label":"unfit-${"z".repeat(3000)}","rows":[1,2,3,4,6]}`);
   assert.match(big, /partial/i);
-  assert.ok(big.includes('$["rows"][4] 6'));
+  assert.ok(big.includes('$["rows"] [1,2,3,4,6]'));
   assert.doesNotMatch(big, /unfit-|"previous"/);
 });
 
@@ -2244,12 +2244,105 @@ test("table revisions: changes to sibling arrays do not hide an independently ma
     const raw = make(value, extra);
     const { view } = await revisionResult(x, "change" + i, raw);
     assert.ok(view.includes('$["data"]["parts"][731] ' + revisionRows(value)[731]), `lost row on change ${i}`);
-    assert.match(view, /partial/i);
-    assert.doesNotMatch(view, /-12[.]875|Table delta|\$\["(?:origin|unrelated)"\]/);
+    if (i === 0) assert.ok(view.includes('Field $["origin"] [0,0,2]'));
+    else assert.match(view, /partial/i);
+    if (i === 1) assert.ok(view.includes('Not in current result: $["origin"]'));
+    assert.doesNotMatch(view, /-12[.]875|Table delta/);
+    if (i !== 2) assert.doesNotMatch(view, /\[0,0,1\]/);
     assert.ok(x.controller().estimate(view) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
   }
   const next = await revisionResult(x, "other", make("-80.875", origin), undefined, "another_source");
   assert.doesNotMatch(next.view, /observation|-80[.]875/);
+});
+
+test("table revisions: small numeric vectors keep all components even above the edit ratio", async t => {
+  const x = await setup(t);
+  x.begin("继续");
+  x.notice({ contextWindow: 32000 });
+  const body = (v, n) => `{"axes.x":{"local":${v}},"parts":${encodeRows(revisionRows(n))}}`;
+  await revisionResult(x, "base", body("[0,-300.1250,0]", "-12.875"));
+  const raw = body("[-0,317.1250,9.007e+42]", "240.5000");
+  const { view } = await revisionResult(x, "now", raw);
+  assert.ok(view.includes('$["axes.x"]["local"] [-0,317.1250,9.007e+42]'));
+  assert.ok(view.includes('$["parts"][731] ' + revisionRows("240.5000")[731]));
+  assert.doesNotMatch(view, /-300[.]1250|-12[.]875|Table delta/);
+  const changed = await revisionResult(x, "only", body("[0,9007199254740993,0]", "240.5000"));
+  assert.ok(changed.view.includes('$["axes.x"]["local"] [0,9007199254740993,0]'));
+  const read = await x.context({ action: "read", target: "now", column: raw.indexOf("317.1250"), limit: 1 });
+  assert.ok(read.lines[0].text.startsWith("317.1250"));
+});
+
+test("table revisions: long records keep local context, including units, states and short vectors", async t => {
+  const x = await setup(t);
+  x.begin("Next step");
+  x.notice({ contextWindow: 32000 });
+  const make = (value, unit, enabled, axis) => {
+    const data = revisionRows("0");
+    const points = Array.from({ length: 380 }, (_, i) => i);
+    data[731] = `{"points":[${points}],"scale":{"y":${value},"u":${unit},"on":${enabled},"axis":[0,${axis},-0]}}`;
+    return encodeRows(data);
+  };
+  await revisionResult(x, "prev", make("-12.875", '"mm"', false, 3));
+  const raw = make("240.5000", '"cm"', true, 9);
+  const { view } = await revisionResult(x, "fresh", raw);
+  for (const part of ['["y"] 240.5000', '["u"] "cm"', '["on"] true', '["axis"] [0,9,-0]'])
+    assert.ok(view.includes('[731]["scale"]' + part), part);
+  assert.match(view, /partial/i);
+  assert.doesNotMatch(view, /-12[.]875|"mm"|Table delta/);
+  const same = await revisionResult(x, "unchanged-unit", make("250.000", '"cm"', true, 9));
+  assert.ok(same.view.includes('[731]["scale"]["u"] "cm"'));
+  const state = await revisionResult(x, "only-state", make("250.000", "null", false, 9));
+  assert.ok(state.view.includes('[731]["scale"]["u"] null'));
+  assert.ok(state.view.includes('[731]["scale"]["on"] false'));
+  assert.doesNotMatch(state.view, /"cm"|Table delta/);
+});
+
+test("table revisions: a missing field is named without reviving it or claiming deletion", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const parts = encodeRows(revisionRows("-0"));
+  const make = extra => `{"params":{${extra}},"parts":${parts}}`;
+  const old = make('"u.v":"mm","other":"legacy"');
+  await revisionResult(x, "first", old);
+  const { view } = await revisionResult(x, "absent", make('"other":"legacy"'));
+  assert.ok(view.includes('Not in current result: $["params"]["u.v"]'));
+  assert.doesNotMatch(view, /"mm"|\bdeleted\b|Table delta/i);
+  const repeated = await revisionResult(x, "repeat", make('"other":"legacy"'));
+  assert.doesNotMatch(repeated.view, /Not in current result|previous observation/);
+  for (const [i, next] of ["null", "{}", "[]", '{"scale":1}'].entries()) {
+    await revisionResult(x, `prev${i}`, old);
+    const fresh = await revisionResult(x, `next${i}`, make(`"u.v":${next},"other":"fresh"`));
+    assert.doesNotMatch(fresh.view, /Not in current result|"mm"/);
+  }
+  const unrelated = await revisionResult(x, "other-source", make(""), undefined, "elsewhere");
+  assert.doesNotMatch(unrelated.view, /Not in current result|previous observation/);
+});
+
+test("table revisions: missing keys in matched rows are explicit at either length", async () => {
+  const { revisionText, priceNotice } = await import("../penro-revisions.js");
+  for (const length of [3, 380]) {
+    const row = extra => `{"points":[${Array.from({ length }, (_, i) => i)}],"p":{"v":-0${extra}}}`;
+    const wrap = extra => `[0,1,2,3,${row(extra)},5,6,7,8]`;
+    const before = wrap(',"u.v":"mm"');
+    const hint = priceNotice(revisionText("test", { inline: before, observation: true }, wrap("")), s => Math.ceil(s.length / 4));
+    assert.ok(hint.includes('Not in current result: [4]["p"]["u.v"]'));
+    assert.doesNotMatch(hint, /"mm"|deleted/i);
+  }
+});
+
+test("table revisions: compact vectors preserve dimensions, not arbitrary dissimilar lists", async () => {
+  const { revisionText, priceNotice } = await import("../penro-revisions.js");
+  const wrap = cells => `{"local":[${cells}],"parts":[{"n":1},{"n":2},{"n":3},{"n":4}]}`;
+  const compare = (a, b) => priceNotice(revisionText("test", { observation: true, inline: wrap(a) }, wrap(b)), s => Math.ceil(s.length / 4));
+  for (const n of [2, 3, 4, 8, 16]) {
+    const old = Array(n).fill("0").join(","), fresh = Array(n).fill("-1.20e-3").join(", ");
+    const hint = compare(old, fresh);
+    assert.ok(hint.includes(`$["local"] [${fresh}]`));
+    assert.equal(compare(fresh, fresh), undefined);
+  }
+  assert.equal(compare('1,"2",3', '1,"4",3'), undefined);
+  assert.equal(compare(Array(80).fill(1).join(","), Array(80).fill(2).join(",")), undefined);
 });
 
 test("table revisions: long rows show exact current numeric fields and never a fabricated patch", async t => {

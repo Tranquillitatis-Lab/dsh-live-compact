@@ -315,18 +315,49 @@ function fileRows(raw, file) {
   if (createHash("sha256").update(values.join("\n") + "\n").digest("hex") === file.digest) return values;
 }
 
+// Only complete, already validated flat numeric arrays qualify. Their exact
+// punctuation and numeric spelling are more useful than a changed fraction.
+function recordFields(text, fields) {
+  const data = new Map(), scalars = new Map();
+  for (const [path, { start, end }] of fields) {
+    const literal = text.slice(start, end);
+    if (text[start] === "[") {
+      const values = rows(literal);
+      data.set(path, values);
+      if (literal.length > fieldThreshold || !values?.length || values.length > 16 ||
+          !values.every(value => /^\s*[-0-9]/.test(value))) continue;
+    }
+    scalars.set(path, literal);
+  }
+  return { data, scalars, fields, text };
+}
+
+function absentPaths(before, after, raw) {
+  const absent = new Set();
+  for (const path of before.keys()) if (!after.has(path)) absent.add(path);
+  // The leaf index omits object containers. A change to {} or to another
+  // object is not an absence. Use parsed keys only, never parsed values.
+  function visit(object, parent) {
+    if (!object || typeof object !== "object" || Array.isArray(object)) return;
+    for (const key of Object.keys(object)) {
+      if (!absent.size) break;
+      const path = parent + "[" + JSON.stringify(key) + "]";
+      absent.delete(path);
+      visit(object[key], path);
+    }
+  }
+  if (absent.size) visit(JSON.parse(raw), "$");
+  return [...absent].sort();
+}
+
 function tables(raw) {
   const text = raw.trim().replace(/\r?\n\[exit code: 0\]$/, "").trimEnd();
   if (text.startsWith("[")) return { kind: "array", data: new Map([["", rows(text)]]) };
   if (!text.startsWith("{")) return;
   const fields = jsonFields(text);
   if (fields) {
-    const data = new Map(), scalars = new Map();
-    for (const [path, { start, end }] of fields) {
-      if (text[start] === "[") data.set(path, rows(text.slice(start, end)));
-      else scalars.set(path, text.slice(start, end));
-    }
-    if (data.size) return { kind: "object", data, scalars };
+    const record = recordFields(text, fields);
+    if (record.data.size) return { kind: "object", ...record };
     return;
   }
   const lines = text.split("\n");
@@ -370,9 +401,16 @@ function alignRows(previous, current) {
   return aligned;
 }
 
-// A path identifies a literal in the current row, never an object across
-// reads. Report numbers only, and only at unambiguous corresponding paths.
-function* changedNumbers(item, before, after, shifted) {
+// A path identifies a literal in the current row, not a business object.
+function* changedFields(item, before, after, shifted) {
+  // Short rows already fit verbatim. Spell out which keys are no longer
+  // present without exposing a stale value or inferring a business deletion.
+  if (after.length <= fieldThreshold) {
+    const old = jsonFields(before), current = jsonFields(after);
+    if (old && current) for (const path of absentPaths(old, current, after))
+      yield { item, field: path.slice(1), absent: true };
+    return;
+  }
   const a = jsonFields(before, true), b = jsonFields(after, true);
   if (!a || !b) return;
   if (shifted) {
@@ -384,7 +422,32 @@ function* changedNumbers(item, before, after, shifted) {
     }
     if (!anchored) return;
   }
+  // Give named fields (including units or state) a chance before a large
+  // series of changed numeric elements. Never expose the previous value.
+  let named;
+  const context = [];
+  if (before.trimStart().startsWith("{") && after.trimStart().startsWith("{")) {
+    const aFields = jsonFields(before), bFields = jsonFields(after);
+    if (!aFields || !bFields) return;
+    const prior = recordFields(before, aFields), latest = recordFields(after, bFields);
+    named = latest.scalars;
+    const parents = new Set();
+    const parent = path => path.slice(0, path.lastIndexOf('["'));
+    for (const [path, value] of named) {
+      if (prior.scalars.get(path) === value) continue;
+      parents.add(parent(path));
+      yield { item, field: path.slice(1) + " " + value };
+    }
+    for (const path of absentPaths(aFields, bFields, after))
+      yield { item, field: path.slice(1), absent: true };
+    for (const [path, value] of named) {
+      if (prior.scalars.get(path) === value && parents.has(parent(path)))
+        context.push(path.slice(1) + " " + value);
+    }
+  }
+  for (const field of context) yield { item, field };
   for (const [path, { start, end }] of b) {
+    if (named?.has(path) || named?.has(path.slice(0, path.lastIndexOf("[")))) continue;
     const old = a.get(path);
     if (!old || !/[-0-9]/.test(after[start]) || !/[-0-9]/.test(before[old.start])) continue;
     const value = after.slice(start, end);
@@ -394,10 +457,11 @@ function* changedNumbers(item, before, after, shifted) {
 
 // Only send current literals. A scalar is context, not metadata inferred from
 // its name. Prioritize new/changed fields, then short, unchanged context.
-function envelope(previous, current) {
+function envelope(before, after) {
+  const previous = before.scalars, current = after.scalars;
   const required = [], optional = [];
-  let missing = false;
-  for (const key of previous.keys()) if (!current.has(key)) missing = true;
+  const absent = absentPaths(before.fields, after.fields, after.text);
+  let missing = absent.length > 0;
   for (const [path, value] of current) {
     const changed = previous.get(path) !== value;
     (changed ? required : optional).push({ path, value });
@@ -405,9 +469,11 @@ function envelope(previous, current) {
   const order = (a, b) => a.value.length - b.value.length || byPath(a, b);
   const items = [];
   let size = 0;
-  for (const { path, value } of [...required.sort(order), ...optional.sort(order)]) {
-    const changed = previous.get(path) !== value;
-    const line = `${changed ? "Field" : "Context"} ${path} ${value}`;
+  const candidates = [...required.sort(order), ...absent.map(path => ({ path })), ...optional.sort(order)];
+  for (const { path, value } of candidates) {
+    const changed = previous.get(path) !== value || value === undefined;
+    const line = value === undefined ? `Not in current result: ${path}`
+      : `${changed ? "Field" : "Context"} ${path} ${value}`;
     if (line.length > 1024 || size + line.length > 4096 || items.length >= maxItems) {
       if (changed) missing = true;
       continue;
@@ -415,7 +481,7 @@ function envelope(previous, current) {
     size += line.length;
     items.push({ place: path, line, primary: changed });
   }
-  return { items, changed: required.length > 0, missing };
+  return { items, changed: required.length > 0 || absent.length > 0, missing };
 }
 
 function byPath(a, b) {
@@ -466,12 +532,15 @@ function currentRows(groups) {
       item.line = place + " " + literal;
       size += literal.length;
     }
-    if (literal.length > fieldThreshold && previous != null)
-      fields.push(changedNumbers(item, previous, literal, shifted));
+    if (previous != null && (literal.length > fieldThreshold ||
+        (previous.trimStart().startsWith("{") && literal.trimStart().startsWith("{"))))
+      fields.push(changedFields(item, previous, literal, shifted));
   }
-  for (const { item, field } of roundRobin(fields)) {
+  for (const { item, field, absent } of roundRobin(fields)) {
     if (field.length > 1024 || size + field.length > 8192) continue;
-    item.fields.push(item.place + field);
+    const line = (absent ? "Not in current result: " : "") + item.place + field;
+    item.fields.push(line);
+    if (absent && item.line) item.line += "\n" + line;
     size += field.length;
     if (++alternatives === maxItems) break;
   }
@@ -490,6 +559,7 @@ function observedText(before, after, file) {
     const base = a.data.get(path);
     if (!base || !values) { skipped = true; continue; }
     matched = true;
+    if (a.scalars?.has(path) && b.scalars.has(path)) continue;
     const edits = differences(base, values);
     if (!edits.length) continue;
     const rebuilt = splice(base, edits);
@@ -500,7 +570,7 @@ function observedText(before, after, file) {
     groups.push({ base, edits, path, offset: file?.b.offset });
   }
   if (!matched) return;
-  const fields = b.scalars && envelope(a.scalars, b.scalars);
+  const fields = b.scalars && envelope(a, b);
   if (!groups.length && !fields?.changed) return;
   const header = "Current rows vs previous observation (not a version claim)." +
     (fewer > 0 ? ` ${fewer} fewer rows.` : "");
@@ -550,8 +620,8 @@ export function priceNotice(candidate, estimate, fallback) {
     if (!show(line)) { gap ??= location(item); partial = true; continue; }
     if (line !== item.line) { partial = true; deferred.push(...item.fields.slice(1)); }
   }
-  for (const item of context) if (!item.primary) show(item.line);
   for (const line of deferred) show(line);
+  for (const item of context) if (!item.primary) show(item.line);
   const tail = [];
   for (const item of items) {
     if (item.primary) continue;
