@@ -4,6 +4,7 @@ import { Readable } from "node:stream";
 import { test } from "node:test";
 import vm from "node:vm";
 import { registerLiveCompactDock } from "../penro-dock.js";
+import { installControls, owns, ownsAutomatic } from "../penro-host.js";
 
 const OWNER = { principal: { kind: "owner" } };
 const API = "/api/live-compact/";
@@ -13,7 +14,8 @@ const snapshot = (sessionId = "session-a", extra = {}) => ({ sessionId, preset: 
   cacheReadTokens: 90000, measuredPromptTokens: 120000, savedByLayer: { offloads: 30000, cuts: 8000, folds: 16000 },
   offloads: 7, cuts: 3, folds: 2, nativeCompactions: 1, tau: 10, offload_q: 0.125, window: 128000, ...extra });
 
-function routesFor(controls = { getStatus: (id) => snapshot(id), action: ({ sessionId }) => snapshot(sessionId) }) {
+function routesFor(controls = { getStatus: (id) => snapshot(id), action: ({ sessionId }) => snapshot(sessionId) },
+  install = registerLiveCompactDock) {
   const routes = new Map();
   const host = { webServer: { register(route) {
     assert.equal(route.kind, "exact");
@@ -22,7 +24,7 @@ function routesFor(controls = { getStatus: (id) => snapshot(id), action: ({ sess
     routes.set(route.path, route);
     return () => routes.delete(route.path);
   } } };
-  const stop = registerLiveCompactDock(host, controls);
+  const stop = install(host, controls);
   async function call(name, method, body, options = {}) {
     const bytes = body === undefined ? [] : [typeof body === "string" ? body : JSON.stringify(body)];
     const req = Object.assign(Readable.from(options.chunks ?? bytes), {
@@ -85,6 +87,125 @@ test("status returns the host snapshot with no-store and rejects invalid or unkn
   const wrongMethod = await call("status", "POST");
   assert.equal(wrongMethod.code, 405);
   assert.equal(wrongMethod.headers.Allow, "GET");
+});
+
+test("automatic ownership tolerates legacy mocks while controls require the bound engine", () => {
+  const engine = { standDown: () => false };
+  const other = {};
+  const agent = { session: { id: "session-a" } };
+  assert.equal(ownsAutomatic(engine, agent), true);
+  assert.equal(owns(engine, agent), false);
+  agent.ctx = { compaction: engine };
+  assert.equal(ownsAutomatic(engine, agent), true);
+  assert.equal(owns(engine, agent), true);
+  agent.ctx.compaction = other;
+  assert.equal(ownsAutomatic(engine, agent), false);
+  assert.equal(owns(engine, agent), false);
+  const proxy = { [Symbol.for("cordis.original")]: engine };
+  agent.ctx = { get: name => name === "agentPresets"
+    ? { serviceFor: (target, service) => {
+      assert.equal(target, agent);
+      assert.equal(service, "compaction");
+      return proxy;
+    } } : other };
+  assert.equal(ownsAutomatic(engine, agent), true);
+  assert.equal(owns(engine, agent), true);
+  agent.ctx = { get: name => name === "agentPresets" ? { serviceFor: () => undefined } : engine };
+  assert.equal(ownsAutomatic(proxy, agent), true);
+  assert.equal(owns(engine, agent), true);
+  agent.ctx = { get: () => undefined };
+  assert.equal(ownsAutomatic(engine, agent), false);
+  assert.equal(owns(engine, agent), false);
+});
+
+function residentRoutes({ agent, stat = async () => undefined } = {}) {
+  let stateReads = 0, storageReads = 0, command;
+  const engine = { liveConfig: {}, ctx: {}, sessionState: new Map(), standDown: () => false,
+    stateFor() { stateReads++; throw Error("Unmanaged agents must not create Live Compact state"); } };
+  const routes = routesFor(undefined, host => {
+    engine.hostService = name => name === "webServer" ? host.webServer :
+      name === "agents" ? { get: id => agent?.session?.id === id ? agent : undefined } :
+      name === "sessionPersistence" ? { stat: id => { storageReads++; return stat(id); } } :
+      name === "commands" ? { register(definition) { command = definition; return () => { command = undefined; }; } } : undefined;
+    return installControls(engine, { liveAgent: () => undefined });
+  });
+  return { ...routes, engine, setAgent(value) { agent = value; },
+    counts: () => ({ stateReads, storageReads }), slash: rawInput => command.handler({ agent, rawInput }) };
+}
+
+const unmanaged = sessionId => ({ sessionId, managed: false, showStatusPill: false, reason: "other-compaction-engine" });
+
+test("#190 resident sessions owned by another engine return a hidden status and reject controls", async () => {
+  const other = {};
+  for (const ctx of [{ compaction: other }, { get: name => name === "compaction" ? other : undefined },
+    { get: name => name === "agentPresets" ? { serviceFor: () => other } : undefined },
+    { get: name => name === "compaction" ? { [Symbol.for("cordis.original")]: other } : undefined }]) {
+    const sessionId = "session-a";
+    const dock = residentRoutes({ agent: { session: { id: sessionId }, ctx } });
+    const status = await dock.call("status", "GET");
+    assert.equal(status.code, 200);
+    assert.deepEqual(status.data, unmanaged(sessionId));
+    assert.equal(status.headers["Cache-Control"], "no-store");
+    for (const action of ["freeze", "disable", "preset"]) {
+      assert.equal((await dock.call("action", "POST", { sessionId, action, preset: "latest" })).code, 404);
+    }
+    assert.equal((await dock.slash("status")).kind, "error");
+    assert.equal((await dock.slash("freeze")).kind, "error");
+    assert.deepEqual(dock.counts(), { stateReads: 0, storageReads: 0 });
+    const missing = await dock.call("status", "GET", undefined, { url: API + "status?sessionId=missing" });
+    assert.equal(missing.code, 404);
+    assert.deepEqual(missing.data, { error: "Session not found" });
+    assert.deepEqual(dock.counts(), { stateReads: 0, storageReads: 1 });
+    dock.stop();
+  }
+});
+
+test("#190 missing or unstable compaction bindings retain the prior unavailable response", async () => {
+  for (const ctx of [undefined, { get: () => undefined }, { get: () => ({}) }]) {
+    const dock = residentRoutes({ agent: { session: { id: "session-a" }, ctx } });
+    const status = await dock.call("status", "GET");
+    assert.equal(status.code, 404);
+    assert.deepEqual(status.data, { error: "Session not found" });
+    assert.deepEqual(dock.counts(), { stateReads: 0, storageReads: 0 });
+    dock.stop();
+  }
+});
+
+test("#190 a shared dock still finds a later managed engine before reporting an unmanaged session", async () => {
+  const session = { id: "session-a", seq: 0 };
+  const dock = residentRoutes({ agent: { session, ctx: { compaction: {} } } });
+  const state = { key: session.id, statsPrefix: { session: new WeakRef(session), end: 0,
+    cuts: { count: 0, saved: 0 }, native: 0 } };
+  state.penro = { state, policy: { getReuseTau: () => 10, getOffloadPrior: () => 0.125 }, contextWindow: 128000 };
+  const managed = { liveConfig: {}, ctx: { tokenMeter: { measure: () => ({ totalTokens: 1200 }) } },
+    sessionState: new Map([[session.id, state]]), stateFor: () => state, standDown: () => false };
+  const agent = { session, ctx: { compaction: managed } };
+  managed.hostService = name => name === "agents" ? { get: () => agent } : dock.engine.hostService(name);
+  const stop = installControls(managed, { liveAgent: () => undefined });
+  const status = await dock.call("status", "GET");
+  assert.equal(status.code, 200);
+  assert.equal(status.data.sessionId, session.id);
+  assert.equal(status.data.showStatusPill, true);
+  assert.equal(status.data.sessionTotals, true);
+  assert.equal(status.data.activeTokens, 1200);
+  assert.equal(status.data.reason, undefined);
+  assert.deepEqual(dock.counts(), { stateReads: 0, storageReads: 0 });
+  stop();
+  dock.stop();
+});
+
+test("#190 a resident binding to another engine wins a pending stored-session lookup", async () => {
+  let finish;
+  const sessionId = "session-a";
+  const dock = residentRoutes({ stat: () => new Promise(resolve => { finish = resolve; }) });
+  const pending = dock.call("status", "GET");
+  dock.setAgent({ session: { id: sessionId }, ctx: { compaction: {} } });
+  finish({ header: { id: sessionId, cwd: "." } });
+  const status = await pending;
+  assert.equal(status.code, 200);
+  assert.deepEqual(status.data, unmanaged(sessionId));
+  assert.deepEqual(dock.counts(), { stateReads: 0, storageReads: 1 });
+  dock.stop();
 });
 
 test("actions switch all presets and freeze state for only the named session", async () => {
@@ -622,6 +743,85 @@ test("#161 a host visibility veto unmounts the UI and stops every refresh trigge
   client.render(liveProps("session-a", false));
   assert.equal(client.requests.length, 1);
   client.unmount();
+});
+
+test("#190 an unmanaged client probes slowly and restores the same mounted session", async () => {
+  const client = await readyClient();
+  await openPanel(client);
+  assert.equal(client.timers.size, 1);
+  assert.equal([...client.timers.values()][0].ms, 2000);
+  client.tick();
+  client.respond(1, unmanaged("session-a"));
+  await client.flush();
+  assert.equal(client.tree(), null);
+  assert.deepEqual([...client.timers.values()].map(timer => timer.ms), [8000]);
+  assert.equal(client.listenerCount(), 1, "only the visibility recovery listener remains");
+  for (let inputTokens = 100; inputTokens <= 300; inputTokens += 100) {
+    client.render({ ...liveProps("session-a", false), useProjection: () => ({ inputTokens }) });
+  }
+  await client.flush();
+  assert.equal(client.requests.length, 2, "projection changes must not create an unmanaged polling loop");
+  client.document.hidden = true;
+  client.tick();
+  assert.equal(client.requests.length, 2);
+  client.document.hidden = false;
+  client.emit("document", "visibilitychange");
+  client.tick();
+  assert.equal(client.requests.length, 3, "only one recovery request may be in flight");
+  client.respond(2, unmanaged("session-a"));
+  await client.flush();
+  assert.equal(client.requests.length, 3);
+  assert.deepEqual([...client.timers.values()].map(timer => timer.ms), [8000]);
+  client.tick();
+  client.respond(3, snapshot("session-a", { activeTokens: 8000 }));
+  await client.flush();
+  assert.match(textOf(client.tree()), /8K \/ 96K/);
+  assert.equal(all(client.tree(), node => node.props.role === "dialog").length, 0);
+  assert.equal(client.requests.length, 4, "recovery must not trigger a redundant refresh loop");
+  client.render(liveProps());
+  assert.equal(client.requests.length, 5, "managed running-state updates resume immediate refreshes");
+  assert.deepEqual([...client.timers.values()].map(timer => timer.ms), [2000]);
+  client.unmount();
+  assert.equal(client.requests[4].options.signal.aborted, true);
+  assert.equal(client.timers.size, 0);
+  assert.equal(client.listenerCount(), 0);
+});
+
+test("#190 a client session change cancels recovery and ignores its late response", async () => {
+  const client = clientHarness();
+  client.render(liveProps());
+  client.respond(0, unmanaged("session-a"));
+  await client.flush();
+  client.tick();
+  assert.equal(client.requests.length, 2);
+  client.render(liveProps("session-b", false));
+  assert.equal(client.requests[1].options.signal.aborted, true);
+  assert.equal(client.requests.length, 3);
+  client.respond(2, snapshot("session-b", { activeTokens: 9000 }));
+  await client.flush();
+  client.respond(1, snapshot("session-a"));
+  await client.flush();
+  assert.match(textOf(client.tree()), /9K \/ 96K/);
+  assert.deepEqual([...client.timers.values()].map(timer => timer.ms), [8000]);
+  client.unmount();
+  assert.equal(client.timers.size, 0);
+  assert.equal(client.listenerCount(), 0);
+});
+
+test("#190 a client unmount cancels an unmanaged recovery request and its triggers", async () => {
+  const client = clientHarness();
+  client.render(liveProps());
+  client.respond(0, unmanaged("session-a"));
+  await client.flush();
+  client.tick();
+  assert.equal(client.requests.length, 2);
+  client.unmount();
+  assert.equal(client.requests[1].options.signal.aborted, true);
+  assert.equal(client.timers.size, 0);
+  assert.equal(client.listenerCount(), 0);
+  client.tick();
+  client.emit("document", "visibilitychange");
+  assert.equal(client.requests.length, 2);
 });
 
 test("#161 per-session enable and disable in the panel leave freeze independent", async () => {

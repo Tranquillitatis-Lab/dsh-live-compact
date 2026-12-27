@@ -404,6 +404,58 @@ test("large dock restores yield, share work, and merge live updates without bloc
   assert.equal(reads, scanned);
 });
 
+test("#193: native totals follow the Session across writers, polls and history replay", async t => {
+  const x = await setup(t, { localCut: false });
+  const run = await commands(x);
+  const { request } = await dock(x);
+  const scope = x.ctx.isolate("compaction");
+  const writer = new Engine(scope, { auto: false, localCut: false });
+  t.after(() => scope.fiber.dispose());
+  await writer.answeredRoute;
+  writer.engineFor = () => ({ engine: "cloud", source: "fixture" });
+  writer.listedProviders = () => [{ id: "fixture", visibleModels: ["gpt-5.4"], baseURL: "https://offline.invalid" }];
+  writer.providerLayers = writer.configurableProviders = writer.catalogProviders = () => [];
+  writer.profilePatchText = () => "";
+  x.llm.stream = async function* () {
+    yield { type: "text-delta", index: 0, text: "Summary of completed task." };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+  // The isolated writer owns its agent. Both agents share the same Session.
+  const writerAgent = { ...x.agent, ctx: scope };
+  const state = writer.stateFor(writerAgent);
+  const check = async count => {
+    const [web, slash] = await Promise.all([request(), run("status")]);
+    assert.equal(web.body.sessionTotals, true);
+    const status = JSON.parse(slash.text.slice("Live Compact ".length));
+    assert.deepEqual([web.body.nativeCompactions, status.nativeCompactions, web.body.cuts], [count, count, 0]);
+  };
+  const attached = { key: x.session.id }, append = x.session.append.bind(x.session);
+  t.mock.method(x.session, "append", (...args) => {
+    const event = append(...args);
+    if (event.data?.source?.kind === "compact-checkpoint") bindStats(attached, x.session);
+    return event;
+  });
+  x.begin();
+  await check(0);
+  for (let i = 0; i < 2; i++) {
+    const from = x.session.surface.nodes.length;
+    const { seq: end } = x.round("official-" + i, "report line\n".repeat(1500));
+    const start = x.session.surface.nodes[from];
+    x.round("tail-" + i, "recent");
+    x.end();
+    x.begin("continue");
+    await writer.compactRegion(start, end, writerAgent, x.signal);
+    assert.equal(state.nativeCompactions, i + 1);
+    await check(i + 1);
+  }
+  await check(2);
+  assert.equal(await restoreStats(attached, x.session, x.meter), true);
+  assert.equal(attached.nativeCompactions, 2);
+  x.engine.dropSessionState(x.session.id);
+  x.engine.stateFor(x.agent);
+  await check(2);
+});
+
 test("dock and slash share live cut totals across engines on the same session (#157)", async t => {
   const x = await setup(t);
   const run = await commands(x);
@@ -443,7 +495,14 @@ test("dock and slash share live cut totals across engines on the same session (#
     assert.deepEqual([web.body.savedByLayer.cuts, web.body.savedTokens, status.savedTokens], [saved, saved, saved]);
   };
   await check(0, 0);
-  for (const span of spans.slice(0, 9)) await other.commitSelectedSpan(x.agent, span, x.signal);
+  const previous = x.agent.ctx;
+  x.agent.ctx = scope;
+  assert.equal(owns(other, x.agent), true);
+  try {
+    for (const span of spans.slice(0, 9)) await other.commitSelectedSpan(x.agent, span, x.signal);
+  } finally {
+    x.agent.ctx = previous;
+  }
   const cards = () => x.session.snapshotEvents().filter(e => e.data?.source?.kind === "spine-checkpoint");
   const saved = () => cards().reduce((sum, e, i) => sum + spans[i].tokens - x.meter.estimateMessage(e.data), 0);
   assert.equal(cards().length, 9);

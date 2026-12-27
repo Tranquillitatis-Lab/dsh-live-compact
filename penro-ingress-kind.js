@@ -32,7 +32,12 @@ function declaredKind(definition, args) {
 
 function ingressHint(meta) {
   const hint = meta?.liveCompact?.ingress;
-  return hint === undefined ? undefined : hint === "read";
+  const op = meta?.toolOperation;
+  if (hint !== undefined && hint !== "read") return false;
+  if (op === undefined) return hint === "read" ? true : undefined;
+  // Unknown revisions, incomplete records and non-content responses do not inherit a name fallback.
+  return op !== null && typeof op === "object" && !Array.isArray(op) && op.version === 1 &&
+    op.operation === "read" && op.mutates === false && op.resultKind === "content";
 }
 
 function operation(exec, result) {

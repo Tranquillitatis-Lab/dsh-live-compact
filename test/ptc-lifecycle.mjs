@@ -4,6 +4,7 @@ import { createAssistantMessage, createToolResultMessage } from "@deepseek-ai/ds
 import * as sessions from "@deepseek-ai/dsh-session";
 import { setup, sessionLog } from "./helpers/hybrid.mjs";
 import { mountPtc } from "./helpers/ptc.mjs";
+import { toolOperation } from "dsh-live-compact/tool-operation";
 
 async function ptc(t) {
   const x = await setup(t, {}, undefined, undefined, { mode: "ptc" });
@@ -129,7 +130,7 @@ test("PTC seals the program before later side effects or context access", async 
   ]);
 });
 
-for (const [source, mixed] of [["kind", false], ["kind", true], ["meta", false], ["meta", true]]) {
+for (const [source, mixed] of ["kind", "meta", "operation"].flatMap(source => [[source, false], [source, true]])) {
   test(`PTC: third-party reader via ${source} (${mixed ? "read + edit" : "read"})`, async t => {
     let publishedMeta = false;
     const x = await setup(t, {}, undefined, undefined, { mode: "ptc" });
@@ -138,8 +139,13 @@ for (const [source, mixed] of [["kind", false], ["kind", true], ["meta", false],
       name: "library", description: "Fixture", host: "independent",
       parameters: { type: "object", properties: { op: { type: "string" } } },
       output: { schema: { type: "string" }, render: (_, value) => [{ type: "text", text: value }],
-        ...(source === "meta" && { presentationMeta(args) {
+        ...(source !== "kind" && { presentationMeta(args) {
           publishedMeta = true;
+          if (source === "operation") {
+            const reading = args.op === "get";
+            return toolOperation({ operation: reading ? "read" : "write", mutates: !reading,
+              resultKind: reading ? "content" : "receipt" });
+          }
           return { liveCompact: { ingress: args.op === "get" ? "read" : "default" } };
         } }),
       },
@@ -159,7 +165,7 @@ for (const [source, mixed] of [["kind", false], ["kind", true], ["meta", false],
     const result = await runCode(x, program);
     assert.equal(result.isError, false, JSON.stringify(result.content).slice(0, 300));
     // DSH 0.2.0 never invokes output.presentationMeta. No signal means ordinary pricing.
-    if (mixed || (source === "meta" && !publishedMeta)) assert.match(result.content[0].text, /shadow:ingress:outer/);
+    if (mixed || (source !== "kind" && !publishedMeta)) assert.match(result.content[0].text, /shadow:ingress:outer/);
     else assert.ok(result.content[0].text.includes(text), "pure reader should be delivered intact");
   });
 }

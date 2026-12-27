@@ -227,6 +227,31 @@ test("v1.3 pure PTC reads preserve the exact 12000-token floor and archive only 
   }
 });
 
+test("versioned operation metadata protects only non-mutating content, even without UI intent", () => {
+  const read = { version: 1, operation: "read", mutates: false, resultKind: "content" };
+  const check = (toolOperation, name = "library", legacy, view) => {
+    const meta = { toolOperation, ...(legacy && { liveCompact: { ingress: legacy } }) };
+    return readIngress({ name, definition: { presentCall: () => view } }, { meta }, []);
+  };
+  assert.equal(check(read), true);
+  for (const invalid of [null, "read", [], {}, { ...read, version: 2 }, { ...read, mutates: "false" },
+    { ...read, mutates: true }, { ...read, operation: "search" }, { ...read, resultKind: "receipt" },
+    { ...read, resultKind: "diagnostic" }, { ...read, mutates: undefined }]) {
+    assert.equal(check(invalid, "ops_read_files", "read"), false);
+  }
+  assert.equal(check(read, "library", "default"), false);
+  assert.equal(check(read, "library", undefined, { card: "generic", kind: "edit" }), false);
+  assert.equal(check(undefined, "library", "read"), true);
+  assert.equal(readIngress({ name: "library", arguments: { toolOperation: read } },
+    { value: { toolOperation: read }, content: [block(JSON.stringify(read))] }, []), false);
+  const logged = toolOperation => readIngress({ name: "run_code", token: Symbol() }, {}, [
+    { type: "tool/ptc-dispatch-start", data: { name: "library", subCallId: "a" } },
+    { type: "tool/ptc-dispatch", data: { name: "library", subCallId: "a", meta: { toolOperation } } },
+  ]);
+  assert.equal(logged(read), true);
+  assert.equal(logged({ ...read, mutates: true }), false);
+});
+
 test("read pricing follows the operation, not the tool name, arguments or output text", async t => {
   const x = await setup(t);
   x.begin();

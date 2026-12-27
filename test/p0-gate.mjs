@@ -42,7 +42,7 @@ import {
   writeShadowOwner,
 } from "../shadow.js";
 import { windowsAclCall } from "./helpers/windows-acl.mjs";
-import { DEFAULTS, readSettings } from "../settings.js";
+import { DEFAULTS, configSnapshot, readSettings } from "../settings.js";
 import shellEntry from "../shell.js";
 
 const failures = [];
@@ -769,8 +769,8 @@ check("p0-15 importing index never resolves shadow-search.js", () => {
   assert.equal(/shadow-search/.test(resolved), false);
 });
 
-check("p0-15 package version is 1.3.2", () => {
-  assert.equal(packageJson.version, "1.3.2");
+check("p0-15 package version is 1.3.3", () => {
+  assert.equal(packageJson.version, "1.3.3");
 });
 
 check("p0-15 README drops obsolete backup limits", () => {
@@ -846,6 +846,14 @@ check("p0-17 config beats env beats default", () => {
   assert.equal(readSettings({}, {}).pointerTokens, DEFAULTS.chunkMax);
   assert.equal(readSettings({ chunkMax: 40000 }, {}).pointerTokens, 40000);
   assert.equal(readSettings({ chunkMax: 40000, pointerTokens: 7000 }, {}).pointerTokens, 7000);
+});
+
+check("p0-17 optional policy arrays preserve absence and explicit empty resets", () => {
+  const absent = configSnapshot(shellEntry.Config({}));
+  for (const key of ["modelPolicies", "statelessResponsesRoutes", "presetEngines"]) {
+    assert.equal(Object.hasOwn(absent, key), false, key);
+    assert.deepEqual(configSnapshot(shellEntry.Config({ [key]: [] }))[key], [], key);
+  }
 });
 
 if (failures.length) {

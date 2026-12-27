@@ -52,6 +52,19 @@ function summaryBlocksText(blocks) {
     .join("\n");
 }
 
+// A generated footer follows the model output, which can quote older markers.
+// Legacy summaries may have a single bare pointer without a footer.
+function officialIndexTarget(blocks) {
+  let footer, bare, ambiguous = false;
+  const pattern = /\[shadow:(official:\d+-[a-f0-9]{8})\](\r?\n\[Live Compact official backup:)?/g;
+  for (const [, id, attached] of summaryBlocksText(blocks).matchAll(pattern)) {
+    if (attached) footer = id;
+    if (bare && bare !== id) ambiguous = true;
+    bare = id;
+  }
+  return footer ?? (ambiguous ? undefined : bare);
+}
+
 // Build the first level from the current surface. Never discover archive IDs
 // by scanning Shadow or by following strings in user/tool content.
 function visibleIndex(session) {
@@ -72,10 +85,10 @@ function visibleIndex(session) {
       for (const refSeq of refs) {
         const ref = Number.isSafeInteger(refSeq) && refSeq >= 0 ? session.eventAt(refSeq) : null;
         if (ref?.type !== "compaction/summary") continue;
-        const match = /\[shadow:(official:\d+-[a-f0-9]{8})\]/.exec(summaryBlocksText(ref.data?.summary));
-        if (match && !seenOfficial.has(match[1])) {
-          seenOfficial.add(match[1]);
-          rows.push(`x${String(seq).padStart(6, "0")} Official compaction backup → ${match[1]}`);
+        const backup = officialIndexTarget(ref.data?.summary);
+        if (backup && !seenOfficial.has(backup)) {
+          seenOfficial.add(backup);
+          rows.push(`x${String(seq).padStart(6, "0")} Official compaction backup → ${backup}`);
         }
       }
       continue;
@@ -265,6 +278,7 @@ function lookup(session, target, resultSeq) {
     toolCallId: id,
     expectedDirIdentity,
     includeText: true,
+    eventText: original,
   });
   if (!raw.ok || raw.text !== original) denied();
   if (session[inheritedEvent] && original.includes(`[shadow:${ingress}]\n[Live Compact ingress preview:`)) denied();

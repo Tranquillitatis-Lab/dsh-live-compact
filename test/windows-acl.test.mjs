@@ -386,6 +386,32 @@ test("#188 Huorong AMSI AccessViolation on PowerShell switches to AMSI-free icac
   assert.equal(isWindowsAmsiCrash(new Error("readback failed")), false);
 });
 
+for (const match of ["present", "absent", "ambiguous", "empty control"]) {
+  test(`#201 icacls: LA needs the exact current SID on the target (${match})`, t => {
+    const env = { ...ENV, SPINE_WINDOWS_ACL_ENGINE: "icacls" };
+    const f = fixture(t, env);
+    const sid = "S-1-5-21-100-200-300-500";
+    const sddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)";
+    assert.equal(verifyWindowsSddlDacl(sddl, sid, "dir").ok, false, "a RID alone cannot identify a local trustee");
+    f.access.execFile = (file, args) => {
+      if (file === win32Tool("whoami.exe", env)) return `"HOST\\admin","${sid}"\r\n`;
+      assert.equal(file, win32Tool("icacls.exe", env));
+      if (args.includes("/save")) writeFileSync(args[2], sddl);
+      if (args.includes("/findsid")) {
+        assert.equal(args[0], f.dir);
+        if (match === "ambiguous") return "same response";
+        if (match === "empty control" && args[2] === "*S-1-1-0") return "";
+        if (args[2] === "*" + sid) return match === "absent" ? "absent" : "found";
+        return args[2] === "*S-1-5-18" ? "found" : "absent";
+      }
+      return "";
+    };
+    if (match === "present") ensureShadowDir(f.dir, f.access);
+    else assert.throws(() => ensureShadowDir(f.dir, f.access), { code: "ESHADOWACCESS" });
+    assert.equal(shadowAccessFused(), match !== "present");
+  });
+}
+
 test("#188 SPINE_WINDOWS_ACL_ENGINE=icacls skips PowerShell, strips legacy ACE via /restore, and fails closed on bad SDDL", (t) => {
   const env = { ...ENV, SPINE_WINDOWS_ACL_ENGINE: "icacls" };
   const f = fixture(t, env);

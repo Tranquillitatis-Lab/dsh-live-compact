@@ -2,7 +2,7 @@
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { agentLoopMarkers } from "./adapter.js";
 import { hybridSettings } from "./settings.js";
-import { MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
+import { isBridgeCallId, MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
 import { registerLiveCompactDock } from "./penro-dock.js";
 import { offload } from "./penro-ingress.js";
@@ -47,15 +47,41 @@ const parameters = {
   },
 };
 
-export function owns(engine, agent) {
-  if (!agent?.session?.id || engine.disposed || engine.standDown()) return false;
+// Cordis returns undefined both before the first binding and after unbinding.
+// Remember either live identity across wrappers, without retaining a session
+// or carrying its binding history into a new session with the same ID.
+const previouslyBound = new WeakSet();
+
+function activeCompaction(agent) {
   // In 0.3 the Agent's scope can see the global provider while its preset
   // owns a separate service. Follow the Agent's bound revision across HMR.
-  const ctx = agent.ctx;
+  const ctx = agent?.ctx;
   const active = typeof ctx?.get === "function"
     ? ctx.get("agentPresets")?.serviceFor?.(agent, "compaction") ?? ctx.get("compaction")
     : ctx?.compaction;
-  return original(active) === original(engine);
+  if (active != null) {
+    previouslyBound.add(original(agent));
+    if (agent.session) previouslyBound.add(original(agent.session));
+  }
+  return active;
+}
+
+function ownsProvider(engine, agent, active) {
+  const owner = original(engine);
+  return !!agent?.session?.id && original(active) === owner && !owner.disposed && !owner.standDown();
+}
+
+export function ownsAutomatic(engine, agent, session = agent?.session) {
+  if (agent && agent.session !== session) return false;
+  const active = activeCompaction(agent);
+  if (active === undefined) {
+    return !previouslyBound.has(original(agent)) && !previouslyBound.has(original(session));
+  }
+  return ownsProvider(engine, agent, active);
+}
+
+export function owns(engine, agent) {
+  return ownsProvider(engine, agent, activeCompaction(agent));
 }
 
 function register(tools, engines, pairing) {
@@ -102,9 +128,12 @@ function register(tools, engines, pairing) {
     // Run downstream policy first. Never override a veto or safe replacement.
     stop = tools.ctx.on("tools/post-execute", async (exec, result, next) => {
       const decision = await next();
-      if (decision?.kind !== "accept" || "value" in decision || "content" in decision) return decision;
       const engine = owner(exec.agent);
       if (!engine) return decision;
+      if (isBridgeCallId(exec?.callId)) {
+        sessionController(engine, exec.agent, pairing).markBridge(exec.agent.session);
+      }
+      if (decision?.kind !== "accept" || "value" in decision || "content" in decision) return decision;
       try {
         const replacement = offload(
           engine,
@@ -294,7 +323,7 @@ const hint = "status | preset latest|paper-v1|experimental|inherit | freeze | un
 function controlsFor(engines, pairing) {
   function run(sessionId, request, invokingAgent) {
     if (!sessionId) return null;
-    let resident = false;
+    let resident = false, unmanaged = false;
     for (const engine of engines) {
       const registry = invokingAgent ? null : engine.hostService("agents");
       // A weak reference can outlive the agent that owned this ID.
@@ -302,10 +331,20 @@ function controlsFor(engines, pairing) {
         ? registry.get(sessionId) : pairing.liveAgent(engine.sessionState.get(sessionId)));
       if (!agent) continue;
       resident = true;
-      if (agent.session?.id !== sessionId || !owns(engine, agent)) continue;
+      if (agent.session?.id !== sessionId) continue;
+      if (!owns(engine, agent)) {
+        const active = activeCompaction(agent);
+        // Missing or unstable lookups cannot establish a competing owner.
+        if (active != null && original(active) === original(activeCompaction(agent)) &&
+            ![...engines].some(candidate => original(active) === original(candidate))) unmanaged = true;
+        continue;
+      }
       const controller = sessionController(engine, agent, pairing);
       if (request) changeControls(controller.state, agent, request.action, request.preset);
       return controlStatus(engine, agent, controller, { dock: !invokingAgent });
+    }
+    if (unmanaged && !request && !invokingAgent) {
+      return { sessionId, managed: false, showStatusPill: false, reason: "other-compaction-engine" };
     }
     return resident ? null : undefined;
   }

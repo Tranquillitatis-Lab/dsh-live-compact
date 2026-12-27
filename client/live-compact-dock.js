@@ -165,6 +165,7 @@ function registerLiveCompactPill(ctx, require, scope) {
     const restoring = sameStatus(data, id) && data.restoring === true;
     const preview = restoring || (sameStatus(data, id) && data.cold === true);
     const hidden = !!sameStatus(data, id) && data.showStatusPill === false;
+    const unmanaged = hidden && data.managed === false;
     const [open, setOpen] = useState(false);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
@@ -174,7 +175,9 @@ function registerLiveCompactPill(ctx, require, scope) {
     const returnToFreeze = useRef(false);
     const enableButton = useRef(null), advanced = useRef(null), focusAfterToggle = useRef(null);
     const currentId = useRef(id), generation = useRef(0), poll = useRef(null), action = useRef(null);
+    const visibility = useRef(null);
     currentId.current = id;
+    visibility.current = { hidden, unmanaged };
 
     const cancelPoll = useCallback(() => {
       generation.current += 1;
@@ -196,8 +199,12 @@ function registerLiveCompactPill(ctx, require, scope) {
       };
     }, [id, cancelPoll]);
 
-    const load = useCallback(async () => {
-      if (!id || hidden || poll.current || action.current || (typeof document !== "undefined" && document.hidden)) return;
+    useEffect(() => { if (hidden) setOpen(false); }, [hidden]);
+
+    const load = useCallback(async (recoverOwnership = false) => {
+      const { hidden, unmanaged } = visibility.current;
+      if (!id || (hidden && !(recoverOwnership && unmanaged)) || poll.current || action.current ||
+          (typeof document !== "undefined" && document.hidden)) return;
       const request = { id, generation: ++generation.current,
         controller: typeof AbortController === "function" ? new AbortController() : null };
       poll.current = request;
@@ -216,19 +223,21 @@ function registerLiveCompactPill(ctx, require, scope) {
         }
       } catch { /* Polls recover on the next projection, timer, or visibility update. */ }
       finally { if (poll.current === request) poll.current = null; }
-    }, [id, hidden]);
+    }, [id]);
 
     useEffect(() => { load(); }, [load, running, usageKey]);
     useEffect(() => {
-      if (!id || hidden) return;
-      const timer = setInterval(load, restoring ? 500 : running ? 2000 : 8000);
-      const visible = () => { if (!document.hidden) load(); };
+      if (!id || (hidden && !unmanaged)) return;
+      // Ownership can return without a new session ID; probe at the idle rate.
+      const refresh = () => load(true);
+      const timer = setInterval(refresh, unmanaged ? 8000 : restoring ? 500 : running ? 2000 : 8000);
+      const visible = () => { if (!document.hidden) refresh(); };
       if (typeof document !== "undefined") document.addEventListener("visibilitychange", visible);
       return () => {
         clearInterval(timer);
         if (typeof document !== "undefined") document.removeEventListener("visibilitychange", visible);
       };
-    }, [id, running, load, restoring]);
+    }, [id, running, load, restoring, hidden, unmanaged]);
 
     const updatePosition = useCallback(() => {
       if (!trigger.current || typeof window === "undefined") return;
