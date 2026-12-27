@@ -66,11 +66,11 @@ function verifyInput(params, route, signatures, notice) {
     last = i;
   }
   if (!count || count !== signatures.length) return;
-  const prefix = digest(JSON.stringify([params.model, params.instructions, params.tools, params.input.slice(0, last + 1)]));
+  const prefix = digest(JSON.stringify([params.model, params.instructions, params.input.slice(0, last + 1)]));
   const sent = notice && params.input.slice(last + 1).some(item => item?.role === "user" &&
     (typeof item.content === "string" ? item.content.includes(notice) :
       item.content?.some(b => b.type === "input_text" && b.text.includes(notice))));
-  return { prefix, sent };
+  return { prefix, tools: digest(JSON.stringify([params.tools])), sent };
 }
 
 function confirmation(sessionRef, receipt) {
@@ -122,6 +122,22 @@ function reportReplay(engine, controller, session, previous, outcome) {
   } catch { /* Do not affect replay or authorization when diagnostics are unavailable. */ }
 }
 
+function rejectedMarker(error) {
+  return error?.code === "invalid_encrypted_content" &&
+    (error.param === "input[0]" || error.param === "input[0].encrypted_content");
+}
+
+// pi-ai renders a non-streaming HTTP error as a status and a JSON object.
+// Free-form error text cannot identify which encrypted item was rejected.
+function rejectedHttpMarker(failure, provider) {
+  const prefix = `${provider} API error (400): `;
+  if (failure?.status !== 400 || typeof failure.message !== "string" || !failure.message.startsWith(prefix)) return false;
+  try {
+    const detail = JSON.parse(failure.message.slice(prefix.length));
+    return rejectedMarker(detail?.error ?? detail);
+  } catch { return false; }
+}
+
 // The caller supplies only the agent-loop request and its prepared dispatch.
 // A route name, a locally started series and store:false are never receipts.
 export function observePrepared(engine, agent, controller, request, prepared, pairing, owns) {
@@ -147,7 +163,7 @@ export function observePrepared(engine, agent, controller, request, prepared, pa
   const window = nativeWindow(engine, agent, controller, route, () => current() && owns(engine, agent) &&
     !request.signal?.aborted && session.seq === receipt.revision && session.surface.contentGeneration === receipt.generation &&
     preparedReplayMatches(agent, request, route));
-  let wire, completed, newReasoning, rejection;
+  let wire, completed, newReasoning, rejection, failedMarker;
   const callbacks = {
     onPayload(payload, model) {
       try {
@@ -159,9 +175,14 @@ export function observePrepared(engine, agent, controller, request, prepared, pa
       } catch { rejection = "unknown"; }
     },
     onProviderStreamEvent(event) {
+      if (event?.type === "response.failed") {
+        if (failedMarker != null || completed) rejection = "ambiguous";
+        failedMarker = rejectedMarker(event.response?.error);
+        return;
+      }
       if (event?.type !== "response.completed") return;
       const response = event.response;
-      if (completed || !wire || response?.status !== "completed" || !present(response.id) ||
+      if (completed || failedMarker != null || !wire || response?.status !== "completed" || !present(response.id) ||
           response.previous_response_id != null || response.conversation != null || !Array.isArray(response.output)) {
         rejection = "unknown";
         return;
@@ -175,6 +196,11 @@ export function observePrepared(engine, agent, controller, request, prepared, pa
     },
   };
   return observeResponses(prepared, route, callbacks, chunk => {
+    if (chunk.reason?.kind === "error") {
+      if (!completed && wire && !rejection && (failedMarker || rejectedHttpMarker(chunk.reason.failure, route.provider)))
+        window?.rejected();
+      return;
+    }
     const r = chunk.replayState?.response;
     if (!completed || !current() || request.signal?.aborted || agent.session !== session ||
         receipt.revision !== session.seq || receipt.generation !== session.surface.contentGeneration ||
@@ -182,8 +208,12 @@ export function observePrepared(engine, agent, controller, request, prepared, pa
         r?.responseId !== completed || r.kind !== "pi-ai" || r.version !== 2 || r.api !== route.api ||
         r.provider !== route.provider || r.model !== route.model || !["stop", "toolUse"].includes(r.stopReason)) return;
     if (window?.stale) rejection = "changed";
-    if (previousPrefix?.key === key) reportReplay(engine, controller, session, previousPrefix, rejection ?? "accepted");
-    if (window?.finish(completed, rejection)) return;
+    // A tool change may obtain fresh native proof, never a local edit grant
+    // against the old tool set. The protected input itself must still match.
+    const toolsChanged = previousPrefix?.key === key && previousPrefix.tools !== wire?.tools;
+    if (previousPrefix?.key === key) reportReplay(engine, controller, session, previousPrefix,
+      rejection ?? (toolsChanged ? "changed" : "accepted"));
+    if (window?.finish(completed, rejection) || toolsChanged) return;
     if (window?.anchor != null) {
       // Native coverage can extend past the last reasoning block. Never
       // change the original input or the reply that proves this checkpoint.
@@ -198,7 +228,7 @@ export function observePrepared(engine, agent, controller, request, prepared, pa
     receipt.accepted = true;
     const scope = engine.historyEditScope(agent, request, "request");
     if (!scope?.first || !current()) return;
-    prefixes.set(session, { key, prefix: wire.prefix, generation: receipt.generation, revision: session.seq });
+    prefixes.set(session, { key, prefix: wire.prefix, tools: wire.tools, generation: receipt.generation, revision: session.seq });
     receipt.engine = new WeakRef(engine);
     receipt.current = current;
     receipts.set(agent, receipt);

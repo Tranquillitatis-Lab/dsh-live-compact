@@ -51,6 +51,19 @@ function reply(id, output, negative) {
   });
 }
 
+async function dispatch(x, prepared) {
+  const req = Object.freeze(markAgentLoopRequest({
+    ...prepared.config, messages: Object.freeze(x.session.deriveMessages()), sessionId: x.session.id, signal: x.signal,
+  }));
+  const content = [];
+  let finish;
+  for await (const chunk of prepared.stream(req)) {
+    if (chunk.type === "block-end") content[chunk.index] = chunk.block;
+    if (chunk.type === "finish") finish = chunk;
+  }
+  return { content, finish };
+}
+
 async function toolStep(x, text, checks, projection, fold = false) {
   const pair = x.nextStep();
   x.append("step/start", pair);
@@ -61,15 +74,7 @@ async function toolStep(x, text, checks, projection, fold = false) {
     const reminder = projection.project(sections);
     if (reminder) x.append("user/message", reminder, { surfaceOp: "append" });
   }
-  const req = Object.freeze(markAgentLoopRequest({
-    ...prepared.config, messages: Object.freeze(x.session.deriveMessages()), sessionId: x.session.id, signal: x.signal,
-  }));
-  const content = [];
-  let finish;
-  for await (const chunk of prepared.stream(req)) {
-    if (chunk.type === "block-end") content[chunk.index] = chunk.block;
-    if (chunk.type === "finish") finish = chunk;
-  }
+  const { content, finish } = await dispatch(x, prepared);
   assert.equal(finish.reason.kind, "tool-calls");
   const message = createAssistantMessage({ source: { ...route, replayState: finish.replayState }, content });
   x.append("assistant/message", { ...pair, stream: [], message }, { surfaceOp: "append" });
@@ -174,6 +179,18 @@ async function exerciseSuffix(t, native) {
   t.diagnostic(JSON.stringify({ requests: n, replays: seen, beforeCut, afterCut, beforeFold, afterFold, archives }));
 }
 
+async function reopen(t, x, config) {
+  const saved = await persist(x);
+  await saved.reopen();
+  const read = await saved.backend().open(x.session.id, "read");
+  try {
+    const stored = { header: read.header, inheritedEventCount: 0, ...await read.read() };
+    x = await setup(t, config, stored, undefined, undefined, undefined, installLlm);
+  } finally { await read.close(); }
+  Object.assign(x.agent.options, route);
+  return x;
+}
+
 test("dense reasoning: replay the last native checkpoint and keep the tool pair across reopen", async t => {
   const config = { responsesCompactionRoutes: [{ ...route, compactThreshold: 4096 }] };
   let x = await setup(t, config, undefined, undefined, undefined, undefined, installLlm);
@@ -207,14 +224,7 @@ test("dense reasoning: replay the last native checkpoint and keep the tool pair 
   const original = structuredClone(x.session.deriveMessages());
   assert.deepEqual(sent[3].context_management, [{ type: "compaction", compact_threshold: 4096 }]);
   assert.equal(sent[3].input.filter(i => i.type === "reasoning").length, 3);
-  const saved = await persist(x);
-  await saved.reopen();
-  const read = await saved.backend().open(x.session.id, "read");
-  try {
-    const stored = { header: read.header, inheritedEventCount: 0, ...await read.read() };
-    x = await setup(t, config, stored, undefined, undefined, undefined, installLlm);
-  } finally { await read.close(); }
-  Object.assign(x.agent.options, route);
+  x = await reopen(t, x, config);
   observe();
   x.begin("continue");
   for (let i = 5; i <= 8; i++) await step(i);
@@ -238,3 +248,52 @@ test("dense reasoning: replay the last native checkpoint and keep the tool pair 
   t.diagnostic(JSON.stringify({ requests: sent.length, bytes, sentItems: sent.map(p => p.input.length),
     localMessages: x.session.deriveMessages().length, replayedAfterReopen: true }));
 });
+
+for (const transport of ["HTTP 400", "response.failed"]) {
+  test(`${transport}: an invalid marker stays retired across V4 reopen without a retry`, async t => {
+    const config = { responsesCompactionRoutes: [{ ...route, compactThreshold: 4096 }] };
+    let x = await setup(t, config, undefined, undefined, undefined, undefined, installLlm);
+    Object.assign(x.agent.options, route);
+    x.begin("Reject only the first checkpoint");
+    x.append("request/context", { ...route, contextWindow: 40000 });
+    const sent = [];
+    const marker = n => ({ type: "compaction", id: "cmp_" + n, encrypted_content: "synthetic-" + n });
+    t.mock.method(globalThis, "fetch", async (address, init) => {
+      assert.equal(String(address), url + "/responses");
+      const n = sent.push(JSON.parse(init.body));
+      if (sent.at(-1).input[0]?.id === "cmp_2") {
+        const error = { type: "invalid_request_error", code: "invalid_encrypted_content",
+          param: "input[0]", message: "Synthetic checkpoint rejected" };
+        if (transport === "HTTP 400") return Response.json({ error }, { status: 400 });
+        const response = { id: "resp_" + n, model: route.model, status: "failed", error };
+        return new Response(`event: response.failed\ndata: ${JSON.stringify({ type: transport, response })}\n\n`,
+          { headers: { "content-type": "text/event-stream" } });
+      }
+      const output = n === 2 || n === 4 ? [marker(n)] : [];
+      output.push({ type: "reasoning", id: "rs_" + n, encrypted_content: "opaque-" + n, summary: [] },
+        { type: "function_call", status: "completed", id: "fc_" + n, call_id: "call_" + n, name: "shell", arguments: "{}" });
+      return reply("resp_" + n, output, false);
+    });
+    const checks = [];
+    await toolStep(x, "first", checks);
+    await toolStep(x, "second", checks);
+    const pair = x.nextStep();
+    x.append("step/start", pair);
+    const { finish } = await dispatch(x, await x.llm.prepareCall(route));
+    assert.equal(finish.reason.kind, "error");
+    assert.equal(sent.length, 3);
+    assert.deepEqual(sent[2].input[0], marker(2));
+    x.append("step/end", pair);
+    x.end();
+    x = await reopen(t, x, config);
+    x.begin("A new message");
+    await toolStep(x, "fourth", checks);
+    await toolStep(x, "fifth", checks);
+    assert.equal(sent.length, 5);
+    assert.ok(sent[3].context_management);
+    assert.ok(!sent[3].input.some(item => item.type === "compaction"));
+    assert.equal(sent[3].input.filter(item => item.type === "function_call_output").length, 2);
+    assert.deepEqual(sent[4].input[0], marker(4));
+    assert.ok(checks.every(value => !value));
+  });
+}

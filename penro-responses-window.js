@@ -26,10 +26,15 @@ function latest(session, api) {
   index.set(session, cursor);
   const record = cursor.record;
   if (!record) return;
-  // A host summary or rewind can remove the owning reply. Its checkpoint
-  // cannot apply to the new history and must not block a fresh window.
-  if (record.data?.retired === true || !session.surface.nodes.includes(record.seq + 1)) return;
-  return record;
+  if (record.data?.retired === true) return;
+  // Only non-surface plugin records may intervene before DSH admits the reply.
+  // Do not search past a step boundary, a retry or another assistant.
+  for (let seq = record.seq + 1; seq < session.seq; seq++) {
+    const event = session.eventAt(seq);
+    if (event && !event.surfaceOp && api.pluginRecordOf(event)) continue;
+    if (event?.type === "assistant/message" && session.surface.nodes.includes(seq)) return { ...record, replySeq: seq };
+    return;
+  }
 }
 
 function marker(item) {
@@ -62,8 +67,8 @@ function effortOf(item) {
       Object.keys(item).every(k => ["id", "type", "reasoning"].includes(k))) return item.reasoning.effort;
 }
 
-function prefixOf(payload, endpoint, size) {
-  return digest([endpoint, payload.model, payload.instructions, payload.tools, payload.reasoning, payload.text,
+function prefixOf(payload, endpoint, size, tools) {
+  return digest([endpoint, payload.model, payload.instructions, tools, payload.reasoning, payload.text,
     payload.input.slice(0, size)]);
 }
 
@@ -89,22 +94,30 @@ function checkpoint(output, effort) {
 
 function resume(session, record, route, endpoint, payload) {
   const data = record.data;
-  if (data?.version !== 1 || data.session !== session.id || data.provider !== route.provider || data.model !== route.model ||
+  if (![1, 2].includes(data?.version) || data.session !== session.id || data.provider !== route.provider || data.model !== route.model ||
       !marker(data.item) || !present(data.id) || !Number.isSafeInteger(data.size) || data.size < 1 ||
       !Number.isSafeInteger(data.count) || data.count < 1 || data.size + data.count > payload.input.length ||
       !Number.isSafeInteger(data.skip) || data.skip < 0 || data.skip > data.count || !present(data.outputs)) return;
   // The async stream terminates just before the host admits the assistant.
   // An abandoned or retried stream never owns a replacement window.
-  const next = session.eventAt(record.seq + 1);
+  const next = session.eventAt(record.replySeq);
   const response = next?.data?.message?.source?.replayState?.response;
   if (next?.type !== "assistant/message" || next.data.interrupted ||
       response?.responseId !== data.id || response.provider !== route.provider || response.model !== route.model ||
-      response.api !== route.api || data.prefix !== prefixOf(payload, endpoint, data.size)) return;
+      response.api !== route.api) return;
   const effort = payload.input.slice(0, data.size).findLast(i => i?.type === "configuration_update");
   if ((data.update !== null && !effortOf(data.update)) || effortOf(effort) !== effortOf(data.update)) return;
   const ordinary = payload.input.slice(data.size, data.size + data.count);
   if (ordinary.slice(0, data.skip).some(i => !["reasoning", "message"].includes(i?.type)) ||
       identities(ordinary) !== data.outputs) return;
+  // V1 hashed tools together with the prefix. Keep its exact-match rule.
+  const legacy = data.version === 1;
+  if (data.prefix !== prefixOf(payload, endpoint, data.size, legacy ? payload.tools : undefined)) return;
+  if (!legacy) {
+    if (!present(data.tools)) return;
+    // Renew on a tool-only change, without sending the old marker.
+    if (data.tools !== digest([payload.tools])) return payload.input;
+  }
   const head = data.update === null ? [data.item] : [data.item, data.update];
   return [...head, ...payload.input.slice(data.size + data.skip)];
 }
@@ -127,6 +140,11 @@ export function nativeWindow(engine, agent, controller, route, live) {
   function log(result) {
     try { engine.recordDecision(controller.state, { phase: "responses-window", result }); } catch {}
   }
+  function retire() {
+    if (sent?.replaySeq == null || !valid() || latest(session, api)?.seq !== sent.replaySeq) return;
+    api.appendPluginRecord(session, type, { version: 1, retired: true });
+    return true;
+  }
   return {
     get anchor() { return anchor; },
     get stale() { return blocked && !sent; },
@@ -142,12 +160,18 @@ export function nativeWindow(engine, agent, controller, route, live) {
         blocked = !!prior;
         const input = prior ? resume(session, prior, route, model.baseUrl, payload) : payload.input;
         if (!input) { log("stale"); return; }
-        if (prior) anchor = prior.seq + 1;
+        const replayed = prior && input !== payload.input;
+        if (replayed) anchor = prior.replySeq;
         const size = payload.input.length;
-        sent = { size, prefix: prefixOf(payload, model.baseUrl, size), replayed: !!prior, effort: effortOf(updates.at(-1)) };
-        blocked = false;
+        sent = { size, prefix: prefixOf(payload, model.baseUrl, size), tools: digest([payload.tools]),
+          replaySeq: replayed ? prior.seq : undefined, effort: effortOf(updates.at(-1)) };
+        blocked = !!prior && !replayed;
+        if (blocked) log("refresh");
         return { ...payload, input, context_management: [{ type: "compaction", compact_threshold: threshold }] };
       } catch { sent = undefined; }
+    },
+    rejected() {
+      if (retire()) log("rejected");
     },
     completed(output) {
       if (!sent || !output.some(i => i?.type === "compaction")) return;
@@ -159,19 +183,16 @@ export function nativeWindow(engine, agent, controller, route, live) {
       if (!valid()) return true;
       if (rejection) {
         log(rejection);
-        if (sent.replayed && ["transformed", "prefix_mismatch"].includes(rejection)) {
-          // Never reuse a rejected checkpoint, even after a restart.
-          api.appendPluginRecord(session, type, { version: 1, retired: true });
-        }
+        if (["transformed", "prefix_mismatch"].includes(rejection)) retire();
         return true;
       }
-      if (sent.replayed) log("replayed");
+      if (sent.replaySeq != null) log("replayed");
       // Replaying a previous checkpoint need not exclude safe work after it.
       // A newly produced checkpoint, however, still has to be admitted.
       if (!pending) return blocked;
       try {
-        api.appendPluginRecord(session, type, { version: 1, session: session.id, provider: route.provider,
-          model: route.model, id, size: sent.size, prefix: sent.prefix, ...pending });
+        api.appendPluginRecord(session, type, { version: 2, session: session.id, provider: route.provider,
+          model: route.model, id, size: sent.size, prefix: sent.prefix, tools: sent.tools, ...pending });
         log("checkpoint");
       } catch { log("unavailable"); }
       return true;

@@ -353,9 +353,15 @@ async function dispatch(x, overrides = {}) {
       const before = structuredClone(payload);
       projected = await options.onPayload?.(payload, model);
       assert.deepEqual(payload, before);
-      options.onProviderStreamEvent?.({ type: "response.completed", response }, model);
-      overrides.beforeFinish?.();
-      yield { type: "finish", replayState: state, reason: { kind: "tool-calls" } };
+      if (overrides.failure) {
+        if (overrides.failedEvent) options.onProviderStreamEvent?.({ type: "response.failed", response: { error: overrides.failedEvent } }, model);
+        overrides.beforeFinish?.();
+        yield { type: "finish", reason: overrides.failure };
+      } else {
+        options.onProviderStreamEvent?.({ type: "response.completed", response }, model);
+        overrides.beforeFinish?.();
+        yield { type: "finish", replayState: state, reason: { kind: "tool-calls" } };
+      }
     },
   };
   const original = models.streamSimple;
@@ -536,6 +542,7 @@ async function dispatchCheckpoint(x, overrides, earlier) {
   x.append("step/start", pair);
   const projected = await dispatch(x, overrides);
   const call = { type: "tool-call", id: "call_one|fc_one", name: nativeCall.name, arguments: "{}" };
+  await overrides.beforeReply?.();
   const content = [call];
   if (earlier) {
     x.agent.options.replayState.blocks.unshift({ type: "reasoning", thinkingSignature: JSON.stringify(earlier) });
@@ -570,8 +577,84 @@ test("native projection: multi-marker ordering, configuration restoration and ex
   assert.deepEqual(next.input, [latest, fresh, nativeCall, resultItem]);
   assert.equal(x.engine.historyEditScope(x.agent, undefined, "cut"), null);
   assert.equal(await dispatch(x, { payload: replay, endpoint: "https://other.invalid/v1" }), undefined);
-  assert.equal(await dispatch(x, { payload: { ...replay, tools: [{ name: "changed" }] } }), undefined);
+  const changed = await dispatch(x, { payload: { ...replay, tools: [{ name: "changed" }] } });
+  assert.deepEqual(changed.input, replay.input, "renew from full history after changing tools");
+  assert.deepEqual(changed.context_management, first.context_management);
   assert.equal(await dispatch(x, { payload: { input: [...input, earlier, { ...nativeCall, id: "fc_other" }, resultItem] } }), undefined);
+});
+
+const encryptedFailure = { code: "invalid_encrypted_content", param: "input[0]", type: "invalid_request_error" };
+const windowInput = [...baseInput, nativeCall, resultItem];
+const httpError = (error, status = 400) => ({ kind: "error", failure: { code: "INVALID_REQUEST", status,
+  message: `${route.provider} API error (${status}): ${JSON.stringify(error)}` } });
+
+for (const [label, failure, failedEvent, retired] of [
+  ["HTTP rejection", httpError(encryptedFailure), null, true],
+  ["SSE rejection", { kind: "error" }, encryptedFailure, true],
+  ["wrapped field rejection", httpError({ error: { ...encryptedFailure, param: "input[0].encrypted_content" } }), null, true],
+  ["unstructured error", { kind: "error", failure: { status: 400, message: "invalid_encrypted_content: input[0]" } }, null, false],
+  ["different input", httpError({ ...encryptedFailure, param: "input[1]" }), null, false],
+  ["no item location", httpError({ code: encryptedFailure.code }), null, false],
+  ["rate limit", httpError(encryptedFailure, 429), null, false],
+  ["cancelled", { kind: "aborted" }, encryptedFailure, false],
+  ["failed stream elsewhere", { kind: "error" }, { ...encryptedFailure, param: "input[2]" }, false],
+]) test(`native window: ${label} only retires an explicitly rejected marker`, async t => {
+  const x = await nativeFixture(t);
+  if (!x) return t.skip("requires V4 session records");
+  await dispatchCheckpoint(x, { response: { output: [compacted, nativeCall] } });
+  const payload = { input: windowInput };
+  const sent = await dispatch(x, { payload, failure, failedEvent });
+  assert.deepEqual(sent.input[0], compacted);
+  assert.equal(x.engine.historyEditScope(x.agent, undefined, "cut"), null);
+  assert.equal(checkpointCount(x), retired ? 2 : 1);
+  const next = await dispatch(x, { payload });
+  assert.deepEqual(next.input, retired ? windowInput : [compacted, nativeCall, resultItem]);
+});
+
+test("native window: a late error cannot retire a newer record", async t => {
+  const x = await nativeFixture(t);
+  if (!x) return t.skip("requires V4 session records");
+  const { appendPluginRecord } = await import("@deepseek-ai/dsh-session-store");
+  await dispatchCheckpoint(x, { response: { output: [compacted, nativeCall] } });
+  const record = x.session.snapshotEvents().find(e => e.type === "plugin:dsh-live-compact/responses-window");
+  const sent = await dispatch(x, { payload: { input: windowInput }, failure: httpError(encryptedFailure), beforeFinish() {
+    appendPluginRecord(x.session, record.type, { ...record.data, id: "newer" });
+  } });
+  assert.deepEqual(sent.input[0], compacted);
+  assert.equal(checkpointCount(x), 2);
+});
+
+test("native window: refresh a changed tool list from full input, then reuse only the new checkpoint", async t => {
+  const x = await nativeFixture(t);
+  if (!x) return t.skip("requires V4 session records");
+  await dispatchCheckpoint(x, { response: { output: [compacted, nativeCall] } });
+  const tools = [{ name: "new-tool" }], updated = { ...compacted, id: "cmp_2" };
+  const full = await dispatchCheckpoint(x, { payload: { input: windowInput, tools }, response: { output: [updated, nativeCall] } });
+  assert.deepEqual(full.input, windowInput);
+  const next = await dispatch(x, { payload: { input: [...windowInput, nativeCall, resultItem], tools } });
+  assert.deepEqual(next.input, [updated, nativeCall, resultItem]);
+});
+
+test("native window: skip only ignorable plugin records before the matching assistant", async t => {
+  const x = await nativeFixture(t);
+  if (!x) return t.skip("requires V4 session records");
+  const { appendPluginRecord } = await import("@deepseek-ai/dsh-session-store");
+  await dispatchCheckpoint(x, { response: { output: [compacted, nativeCall] }, beforeReply() {
+    appendPluginRecord(x.session, "plugin:fixture/observation", { version: 1 });
+  } });
+  const replay = await dispatch(x, { payload: { input: windowInput } });
+  assert.deepEqual(replay.input, [compacted, nativeCall, resultItem]);
+});
+
+test("native window: a step boundary cannot be skipped to find an assistant", async t => {
+  const x = await nativeFixture(t);
+  if (!x) return t.skip("requires V4 session records");
+  await dispatchCheckpoint(x, { response: { output: [compacted, nativeCall] }, beforeReply() {
+    x.append("step/end", { turn: 2, step: 1 });
+    x.append("step/start", x.nextStep());
+  } });
+  const full = await dispatch(x, { payload: { input: windowInput } });
+  assert.deepEqual(full.input, windowInput);
 });
 
 test("native projection: refusal retires the checkpoint and no local edit is granted", async t => {
