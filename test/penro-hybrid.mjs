@@ -1946,6 +1946,45 @@ test("hybrid: a promoted shell still has a terminal receipt after ingress withou
   assert.equal(toolEvidenceLine({ name: "pwsh", text, toolCallId: "promote" }), "");
 });
 
+test("ingress includes a single uncommon numeric record and its exact source position", async t => {
+  const x = await setup(t);
+  x.begin();
+  const rail = '{"part":"rail","y":1.25,"units":"mm"}';
+  const anchor = '{"part":"base","y":-12.875,"units":"mm","id":9007199254740993,"repeat":false}';
+  for (const [id, joiner] of [["flat", ","], ["rows", ",\n  "]]) {
+    const parts = Array(1200).fill(rail);
+    parts[600] = anchor;
+    const raw = "[" + parts.join(joiner) + "]";
+    const head = raw.slice(0, raw.indexOf(anchor)).split("\n");
+    const preview = (await ingress(x, id, raw)).content[0].text;
+    const line = head.length, column = head.at(-1).length;
+    assert.ok(preview.includes(`Different keys [600] (line ${line}, column ${column}): ${anchor}`));
+    assert.ok(preview.includes("First: " + rail) && preview.includes("Last: " + rail));
+    const page = await x.context({ action: "read", target: "ingress:" + id, offset: line, column, limit: 1 });
+    assert.ok(page.lines[0].text.startsWith(anchor));
+    assert.ok(x.controller().estimate(preview) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+  }
+});
+
+test("ingress samples a unique matrix width but never guesses which ordinary row matters", async t => {
+  const x = await setup(t);
+  x.begin();
+  const matrix = Array(1600).fill("[0,1,2,3]");
+  matrix[729] = "[1,-0,3.40e-12]";
+  const view = (await ingress(x, "matrix", "[" + matrix.join(",") + "]")).content[0].text;
+  assert.match(view, /Different width \[729\].*\[1,-0,3[.]40e-12\]/);
+  const common = { id: 1, value: 2 };
+  for (const [id, variants] of [
+    ["same", [{ value: 3, id: 90 }]], ["multiple", [{ y: 2 }, { z: 3 }]],
+    ["log", [{ warning: "done" }]], ["oversize", [{ height: 4, text: "a".repeat(2000) }]],
+  ]) {
+    const rows = Array(1600).fill(common);
+    rows.splice(787, variants.length, ...variants);
+    const text = (await ingress(x, id, JSON.stringify(rows))).content[0].text;
+    assert.ok(text.startsWith('JSON array (1600)\nFirst: {"id":1,"value":2}\nLast: {"id":1,"value":2}\n[shadow:'), id);
+  }
+});
+
 test("hybrid: dynamic tool ingress, exact read/error boundaries and request pricing", async (t) => {
   const x = await setup(t);
   x.begin();

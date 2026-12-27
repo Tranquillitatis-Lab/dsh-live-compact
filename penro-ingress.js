@@ -13,6 +13,7 @@ import {
 } from "./penro-policy.js";
 import { collectReadTargets, readTargets, ptcDispatches } from "./penro-read-targets.js";
 import { readIngress } from "./penro-ingress-kind.js";
+import { tablePreview } from "./penro-structure-view.js";
 
 const excluded = new Set([
   "live_compact_context", "edit", "write", "todo_write", "subagent_run", "job_kill", "job_list",
@@ -33,12 +34,14 @@ function touchesVault(name, args) {
   return false;
 }
 
-function structured(text, lines) {
+function structured(text, lines, estimate) {
   if (!/^\s*[[{]/.test(text)) return;
   const sample = (v) => JSON.stringify(v).slice(0, 500);
   const keys = (v) => Object.keys(v).slice(0, 32).join(", ").slice(0, 500);
   try {
     const obj = JSON.parse(text);
+    const table = tablePreview(text, obj);
+    if (table && table.length <= 1000 && estimate(table) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS / 2) return table;
     if (Array.isArray(obj))
       return `JSON array (${obj.length})\nFirst: ${sample(obj[0])}\nLast: ${sample(obj.at(-1))}`;
     return `JSON object keys: ${keys(obj)}\nSample: ${text.trimStart().slice(0, 1000)}`;
@@ -167,7 +170,7 @@ export function prepareOffload(engine, exec, result, controller, settings) {
   const receipt = !result.isError && (!result.value?.kind || result.value.kind === "promoted")
     ? backgroundJobReceipt(text, name) : undefined;
   const marker = receipt ? "\n" + receipt.marker : shellExitMarker(name, result, text);
-  let body = (!result.isError && structured(text, lines)) || excerpt(lines);
+  let body = (!result.isError && structured(text, lines, controller.estimate)) || excerpt(lines);
   // Keep the terminal status last, even when the tail was clipped or summarized.
   if (marker) {
     const trimmed = body.trimEnd();
