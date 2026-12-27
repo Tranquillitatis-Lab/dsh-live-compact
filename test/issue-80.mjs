@@ -3754,6 +3754,7 @@ test("Round 14 invariants: shared meta-fail preserves replacement raw, double-sa
   const altDir = join(altRoot, f.session.id);
   mkdirSync(altDir, { recursive: true, mode: 0o700 });
   const savedShadow = process.env.SPINE_SHADOW_DIR;
+  let restoreClock;
   try {
     assert.equal(captureOwnedToolResult({ dir: altDir, root: altRoot, toolCallId: "long", text: longEv.data.message.content[0].text }).ok, true);
     const mapKey = engine.rawKey(f.session, "long");
@@ -3765,6 +3766,9 @@ test("Round 14 invariants: shared meta-fail preserves replacement raw, double-sa
     assert.equal(badCap.reason, "hash-mismatch");
     assert.equal(badCap.retryable, true);
     process.env.SPINE_SHADOW_DIR = h.root;
+    // Isolate the return to A from temp siblings. B and the identities and
+    // clocks of the trusted root and session directory remain real.
+    restoreClock = installRecoveryClock(t, join(h.root, f.session.id));
     const restoredCap = engine.captureOne(f.session, longEv);
     assert.equal(restoredCap.ok, true, "restoring trusted root A must restore captureOne without clearing rawSeen");
 
@@ -3786,6 +3790,7 @@ test("Round 14 invariants: shared meta-fail preserves replacement raw, double-sa
     engine.recoverVisibleRawBatch(f.session, {}, 0, 10);
     assert.equal(engine.rawSeen.get(mapKey)?.ok, true, "restoring trusted root A must allow recoverVisibleRawBatch to succeed");
   } finally {
+    restoreClock?.();
     if (savedShadow === undefined) delete process.env.SPINE_SHADOW_DIR;
     else process.env.SPINE_SHADOW_DIR = savedShadow;
     fs.rmSync(altRoot, { recursive: true, force: true });
@@ -6411,7 +6416,7 @@ test("Round 24 invariants: owned guard refuses extending unmarked original (incl
 // A symlink walk can encounter parents on neither the lexical nor the
 // canonical path. Freeze those directories as they appear, by identity.
 // Keep strict clocks, symlink metadata and all identity checks real.
-function ancestorClock(sessionDir, opened) {
+function ancestorClock(sessionDir, ticks) {
   const identity = info => `${info.dev}:${info.ino}`;
   const directoryId = path => identity(fs.statSync(path, { bigint: true }));
   const root = dirname(sessionDir);
@@ -6424,10 +6429,65 @@ function ancestorClock(sessionDir, opened) {
     const key = identity(info);
     if (strict.has(key)) return info;
     if (!clocks.has(key)) clocks.set(key, info.ctimeNs);
-    info.ctimeNs = clocks.get(key) + (key === shared && opened() ? 1n : 0n);
+    info.ctimeNs = clocks.get(key) + (key === shared ? BigInt(ticks()) : 0n);
     return info;
   };
 }
+
+function installRecoveryClock(t, sessionDir, ticks = () => 0) {
+  const root = dirname(sessionDir);
+  const clock = ancestorClock(sessionDir, ticks);
+  const mock = name => {
+    const original = fs[name], stable = clock(original);
+    return t.mock.method(fs, name, (path, options) =>
+      (process.env.SPINE_SHADOW_DIR === root ? stable : original)(path, options));
+  };
+  const stat = mock("statSync"), lstat = mock("lstatSync");
+  syncBuiltinESMExports();
+  return () => {
+    stat.mock.restore();
+    lstat.mock.restore();
+    syncBuiltinESMExports();
+  };
+}
+
+test("cold recovery catch-up automatically retries after two discarded reads", { skip: process.platform === "linux" }, async t => {
+  const h = runtime(t), f = h.use(fixture({ long: { name: "shell", tokens: 3000 } }));
+  const { engine: first } = h.engine();
+  h.capture(first, f);
+  const key = first.rawKey(f.session, "long"), original = first.rawSeen.get(key);
+  assert.equal(original.ok, true);
+  const { engine } = h.engine();
+  const agent = f.agent();
+  engine.stateFor(agent);
+  let opens = 0, discarded;
+  const recover = engine.recoverVisibleRawBatch.bind(engine);
+  t.mock.method(engine, "recoverVisibleRawBatch", (...args) => {
+    const batch = recover(...args);
+    if (opens === 2) discarded ??= engine.rawSeen.get(key);
+    return batch;
+  });
+  const open = fs.openSync;
+  const counter = t.mock.method(fs, "openSync", (path, ...args) => {
+    if (basename(String(path)) === rawName("long")) opens++;
+    return open(path, ...args);
+  });
+  const restore = installRecoveryClock(t, join(h.root, f.session.id), () => Math.min(opens, 2));
+  try {
+    const task = engine.scheduleCaptureCatchup(agent, f.session.snapshotEvents(), {});
+    await task.promise;
+    assert.equal(task.failed, false);
+    assert.equal(discarded?.ok, false);
+    assert.equal(discarded.retryable, true);
+    assert.equal(opens, 3, "only a fresh read after the directory stabilizes may supply the result");
+    const recovered = engine.rawSeen.get(key);
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.sha256, original.sha256);
+  } finally {
+    counter.mock.restore();
+    restore();
+  }
+});
 
 test("cold recovery freezes intermediate multi-hop parents and changes only the shared clock once", t => {
   const { root } = runtime(t);
