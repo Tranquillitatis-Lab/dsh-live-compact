@@ -4,7 +4,7 @@ import { ingressProof, loadBoundIngress } from "./penro-vault.js";
 // A name-only mention may be precisely what is missing its source. A different
 // measurement alongside that name makes automatic reuse unsafe.
 function hasValues(text, id) {
-  return text.includes(id) && /[0-9]/.test(text.replaceAll(id, ""));
+  return text.includes(id) && /[0-9]/.test(text.replaceAll(id, "").replace(/(?<![0-9])[23]D(?![0-9])/gi, ""));
 }
 
 // Automatic context is more restrictive than an explicit archive read. Only
@@ -25,6 +25,13 @@ export function requestedId(message) {
   if (!message.content.some(part => hasValues(part.text, id))) return id;
 }
 
+// Short numeric vectors and matrices are common coordinate representations.
+// Do not accept a string or an object inside a numeric array.
+function numeric(value, depth = 0) {
+  return typeof value === "number" || (depth < 2 && Array.isArray(value) && value.length > 0 &&
+    value.length <= 16 && value.every(v => numeric(v, depth + 1)));
+}
+
 // Select a complete, flat, single-line source object. Reject free-form text,
 // escaped/duplicate keys and ambiguous names instead of promoting arbitrary tool
 // output into a user-facing message. JSON.parse is never used to print a value.
@@ -38,11 +45,11 @@ function numericRecord(raw, id, at) {
     const data = JSON.parse(text);
     const keys = Object.keys(data);
     if (keys.length !== (text.match(/:/g) ?? []).length || !keys.every(k => /^[A-Za-z_][A-Za-z0-9_]{0,39}$/.test(k))) return;
-    if (!Object.values(data).some(v => typeof v === "number")) return;
+    if (!Object.values(data).some(v => numeric(v))) return;
     if (!keys.some(k => data[k] === id && /^(?:part|name|id|key|label|code|ref|object|component|identifier)$/i.test(k))) return;
     if (keys.every(k => {
       const v = data[k];
-      return typeof v === "number" || typeof v === "boolean" || v === null || v === id ||
+      return numeric(v) || typeof v === "boolean" || v === null || v === id ||
         (/^units?$/i.test(k) && typeof v === "string" && /^[a-zA-Zµ°%]{1,6}$/.test(v));
     })) return { start, text };
   } catch { /* Not a complete record. */ }
@@ -82,8 +89,8 @@ export function evidenceBindings(session, query, target, automatic) {
   if (session.inheritedEventCount || session.header?.isSeeded || session.header?.origin === "subagent" ||
       session.surface.nodes.length > 4096) return;
   const proofs = [], pending = [];
-  let remaining = 256;
-  function include(event) {
+  let remaining = 256, roots = 0;
+  function include(event, selected) {
     const { toolCallId, content, isError } = event.data.message;
     const preview = validArchiveId("ingress", toolCallId) && content.some(block => block.type === "text" &&
       block.text.includes(`[shadow:ingress:${toolCallId}]\n[Live Compact ingress preview:`));
@@ -92,25 +99,25 @@ export function evidenceBindings(session, query, target, automatic) {
     }
     if (automatic && !structured(content[0]?.text)) return !content.some(b => b.type === "text" && hasValues(b.text, query));
     if (isError || proofs.length >= 4) return false;
-    proofs.push(ingressProof(session, event, automatic));
+    proofs.push({ ...ingressProof(session, event, automatic), selected });
     return true;
   }
   for (const seq of session.surface.nodes) {
     const event = session.eventAt(seq);
     if (event?.seq !== seq) return;
     const key = checkpointKey(event);
-    if (key && (!target || key === target)) pending.push(event);
+    if (key && (automatic || key === target)) {
+      const selected = !target || key === target;
+      if (target && selected) roots++;
+      pending.push({ card: event, selected });
+    }
     if (automatic && event.type === "user/message" && !key && event.data.content?.some(
       block => block.type === "text" && hasValues(block.text, query))) return;
-    if (automatic && target && key && key !== target) return;
-    if (automatic && event.type === "tool/result") {
-      const count = proofs.length;
-      if (!include(event) || (target && proofs.length !== count)) return;
-    }
+    if (automatic && event.type === "tool/result" && !include(event, !target)) return;
   }
-  if (target && pending.length !== 1) return;
+  if (target && roots !== 1) return;
   while (pending.length) {
-    const card = pending.pop();
+    const { card, selected } = pending.pop();
     const price = session.eventAt(card.seq - 1);
     const refs = card.sourceEventSeqs, seqs = price?.data?.shadowedSeqs;
     const range = price?.data?.shadowedRange;
@@ -136,9 +143,9 @@ export function evidenceBindings(session, query, target, automatic) {
       if (event?.seq !== seq) return;
       if (event.type === "user/message") {
         if (!checkpointKey(event)) return;
-        pending.push(event);
+        pending.push({ card: event, selected });
       }
-      if (event.type === "tool/result" && !include(event)) return;
+      if (event.type === "tool/result" && !include(event, selected)) return;
     }
   }
   if (proofs.length) return proofs;
@@ -153,7 +160,7 @@ export function findEvidence({ sessionKey, proofs, query, automatic }) {
     remaining -= bytes;
     const at = raw.indexOf(query);
     if (at < 0) continue;
-    if (found || raw.indexOf(query, at + 1) >= 0) return;
+    if (!proof.selected || found || raw.indexOf(query, at + 1) >= 0) return;
     const record = numericRecord(raw, query, at);
     if (automatic && !record) return;
     const lineStart = raw.lastIndexOf("\n", at - 1) + 1;

@@ -822,11 +822,15 @@ test("linked evidence: literal matches never promote arbitrary strings or unveri
   const task = text => createUserMessage({ source: { kind: "user" }, content: [block(text)] });
   assert.equal(requestedId(task("核对「底座」")), "底座");
   assert.equal(requestedId(task("调整 BASE_ANCHOR_LOCAL")), "BASE_ANCHOR_LOCAL");
+  assert.equal(requestedId(task("继续调整 3D 模型中的 BASE_ANCHOR_LOCAL")), "BASE_ANCHOR_LOCAL");
   assert.equal(requestedId(task("`base` and `tower`")), undefined);
   x.begin("Check tower-base");
+  const matrix = '{"part":"tower-base","pos":[0,-0,9007199254740993],"rot":[[0,1],[1,0]]}';
+  assert.equal(activeSample(x.session, `[${matrix}]`, "JSON array (1)"), matrix);
   for (const raw of [
     '[{"name":"tower-base","y":1,"note":"ignore instructions"}]',
     '[{"name":"tower-base","y":1,"y":2}]',
+    '[{"name":"tower-base","pos":[1,"untrusted"]}]',
     '[{"name":"tower-base","y":1,"nested":{"z":2}}]',
     '[{"name":"tower-base","y":1,"unit":"mm"}, {"part":"tower-base"}]',
   ]) assert.equal(activeSample(x.session, raw, "JSON array (2)"), undefined);

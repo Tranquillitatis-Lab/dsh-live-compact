@@ -169,6 +169,11 @@ export function prepareOffload(engine, exec, result, controller, settings) {
     ? backgroundJobReceipt(text, name) : undefined;
   const marker = receipt ? "\n" + receipt.marker : shellExitMarker(name, result, text);
   let body = (!result.isError && structured(text, lines)) || excerpt(lines);
+  // Keep the terminal status last, even when the tail was clipped or summarized.
+  if (marker) {
+    const trimmed = body.trimEnd();
+    if (trimmed.endsWith(marker)) body = trimmed.slice(0, -marker.length).replace(/\r$/, "");
+  }
   // Protect an exact task reference even in a completely uniform table. The
   // ordinary price gate below still sees the full cost of the replacement.
   if (!result.isError && !agent.session.inheritedEventCount && policy.settings.preset !== "paper-v1") {
@@ -177,11 +182,6 @@ export function prepareOffload(engine, exec, result, controller, settings) {
       const next = body + "\nRequested record: " + sample;
       if (controller.estimate(next) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS / 2) body = next;
     }
-  }
-  // Keep the terminal status last, even when the tail was clipped or summarized.
-  if (marker) {
-    const trimmed = body.trimEnd();
-    if (trimmed.endsWith(marker)) body = trimmed.slice(0, -marker.length).replace(/\r$/, "");
   }
   const target = "ingress:" + callId;
   const frame = (saved) =>
