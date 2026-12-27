@@ -1,3 +1,5 @@
+import { jsonFields } from "./penro-json-fields.js";
+
 // Numeric data is selected by the original tool result, never the next user
 // message. A range describes every source row, not a sample.
 const coverage = "Complete JSON rows (zero-based inclusive ranges):";
@@ -66,7 +68,37 @@ function template(a, b, index) {
 // Ranges can be cheap even if there are many of them.
 const maxCandidateChars = 32768;
 
-export function numericTable(raw) {
+const header = coverage + " Expand {{i}} as the decimal row index in each range.";
+
+// Replace only arrays whose complete row representation was verified. Keep
+// every other field (including units, IDs and uncompressed siblings) verbatim.
+function envelope(raw) {
+  if (raw.includes("{{rows:") || raw.includes(variable)) return;
+  const fields = jsonFields(raw);
+  if (!fields) return;
+  const sections = [];
+  let frame = "", cursor = 0, size = 0, first, last;
+  for (const [path, { start, end }] of fields) {
+    if (raw[start] !== "[") continue;
+    const part = ranges(raw.slice(start, end));
+    if (!part?.complete) continue;
+    const ref = `{{rows:${sections.length}}}`;
+    frame += raw.slice(cursor, start) + ref;
+    const section = `${ref} at ${path}:\n${part.text}`;
+    size += section.length;
+    if (size + frame.length > maxCandidateChars) return;
+    sections.push(section);
+    first ??= part.first;
+    last = part.last;
+    cursor = end;
+  }
+  if (!sections.length) return;
+  frame += raw.slice(cursor);
+  const text = [header + " Substitute each expanded array into its envelope slot.", "Envelope: " + frame, ...sections].join("\n");
+  if (text.length <= maxCandidateChars) return { complete: true, text, first, last };
+}
+
+function ranges(raw) {
   const runs = [];
   let index = 0, length = 0, overflow = false, first, last;
   function collect(text) {
@@ -93,6 +125,7 @@ export function numericTable(raw) {
     index++;
   }
   if (!scan(raw, collect)) return;
+  if (!index && !overflow && raw.trimStart().startsWith("{") && raw.includes("[")) return { envelope: true };
   if (overflow || !runs.length || runs.length === index) return { complete: false };
   // Verify the final representation against source slices, including both
   // members of a newly inferred pair. Do not depend on JSON numeric equality.
@@ -105,8 +138,14 @@ export function numericTable(raw) {
   if (!exact || i !== index || r !== runs.length) return { complete: false };
   const rows = runs.map(({ first, last, text }) =>
     `[${first === last ? first : first + ".." + last}] ${text}`);
-  const header = coverage + " Expand {{i}} as the decimal row index in each range.";
-  return { complete: true, text: [header, ...rows].join("\n"), first, last };
+  return { complete: true, text: rows.join("\n"), first, last };
+}
+
+export function numericTable(raw) {
+  const part = ranges(raw);
+  if (part?.envelope) return envelope(raw) ?? { complete: false };
+  if (part?.complete) part.text = header + "\n" + part.text;
+  return part;
 }
 
 function isTable(event) {

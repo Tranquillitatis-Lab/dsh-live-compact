@@ -854,6 +854,45 @@ test("numeric evidence: expand the complete representation back to every origina
   assert.ok(x.controller().estimate(text) < 650);
 });
 
+test("numeric evidence: nested arrays retain the envelope and expand to the original rows", async t => {
+  const x = await setup(t);
+  x.begin("继续");
+  x.notice({ contextWindow: 32000 });
+  const other = "[[-0,1.20e+4],[-0,1.20e+4]]";
+  const raw = `{"units":"cm","a.b":{"零件":[1,2],"more":{"items":${repeated}}},"extra":${other},"rev":9007199254740993}`;
+  const view = rowText(await ingress(x, "wrapped", raw, "geometry"));
+  assert.ok(view?.includes(edge), "nested exception missing");
+  assert.ok(view.includes('$["a.b"]["more"]["items"]'));
+  assert.ok(x.controller().estimate(view) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+  const lines = view.split("\n");
+  let restored = lines.find(s => s.startsWith("Envelope: ")).slice(10);
+  for (const [i, line] of lines.entries()) {
+    const section = /^(\{\{rows:\d+\}\}) at /.exec(line);
+    if (!section) continue;
+    const rows = [];
+    for (const entry of lines.slice(i + 1)) {
+      const m = /^\[(\d+)(?:\.\.(\d+))?\] (.*)$/.exec(entry);
+      if (!m) break;
+      assert.equal(+m[1], rows.length);
+      for (let j = rows.length; j <= +(m[2] ?? m[1]); j++) rows.push(m[3].replaceAll("{{i}}", String(j)));
+    }
+    restored = restored.replace(section[1], () => "[" + rows.join(",") + "]");
+  }
+  assert.equal(restored, raw);
+  x.round("wrapped", view);
+  const page = await x.context({ action: "read", target: "wrapped", column: raw.indexOf(edge), limit: 1 });
+  assert.ok(page.lines[0].text.startsWith(edge));
+});
+
+test("numeric evidence: nested markers, ambiguous paths and excessive depth cannot claim coverage", async () => {
+  const { numericTable } = await import("../penro-tables.js");
+  for (const raw of [
+    `{"a":${repeated},"\\u0061":0}`, `{"a":${repeated},"s":"{{rows:0}}"}`,
+    `{"a":${repeated},"s":"{{i}}"}`, '{"v":'.repeat(48) + repeated + "}".repeat(48),
+    `{"a":${repeated},"opaque":"${"x".repeat(400)}"}`,
+  ]) assert.notEqual(numericTable(raw)?.complete, true);
+});
+
 test("numeric evidence: JSON, NDJSON, vectors, escape sequences, near-misses and logs", async () => {
   const { numericTable } = await import("../penro-tables.js");
   const literal = '{"a":"escaped \\" ],{","b":[-0,1e400,1.000,9007199254740993],"b":-2}';

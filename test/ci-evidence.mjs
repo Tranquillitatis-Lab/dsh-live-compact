@@ -46,7 +46,7 @@ class OfflineAdapter extends LlmAdapter {
   }
 }
 
-test("unnamed continuations retain numeric rows in the original tool result", async t => {
+for (const nested of [false, true]) test(`unnamed continuations retain ${nested ? "nested" : "plain"} numeric rows in the original tool result`, async t => {
   const root = mkdtempSync(join(tmpdir(), "lc-evidence-"));
   const ctx = new Context();
   const saved = process.env.SPINE_SHADOW_DIR;
@@ -70,7 +70,10 @@ test("unnamed continuations retain numeric rows in the original tool result", as
   ctx.effect(() => ctx.tools.register({
     name: "geometry", description: "Test geometry", host: "independent", parameters: { type: "object", properties: {} },
     output: { schema: { type: "string" }, render: (_, text) => [{ type: "text", text }] },
-    execute: async () => `[${rail}${record},${rail}{}]`,
+    execute: async () => {
+      const rows = `[${rail}${record},${rail}{}]`;
+      return nested ? `{"payload":{"parts":${rows}},"unit":"mm"}` : rows;
+    },
   }));
   ctx.provide("toolResultPruner", { pruneSession() {} });
   const engine = new Engine(ctx, { auto: true });
