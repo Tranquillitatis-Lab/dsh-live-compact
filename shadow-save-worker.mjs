@@ -52,9 +52,8 @@ let reclaimGate = null;
 async function handle(id, payload) {
   if (!managed) registerSelfWorkerOwner();
   try {
-    const normalized = normalizeShadowBody(payload);
-    if (managed && normalized.operation === "table-change") {
-      const { shadow, cap, sessionKey, body, request } = normalized;
+    if (managed && payload.operation === "table-change") {
+      const { shadow, cap, sessionKey, body, request } = normalizeShadowBody(payload);
       if (shadow !== shadowDirectory() || cap !== shadowMaxBytes() || shadowAccessFused()) {
         parentPort.postMessage({ id, ok: true });
       } else {
@@ -64,6 +63,7 @@ async function handle(id, payload) {
       }
       return;
     }
+    const normalized = normalizeShadowBody(payload);
     const result = normalized.operation === "ingress" || normalized.operation === "ingress-metrics"
       ? await ingressTask(normalized) : saveShadowTransaction(normalized);
     if (managed && result?.reason === "retry-main-thread-reclaim") {

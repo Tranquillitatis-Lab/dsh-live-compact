@@ -1927,25 +1927,6 @@ test("hybrid: ingress keeps the actual shell exit status at the preview boundary
   }
 });
 
-test("hybrid: a promoted shell still has a terminal receipt after ingress without job events", async (t) => {
-  const { collectJobs, toolEvidenceLine } = await import("../plan.js");
-  const x = await setup(t);
-  x.begin();
-  const marker = "[still running after 500ms; moved to background job pwsh-2]";
-  const receipt = marker + "\r\n[hint: description omitted; include a short summary next time]";
-  const original = "working\r\n".repeat(5000) + receipt + "\r\n";
-  const out = await ingress(x, "promote", original, "pwsh", { result: { value: { kind: "promoted" } } });
-  const text = out.content[0].text;
-  assert.ok(text.endsWith(receipt));
-  assert.equal(text.split(marker).length, 2);
-  const jobs = collectJobs([
-    { type: "tool/call", data: { name: "pwsh", callId: "promote" } },
-    { type: "tool/result", data: { message: { toolCallId: "promote", content: out.content } } },
-  ]);
-  assert.deepEqual(jobs.map(j => [j.jobId, j.open]), [["pwsh-2", true]]);
-  assert.equal(toolEvidenceLine({ name: "pwsh", text, toolCallId: "promote" }), "");
-});
-
 async function revisionResult(x, id, raw, table, name = "table_source") {
   const { createAssistantMessage, createToolResultMessage } = await import("@deepseek-ai/dsh-llm");
   const pair = x.nextStep();
@@ -2077,6 +2058,25 @@ test("table revisions: literal insert, replace and delete round-trip without cha
   }
   assert.equal(tableDelta("not JSON", before), undefined);
   assert.equal(tableDelta(before, "[1,]"), undefined);
+});
+
+test("hybrid: a promoted shell still has a terminal receipt after ingress without job events", async (t) => {
+  const { collectJobs, toolEvidenceLine } = await import("../plan.js");
+  const x = await setup(t);
+  x.begin();
+  const marker = "[still running after 500ms; moved to background job pwsh-2]";
+  const receipt = marker + "\r\n[hint: description omitted; include a short summary next time]";
+  const original = "working\r\n".repeat(5000) + receipt + "\r\n";
+  const out = await ingress(x, "promote", original, "pwsh", { result: { value: { kind: "promoted" } } });
+  const text = out.content[0].text;
+  assert.ok(text.endsWith(receipt));
+  assert.equal(text.split(marker).length, 2);
+  const jobs = collectJobs([
+    { type: "tool/call", data: { name: "pwsh", callId: "promote" } },
+    { type: "tool/result", data: { message: { toolCallId: "promote", content: out.content } } },
+  ]);
+  assert.deepEqual(jobs.map(j => [j.jobId, j.open]), [["pwsh-2", true]]);
+  assert.equal(toolEvidenceLine({ name: "pwsh", text, toolCallId: "promote" }), "");
 });
 
 test("hybrid: dynamic tool ingress, exact read/error boundaries and request pricing", async (t) => {
