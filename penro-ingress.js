@@ -5,7 +5,7 @@ import { resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
 import { paused } from "./penro-controls.js";
 import { archiveIngress } from "./penro-vault.js";
-import { activeSample } from "./penro-evidence.js";
+import { numericTable, tableBudget } from "./penro-tables.js";
 import { validArchiveId } from "./penro-ids.js";
 import { shadowDirectory } from "./shadow.js";
 import { backgroundJobReceipt, exitCodeOf } from "./plan.js";
@@ -174,21 +174,36 @@ export function prepareOffload(engine, exec, result, controller, settings) {
     const trimmed = body.trimEnd();
     if (trimmed.endsWith(marker)) body = trimmed.slice(0, -marker.length).replace(/\r$/, "");
   }
-  // Protect an exact task reference even in a completely uniform table. The
-  // ordinary price gate below still sees the full cost of the replacement.
-  if (!result.isError && !agent.session.inheritedEventCount && policy.settings.preset !== "paper-v1") {
-    const sample = activeSample(agent.session, text, body);
-    if (sample) {
-      const next = body + "\nRequested record: " + sample;
-      if (controller.estimate(next) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS / 2) body = next;
+  // Preserve the data in its original tool result, including for unnamed
+  // continuations. Charge the entire representation before offloading.
+  let rows = "";
+  const eligible = !result.isError && (!marker || marker === "\n[exit code: 0]") && policy.settings.preset !== "paper-v1";
+  if (eligible && !large) {
+    const raw = marker && text.trimEnd().endsWith(marker) ? text.trimEnd().slice(0, -marker.length).trimEnd() : text;
+    const table = numericTable(raw);
+    if (table?.complete && controller.estimate(table.text) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS / 2) {
+      rows = table.text;
+      // Do not display a rounded JSON.parse/stringify sample next to exact rows.
+      if (!body.includes(table.first) || !body.includes(table.last)) body = "Structured tool result";
+      if (marker) {
+        body += "\n" + rows;
+        rows = "";
+      }
+    } else if (table) {
+      const window = controller.contextWindow;
+      if (!candidate && total <= tableBudget(window) && engine.tableFits?.(agent, controller, total)) return;
+      body += "\n[incomplete numeric data: read the original before using omitted rows]";
     }
+  } else if (eligible && large && /^(JSON array|JSON object keys|NDJSON) /.test(body)) {
+    body += "\n[incomplete large result: read the original before using omitted rows]";
   }
   const target = "ingress:" + callId;
   const frame = (saved) =>
     `${body}\n[shadow:${target}]\n[Live Compact ingress preview: ${lines.length} lines / ~${total} tokens (${saved} saved). Verbatim output archived as ${target} — call live_compact_context {"action":"read","target":"${target}","offset":1,"limit":120} or {"action":"read","target":"${target}","query":"..."} for omitted lines.]${marker}`;
-  const preview = frame(total - controller.estimate(frame(total)));
-  const cost = controller.estimate(preview);
-  const bodyTokens = controller.estimate(body + marker);
+  const joined = text => rows ? text + "\n" + rows : text;
+  const preview = frame(total - controller.estimate(joined(frame(total))));
+  const cost = controller.estimate(joined(preview));
+  const bodyTokens = controller.estimate(joined(body + marker));
   if (cost >= total) return;
   const priced = large || read || (total > threshold && shouldOffloadMeasuredIngress(
     controller.rates, cw, controller.latest, policy.getCarrySteps(), total, cost, policy.getOffloadPrior(), readCap, bodyTokens,
@@ -200,7 +215,7 @@ export function prepareOffload(engine, exec, result, controller, settings) {
   const extra = {
     lengths: blocks.map((b) => b.text.length),
     resultFrom: agent.session.seq,
-    previewSha256: createHash("sha256").update(preview).digest("hex"),
+    previewSha256: createHash("sha256").update(joined(preview)).digest("hex"),
   };
   const details = {
     target, ingressSavedTokens: total - cost, ...(!priced ? { reason: "append-only-pressure" } : {}),
@@ -228,7 +243,8 @@ export function prepareOffload(engine, exec, result, controller, settings) {
       }
       return {
         kind: "accept",
-        content: [{ type: "text", text: preview }, ...result.content.filter((b) => b.type !== "text")],
+        content: [{ type: "text", text: preview }, ...(rows ? [{ type: "text", text: rows }] : []),
+          ...result.content.filter((b) => b.type !== "text")],
       };
     },
   };

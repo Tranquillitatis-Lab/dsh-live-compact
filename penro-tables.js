@@ -1,0 +1,121 @@
+// Numeric data is selected by the original tool result, never the next user
+// message. A range describes every source row, not a sample.
+const coverage = "Complete JSON rows (zero-based inclusive ranges):";
+const classified = new WeakMap();
+
+export function tableBudget(window) {
+  return Math.min(24000, Math.floor((Number.isSafeInteger(window) && window > 0 ? window : 96000) / 8));
+}
+
+// JSON.parse is a validity check only. Locate numbers outside strings and
+// top-level separators in the original text. Never round-trip through Number.
+function scan(raw, collect) {
+  if (raw.length > 200000 || !/^\s*[[{]/.test(raw)) return;
+  let array, lines;
+  try {
+    array = Array.isArray(JSON.parse(raw));
+  } catch {
+    lines = raw.split("\n").filter(s => s.trim());
+    if (lines.length < 2 || lines.length > 8192) return;
+    try {
+      if (!lines.every(line => line.trimStart().startsWith("{") && JSON.parse(line))) return;
+    } catch { return; }
+  }
+  let numeric = false, quoted = -1, depth = 0, start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quoted >= 0) {
+      // A large string inside a structured log is not a numeric table.
+      if (i - quoted > 384) return;
+      if (ch === "\\") i++;
+      else if (ch === '"') quoted = -1;
+    } else if (ch === '"') quoted = i;
+    else if (ch >= "0" && ch <= "9") numeric = true;
+    else if (ch === "[" || ch === "{") {
+      if (array && depth === 0) start = i + 1;
+      depth++;
+    } else {
+      if (array && collect && depth === 1 && (ch === "," || ch === "]")) {
+        collect(raw.slice(start, i).trim());
+        start = i + 1;
+      }
+      if (ch === "]" || ch === "}") depth--;
+    }
+  }
+  if (!numeric) return;
+  if (lines && collect) for (const line of lines) collect(line.trim());
+  return true;
+}
+
+// Infer only literal, zero-based row indexes. Check the complete source text
+// when extending a range, including escaping, punctuation and number spelling.
+const variable = "{{i}}";
+function template(a, b, index) {
+  const left = a.split(/([0-9]+)/), right = b.split(/([0-9]+)/);
+  if (left.length !== right.length) return;
+  for (let i = 0; i < left.length; i++) {
+    if (left[i] === right[i]) continue;
+    if (left[i] !== String(index - 1) || right[i] !== String(index)) return;
+    left[i] = variable;
+  }
+  return left.join("");
+}
+
+export function numericTable(raw) {
+  const runs = [];
+  let index = 0, length = 0, overflow = false, first, last;
+  function collect(text) {
+    if (overflow) return;
+    if (!index) first = text;
+    last = text;
+    if (text.length > 1200 || text.includes(variable) || text.includes("\n")) { overflow = true; return; }
+    const prev = runs.at(-1);
+    if (prev && prev.text.replaceAll(variable, String(index)) === text) prev.last = index;
+    else {
+      const pattern = prev && prev.first === index - 1 ? template(prev.text, text, index) : undefined;
+      if (pattern) {
+        length += pattern.length - prev.text.length;
+        prev.text = pattern;
+        prev.last = index;
+      } else {
+        length += text.length;
+        runs.push({ first: index, last: index, text });
+      }
+      if (runs.length > 32 || length > 1200) overflow = true;
+    }
+    index++;
+  }
+  if (!scan(raw, collect)) return;
+  if (overflow || !runs.length || runs.length === index) return { complete: false };
+  const rows = runs.map(({ first, last, text }) =>
+    `[${first === last ? first : first + ".." + last}] ${text}`);
+  const header = coverage + " Expand {{i}} as the decimal row index in each range.";
+  return { complete: true, text: [header, ...rows].join("\n"), first, last };
+}
+
+function isTable(event) {
+  if (event?.type !== "tool/result" || event.data?.message?.isError) return false;
+  if (classified.has(event)) return classified.get(event);
+  const content = event.data?.message?.content;
+  const yes = Array.isArray(content) && content.some(b => b.type === "text" && typeof b.text === "string" &&
+    (b.text.startsWith(coverage) || (b.text.includes("\n[Live Compact ingress preview: ") &&
+      b.text.includes("\n" + coverage)) || scan(b.text)));
+  classified.set(event, yes);
+  return yes;
+}
+
+// Preserve the tool role and its paired call. Bound total retention by the
+// actual message prices, newest first; no evidence is injected into a later turn.
+export function retainedTables(session, measurement, window) {
+  const keep = new Set();
+  let room = tableBudget(window ?? session.requestContext?.()?.contextWindow);
+  for (let i = measurement.nodes.length - 1; i >= 0 && room > 0; i--) {
+    const { seq, tokens } = measurement.nodes[i];
+    if (!Number.isSafeInteger(seq) || !Number.isSafeInteger(tokens) || tokens < 1) continue;
+    if (!isTable(session.eventAt(seq))) continue;
+    if (tokens > room) break;
+    keep.add(seq);
+    room -= tokens;
+  }
+  return keep;
+}

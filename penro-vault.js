@@ -217,24 +217,17 @@ export function loadArchive(session, target, cap) {
 
 // Pass only the binding to the worker, never a Session or a candidate body.
 // A later result quoting an earlier preview cannot reuse its proof.
-export function ingressProof(session, event, automatic) {
+export function ingressProof(session, event) {
   const message = event.data.message;
   const id = message.toolCallId;
   let from = Math.max(0, event.seq - 64);
-  let owner;
   for (let i = event.seq - 1; i >= from; i--) {
     const previous = session.eventAt(i);
     if (previous?.seq !== i) denied();
-    if (!owner && previous.type === "assistant/message") owner = previous.data.message;
     if (previous.type === "tool/result" && previous.data.message.toolCallId === id) {
       from = i + 1;
       break;
     }
-  }
-  if (automatic) {
-    const route = session.requestHeader()?.config;
-    if (!route?.provider || !route.model || owner?.source?.provider !== route.provider ||
-        owner.source.model !== route.model || !owner.content.some(b => b.type === "tool-call" && b.id === id)) denied();
   }
   const preview = message.content.filter(b => b.type === "text").map(b => b.text).join("\n");
   return { target: "ingress:" + id, seq: event.seq, from, previewSha256: digest(preview) };

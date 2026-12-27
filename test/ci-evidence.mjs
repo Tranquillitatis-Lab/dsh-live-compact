@@ -46,7 +46,7 @@ class OfflineAdapter extends LlmAdapter {
   }
 }
 
-test("named geometry reaches a real loop once, without a recall call or a transient prefix", async t => {
+test("unnamed continuations retain numeric rows in the original tool result", async t => {
   const root = mkdtempSync(join(tmpdir(), "lc-evidence-"));
   const ctx = new Context();
   const saved = process.env.SPINE_SHADOW_DIR;
@@ -76,14 +76,14 @@ test("named geometry reaches a real loop once, without a recall call or a transi
   const engine = new Engine(ctx, { auto: true });
   await engine.answeredRoute;
   const agent = await harness.create("evidence-loop", { provider: "mock", model: "offline" });
-  for (const text of ["Inspect the geometry", "Adjust base-anchor-479", "Check base-anchor-479 again"]) {
+  for (const text of ["Inspect the geometry", "继续建塔", "Next step"]) {
     agent.followup(createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } }));
     await agent.whenIdle();
   }
   assert.deepEqual(errors, []);
   assert.ok(adapter.seen[1].preview);
-  assert.deepEqual(adapter.seen.map(r => r.record), [false, false, true, true]);
+  assert.deepEqual(adapter.seen.map(r => r.record), [false, true, true, true]);
   const events = agent.session.snapshotEvents();
   assert.equal(events.filter(e => e.type === "tool/call").length, 1);
-  assert.equal(events.filter(e => e.data?.source?.plugin === "dsh-live-compact").length, 1);
+  assert.equal(events.filter(e => e.data?.source?.plugin === "dsh-live-compact").length, 0);
 });

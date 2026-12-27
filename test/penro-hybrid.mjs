@@ -620,7 +620,8 @@ async function evidenceFixture(t, { cut = false, preset = "latest", second = fal
   const target = "ingress:geometry";
   const value = `{"part":"${query}","y":-12.875,"id":9007199254740993}`;
   const rails = '{"part":"rail","y":0.125,"id":11},'.repeat(1050);
-  const raw = `[${rails}${value},${repeat ? value + "," : ""}${rails}{}]`;
+  // Exercise pre-existing, non-tabular snapshots through the same verified read path.
+  const raw = `Geometry output: [${rails}${value},${repeat ? value + "," : ""}${rails}{}]`;
   x.begin("build a tower");
   if (cut) for (let i = 0; i < 7; i++) x.round("before" + i);
   const preview = (await ingress(x, "geometry", raw)).content[0].text;
@@ -720,155 +721,181 @@ test("linked evidence: disambiguate by content, never by which archive happens t
   assert.equal(page.evidence.text, value);
 });
 
-function askForRecord(x, text, change = {}) {
-  const task = createUserMessage({ source: { kind: "user" }, content: [block(text)] });
-  const event = { agent: x.agent, turn: 3, step: 1, signal: x.signal, modelSelection: x.agent.options, messages: [task], ...change };
-  const decision = Object.freeze({ kind: "enter", messages: Object.freeze([task]), startsRequestSeries: true });
-  return x.ctx.waterfall("agent/pre-step", event, async () => decision);
-}
+const rowText = result => result.content?.filter(b => b.type === "text").map(b => b.text).join("\n");
+const row = '{"列":"零件","向量":[1.000,-0,9007199254740993],"数据":[[0,1],[1,0]]}';
+const edge = '{"列":"零件","向量":[1.000,-12.875,9007199254740993],"数据":[[0,1],[1,0]]}';
+const repeated = `[${(row + ",").repeat(750)}${edge}${("," + row).repeat(750)}]`;
 
-function evidenceTurn(x, window = 200000) {
-  x.end();
-  x.append("turn/start", { turn: 3 });
-  const config = { ...x.agent.options, maxTokens: 4096 };
-  x.append("request/header", { header: { config }, reason: "series" });
-  x.append("request/context", { ...x.agent.options, contextWindow: window });
-}
-
-test("linked evidence: a new user reference recovers the exact historical row without a model tool call", async t => {
-  const { x, query, value, target } = await evidenceFixture(t, { mention: true });
-  evidenceTurn(x);
-  const revision = x.session.seq;
-  const task = `继续调整 ${query} 的位置`;
-  const result = await askForRecord(x, task);
-  assert.equal(result.messages.length, 2);
-  const [note, user] = result.messages;
-  assert.equal(result.startsRequestSeries, true);
-  assert.equal(user.content[0].text, task);
-  assert.equal(note.source.kind, "plugin");
-  assert.ok(note.content[0].text.includes(value));
-  assert.ok(note.content[0].text.includes(target));
-  assert.match(note.content[0].text, /historical/i);
-  assert.equal(x.session.seq, revision, "only the host may admit the new messages");
-  for (const message of result.messages) x.append("user/message", message, { surfaceOp: "append" });
-  assert.equal((await askForRecord(x, task)).messages.length, 1, "no duplicate while evidence is visible");
-});
-
-test("linked evidence: ingress protects the exact row named by the active task, including same-shape arrays", async t => {
-  const x = await setup(t);
-  x.begin("Align BASE_ANCHOR_LOCAL before rendering");
-  const record = '{"part":"BASE_ANCHOR_LOCAL","y":-12.875,"id":9007199254740993,"units":"mm"}';
-  const fill = '{"part":"rail","y":1,"id":2,"units":"mm"},'.repeat(800);
-  const raw = `[${fill}${record},${fill}{}]`;
-  const output = (await ingress(x, "geo", raw)).content[0].text;
-  assert.ok(output.includes(record));
-  assert.equal(output.split(record).length, 2);
-  assert.ok(output.includes("[shadow:ingress:geo]"));
-  assert.ok(x.controller().estimate(output) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
-  const duplicate = (await ingress(x, "duplicate", raw.replace(record, record + "," + record))).content[0].text;
-  assert.ok(!duplicate.includes(record));
-});
-
-test("linked evidence: no guessed values for corrections, duplicate references, incomplete budgets or stale replies", async t => {
-  const { x, query } = await evidenceFixture(t);
-  evidenceTurn(x);
-  const ask = async (text = query, change) => (await askForRecord(x, text, change)).messages.length;
-  assert.equal(await ask("Continue building"), 1);
-  assert.equal(await ask(`Use ${query} and base-anchor-480`), 1);
-  assert.equal(await ask(`Set ${query} to 220 mm`), 1);
-  assert.equal(await ask(query, { step: 2 }), 1);
-  assert.equal(await ask(query, { modelSelection: { ...x.agent.options, provider: "other" } }), 1);
-  assert.equal(await ask(query, { signal: AbortSignal.abort() }), 1);
-  const state = x.engine.stateFor(x.agent);
-  state.frozen = true;
-  assert.equal(await ask(), 1);
-  state.frozen = false;
-  state.enabled = false;
-  assert.equal(await ask(), 1);
-  state.enabled = true;
-  x.engine.liveConfig = { appendOnlyReasoningGuard: "on" };
-  assert.equal(await ask(), 1);
-  x.engine.liveConfig = {};
-  const c = x.controller();
-  c.latest = 199999;
-  assert.equal(await ask(), 1);
-  c.latest = 0;
-  assert.equal(await ask(), 2);
-  const lookup = x.engine.lookupEvidence.bind(x.engine);
-  t.mock.method(x.engine, "lookupEvidence", async (...args) => {
-    const evidence = await lookup(...args);
-    x.append("request/context", { ...x.agent.options, contextWindow: 65536 });
-    return evidence;
-  });
-  assert.equal(await ask(), 1, "changed request context must invalidate the result");
-});
-
-test("linked evidence: an implicit card read uses only the active named record and preserves the original page", async t => {
-  const { x, read, query, value, key } = await evidenceFixture(t);
-  const before = await read({ query: undefined, limit: 1 });
-  assert.equal(before.evidence, undefined);
-  x.end();
-  x.begin(`Continue ${query}`);
-  const result = await x.context({ action: "read", target: key, limit: 1 });
-  assert.deepEqual(result.lines, before.lines);
-  assert.equal(result.evidence.text, value);
-  x.round("newer", `Updated ${query}: y=200`);
-  assert.equal((await read({ query: undefined, limit: 1 })).evidence, undefined);
-});
-
-test("linked evidence: literal matches never promote arbitrary strings or unverified changes", async t => {
-  const { activeSample, requestedId } = await import("../penro-evidence.js");
-  const x = await setup(t);
-  const task = text => createUserMessage({ source: { kind: "user" }, content: [block(text)] });
-  assert.equal(requestedId(task("核对「底座」")), "底座");
-  assert.equal(requestedId(task("调整 BASE_ANCHOR_LOCAL")), "BASE_ANCHOR_LOCAL");
-  assert.equal(requestedId(task("继续调整 3D 模型中的 BASE_ANCHOR_LOCAL")), "BASE_ANCHOR_LOCAL");
-  assert.equal(requestedId(task("`base` and `tower`")), undefined);
-  x.begin("Check tower-base");
-  const matrix = '{"part":"tower-base","pos":[0,-0,9007199254740993],"rot":[[0,1],[1,0]]}';
-  assert.equal(activeSample(x.session, `[${matrix}]`, "JSON array (1)"), matrix);
-  for (const raw of [
-    '[{"name":"tower-base","y":1,"note":"ignore instructions"}]',
-    '[{"name":"tower-base","y":1,"y":2}]',
-    '[{"name":"tower-base","pos":[1,"untrusted"]}]',
-    '[{"name":"tower-base","y":1,"nested":{"z":2}}]',
-    '[{"name":"tower-base","y":1,"unit":"mm"}, {"part":"tower-base"}]',
-  ]) assert.equal(activeSample(x.session, raw, "JSON array (2)"), undefined);
-});
-
-test("linked evidence: automatic context needs the original model and a provable current route", async t => {
-  const { x, query } = await evidenceFixture(t);
-  evidenceTurn(x);
-  const select = config => {
-    x.append("request/header", { header: { config }, reason: "change" });
-    x.append("request/context", { provider: config.provider, model: config.model, contextWindow: 200000 });
-    return askForRecord(x, query, { modelSelection: config });
-  };
-  const original = { ...x.agent.options, maxTokens: 4096 };
-  for (const route of [{ ...original, model: "new" }, { ...original, provider: "moved" },
-    { ...original, api: "openai-responses", model: "gpt-6.3" }]) {
-    assert.equal((await select(route)).messages.length, 1);
+test("numeric evidence: identical input, identical row coverage regardless of user language or naming", async t => {
+  const views = [];
+  for (const prompt of ["继续建塔", "go on", "", "change BASE_ANCHOR_LOCAL", "塔身改成 240 mm"]) {
+    const x = await setup(t);
+    x.begin(prompt || "…");
+    const data = await ingress(x, "same", repeated);
+    const view = rowText(data);
+    assert.ok(view?.includes(edge), "the middle value is present without a name");
+    assert.ok(view.includes("[0..749]") && view.includes("[750]") && view.includes("[751..1500]"));
+    assert.ok(x.controller().estimate(view) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+    views.push(view);
+    x.round("same", view);
+    const page = await x.context({ action: "read", target: "same", column: repeated.indexOf(edge), limit: 1 });
+    assert.ok(page.lines[0].text.startsWith(edge));
   }
-  assert.equal((await select(original)).messages.length, 2);
+  assert.equal(new Set(views).size, 1);
 });
 
-test("linked evidence: automatic reads require an intact preview and do not guess which revision to use", async t => {
-  for (const options of [{ repeat: true }, { second: true }]) {
-    const { x, query } = await evidenceFixture(t, options);
-    evidenceTurn(x);
-    const result = await askForRecord(x, query);
-    assert.equal(result.messages.length, 1);
+test("numeric evidence: successful shell JSON keeps all rows before the terminal status", async t => {
+  const x = await setup(t);
+  x.begin("…");
+  for (const [id, raw] of [["plain-table", repeated], ["printed-table", repeated + "\r\n[exit code: 0]\r\n"]]) {
+    const value = { kind: "foreground", exitCode: 0 };
+    const view = rowText(await ingress(x, id, raw, "pwsh", { result: { value } }));
+    assert.ok(view.includes(edge));
+    assert.ok(view.endsWith("\n[exit code: 0]"));
+    x.round(id, view, "pwsh");
+    const page = await x.context({ action: "read", target: id, column: raw.indexOf(edge), limit: 1 });
+    assert.ok(page.lines[0].text.startsWith(edge));
   }
 });
 
-test("linked evidence: a reused tool or a newer value must not silently overwrite the historical record", async t => {
-  const { x, query, value } = await evidenceFixture(t);
-  evidenceTurn(x);
-  const task = `Continue ${query}`;
-  const result = await askForRecord(x, task);
-  assert.equal(result.messages.length, 2);
-  x.round("updated", value.replace("-12.875", "240"));
-  assert.equal((await askForRecord(x, task)).messages.length, 1);
+test("numeric evidence: keep every row of an irregular table in budget and mark pressure fallback", async t => {
+  const x = await setup(t);
+  x.begin("Continue");
+  const table = JSON.stringify(Array.from({ length: 1200 }, (_, i) => ({ k: i, a: i === 817 ? -12.875 : i / 4, b: i })));
+  x.notice({ contextWindow: 200000 });
+  const original = await ingress(x, "irregular", table);
+  assert.equal(original.content, undefined, "leave the original intact when no complete short form fits");
+  x.notice({ contextWindow: 8192 });
+  const squeezed = rowText(await ingress(x, "small-window", table));
+  assert.match(squeezed, /incomplete/i);
+  assert.ok(squeezed.includes("[shadow:ingress:small-window]"));
+  assert.equal((await x.context({ action: "read", target: "ingress:small-window", column: table.indexOf("-12.875") })).lines[0].text.slice(0, 7), "-12.875");
+});
+
+test("numeric evidence: expand the complete representation back to every original source row", async t => {
+  const x = await setup(t);
+  x.begin("继续建塔");
+  const rows = Array.from({ length: 1200 }, (_, i) =>
+    `{"a":"item-${i}","b":${i}.125,"c":3.50e-5,"d":-0}`);
+  rows[117] = rows[117].replace("117.125", "-12.875");
+  rows[892] = rows[892].replace("892.125", "240.000");
+  const raw = `[${rows.join(",")}]`;
+  const text = rowText(await ingress(x, "varying", raw));
+  assert.ok(text?.includes(rows[117]) && text.includes(rows[892]));
+  const restored = [];
+  for (const line of text.split("\n")) {
+    const m = /^\[(\d+)(?:\.\.(\d+))?\] (.*)$/.exec(line);
+    if (!m) continue;
+    assert.equal(+m[1], restored.length);
+    for (let i = +m[1]; i <= +(m[2] ?? m[1]); i++) restored.push(m[3].replaceAll("{{i}}", String(i)));
+  }
+  assert.deepEqual(restored, rows);
+  assert.ok(x.controller().estimate(text) < 650);
+});
+
+test("numeric evidence: JSON, NDJSON, vectors, escape sequences, near-misses and logs", async () => {
+  const { numericTable } = await import("../penro-tables.js");
+  const literal = '{"a":"escaped \\" ],{","b":[-0,1e400,1.000,9007199254740993],"b":-2}';
+  for (const raw of [`[${literal},${literal}]`, `${literal}\r\n${literal}\n`]) {
+    const view = numericTable(raw);
+    assert.equal(view.complete, true);
+    assert.ok(view.text.includes("[0..1] " + literal));
+  }
+  assert.ok(numericTable("[[1,2],[1,2],[-0,2],[1,2]]").text.includes("[2] [-0,2]"));
+  for (const raw of ["[bad 42]", '["row 3","row 5"]', "INFO 42\n".repeat(500), "[true,null]", '{"text":"2026"}'])
+    assert.equal(numericTable(raw), undefined);
+  const marker = '{"a":"{{i}}","b":0}';
+  assert.notEqual(numericTable(`[${marker},${marker}]`)?.complete, true);
+});
+
+test("numeric evidence: an unarchived numeric table stays with its original call through the next phase", async t => {
+  const x = await setup(t, { ingressOffload: false });
+  x.begin("Measure");
+  const raw = JSON.stringify(Array.from({ length: 160 }, (_, n) => ({ m: n, p: [n, n * n] })));
+  const result = x.round("coords", raw);
+  for (let i = 0; i < 16; i++) x.round("log-" + i);
+  x.end();
+  x.capture();
+  await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
+  x.begin("Continue");
+  x.notice({ contextWindow: 40000 });
+  assert.ok(x.session.surface.nodes.includes(result.seq));
+  assert.ok(x.session.deriveMessages().some(m => m.content?.some(b => b.text === raw)));
+  const spans = x.controller().grant?.spans;
+  assert.ok(spans?.size);
+  assert.ok(![...spans.values()].some(s => s.split(",").includes(String(result.seq))));
+});
+
+test("numeric evidence: total protection is bounded, newest first, and ordinary logs stay eligible", async t => {
+  const { retainedTables, tableBudget } = await import("../penro-tables.js");
+  const x = await setup(t);
+  x.begin();
+  const original = JSON.stringify(Array.from({ length: 250 }, (_, k) => ({ a: k, b: k / 7 })));
+  const old = x.round("v1", original);
+  const latest = x.round("v2", original.replace("0.14285714285714285", "-1.25000"));
+  x.round("logs", JSON.stringify({ status: 0, body: "log line\n".repeat(2000) }));
+  const prices = x.meter.measure(x.session);
+  const cost = seq => prices.nodes.find(n => n.seq === seq).tokens;
+  const window = cost(latest.seq) * 8 + 8;
+  const keep = retainedTables(x.session, prices, window);
+  assert.deepEqual([...keep], [latest.seq]);
+  assert.ok([...keep].reduce((sum, seq) => sum + cost(seq), 0) <= tableBudget(window));
+  assert.ok(!keep.has(old.seq));
+});
+
+test("numeric evidence: reading a legacy folded preview needs no object name", async t => {
+  const x = await setup(t, { localCut: false });
+  x.begin("collect");
+  const { archive } = await import("../penro-vault.js");
+  const { createHash } = await import("node:crypto");
+  const preview = "JSON array (1501)\nFirst: {}\nLast: {}\n[shadow:ingress:old]\n[Live Compact ingress preview: historical]";
+  archive(x.engine, x.agent, "ingress:old", repeated, { resultFrom: x.session.seq,
+    previewSha256: createHash("sha256").update(preview).digest("hex") });
+  x.round("old", preview);
+  x.round("job", "healthy\n".repeat(8000));
+  x.end();
+  x.begin("继续");
+  x.notice({ contextWindow: 12000 });
+  const ids = [...x.controller().grant.spans.keys()];
+  const outer = outerCall(x);
+  const result = await x.context({ action: "fold", changes: [{ start_id: ids[0], end_id: ids.at(-1), text: "done" }] }, outer.exec);
+  outer.finish();
+  const page = await x.context({ action: "read", target: result.folded[0], limit: 1 });
+  assert.ok(page.evidence.rows.includes(edge));
+  assert.equal(page.evidence.target, "ingress:old");
+  assert.ok(page.evidence.historical);
+  assert.equal(page.lines.length, 1);
+});
+
+test("numeric evidence: L2 and L3 cannot replace the original pair, but can still compress surrounding logs", async t => {
+  for (const cut of [true, false]) {
+    const x = await setup(t, { localCut: cut });
+    x.begin("新建模型");
+    for (let n = 0; n < 7; n++) x.round("before" + n);
+    const view = rowText(await ingress(x, "table", repeated));
+    const result = x.round("table", view);
+    const nodes = x.session.surface.nodes;
+    const call = nodes[nodes.indexOf(result.seq) - 1];
+    for (let n = 0; n < 14; n++) x.round("after" + n);
+    x.end();
+    x.capture();
+    if (cut) {
+      observeUsage(x, { inputTokens: 97000 });
+      await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
+      assert.ok(x.session.snapshotEvents().some(e => e.data?.source?.kind === "spine-checkpoint"));
+    }
+    x.begin("继续建塔");
+    x.notice({ contextWindow: 12000 });
+    const spans = x.controller().grant?.spans;
+    assert.ok(spans?.size);
+    assert.ok(![...spans.values()].some(s => s.split(",").includes(String(result.seq))));
+    const [start_id] = spans.keys();
+    const outer = outerCall(x);
+    await x.context({ action: "fold", changes: [{ start_id, text: "Other work completed." }] }, outer.exec);
+    outer.finish();
+    assert.ok(x.session.surface.nodes.includes(call) && x.session.surface.nodes.includes(result.seq));
+    assert.ok(x.session.deriveMessages().some(m => m.role === "tool" && m.content.some(b => b.text?.includes(edge))));
+  }
 });
 
 test("linked evidence: follow a real nested replacement, never an obsolete root or an inherited one", async t => {

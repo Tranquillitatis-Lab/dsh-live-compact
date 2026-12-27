@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { archiveBatch, loadArchive, readArchive } from "./penro-vault.js";
 import { inheritedSource } from "./penro-inheritance.js";
 import { linkedEvidence } from "./penro-evidence.js";
+import { retainedTables } from "./penro-tables.js";
 import { archiveTarget, validArchiveId } from "./penro-ids.js";
 import { fidelityContract, resolvePreset } from "./penro-presets.js";
 import { collectReadTargets, failedCalls, ptcDispatches, readTargets } from "./penro-read-targets.js";
@@ -679,6 +680,8 @@ export class PenroSessionController {
     if (!groups.some((g) => g.complete && (g.kind === "work" || g.kind === "summary"))) return;
     const user = activeUserSeq(groups);
     const measured = measurement.totalTokens;
+    const tables = this.policy.settings.preset === "paper-v1" ? new Set() : retainedTables(session, measurement, this.contextWindow);
+    for (const group of groups) if (group.seqs.some(seq => tables.has(seq))) group.foldable = false;
     // Appends can raise pressure without changing contentGeneration. The meter
     // already includes the anchor; do not add it twice or feed it back as usage.
     const pressure = Math.max(this.latest, measured);
@@ -714,6 +717,7 @@ export class PenroSessionController {
       if (!followsRetryStep || prior.retry) return;
     }
     const allowed = new Set(retry ? decision.authorizedIds.filter((id) => prior.spans.has(id)) : decision.authorizedIds);
+    for (const group of groups) if (group.foldable === false) allowed.delete(group.id);
     const eligible = groups.filter((g) => g.complete && g.kind !== "user" && allowed.has(g.id));
     if (!eligible.length) return;
     if (retry && (eligible.length !== prior.spans.size ||

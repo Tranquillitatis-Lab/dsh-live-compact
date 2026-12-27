@@ -226,7 +226,8 @@ function ingressReceipt(event, estimate) {
   const original = Number(match[1]), hint = Number(match[2]);
   if (!positive(original) || !positive(hint) || hint > original) return;
   // Ingress prices the finished preview, including its own savings line.
-  const cost = estimate({ role: "user", content: [{ type: "text", text }] });
+  const visible = message.content.filter(b => b.type === "text").map(b => b.text).join("\n");
+  const cost = estimate({ role: "user", content: [{ type: "text", text: visible }] });
   return positive(cost) && cost < original ? original - cost : hint;
 }
 
