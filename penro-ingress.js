@@ -145,16 +145,21 @@ export function prepareOffload(engine, exec, result, controller, settings) {
   const policy = controller.policy;
   const cw = controller.cacheWriteMultiplier ?? 1;
   const readCap = POLICY_PRIORS.DEFAULT_READ_HARD_CAP;
+  const large = text.length > 200000;
+  const request = controller.state?.guardedRequest;
+  // The prepared route can lead the logged tool call. When its usage
+  // anchor was reset, price the guarded result against the actual session
+  // without feeding the logged route's cost back into fold pressure.
+  const latest = controller.latest || (request && !read && !large
+    ? engine.ctx.tokenMeter.measure(agent.session).totalTokens : 0);
   const base = read
     ? readCap
     : computeBashIngressThreshold(
-        controller.rates, cw, controller.latest, policy.getCarrySteps(),
+        controller.rates, cw, latest, policy.getCarrySteps(),
         POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS, policy.getOffloadPrior(), readCap,
       );
   const dynamicThreshold = result.isError ? Math.max(POLICY_PRIORS.ERROR_INGRESS_FLOOR_TOKENS, base) : base;
   const threshold = settings.ingressMinTokens > 0 ? Math.max(dynamicThreshold, settings.ingressMinTokens) : dynamicThreshold;
-  const large = text.length > 200000;
-  const request = controller.state?.guardedRequest;
   const candidate = request && !large && !read && policy.settings.preset === "latest" &&
     pressureCandidate(exec, result, text, dispatches);
   const floor = candidate
@@ -181,7 +186,7 @@ export function prepareOffload(engine, exec, result, controller, settings) {
   const bodyTokens = controller.estimate(body + marker);
   if (cost >= total) return;
   const priced = large || read || (total > threshold && shouldOffloadMeasuredIngress(
-    controller.rates, cw, controller.latest, policy.getCarrySteps(), total, cost, policy.getOffloadPrior(), readCap, bodyTokens,
+    controller.rates, cw, latest, policy.getCarrySteps(), total, cost, policy.getOffloadPrior(), readCap, bodyTokens,
   ));
   if (!priced && (!candidate || total < 2 * measuredPreviewFloorBase(cost, bodyTokens) ||
       !engine.avoidsGuardedPressure(agent, request, total, cost))) return;

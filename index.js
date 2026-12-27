@@ -16,7 +16,7 @@ import { replayEditScope, unrestricted } from "./penro-replay-boundary.js";
 export { registerReplayBoundary } from "./penro-replay-boundary.js";
 import { appendOnlyReason } from "./penro-route.js";
 import { pendingIngressMetrics } from "./penro-ingress.js";
-import { installHybrid, installControls, owns, ownsAutomatic } from "./penro-host.js";
+import { attachedTo, currentAgent, installHybrid, installControls, owns, ownsAutomatic as ownsProvider } from "./penro-host.js";
 import { bindControls as bindSessionControls, paused, readControls } from "./penro-controls.js";
 import { appendCutCheckpoint, bindStats, observeNativeStep, observePrompt, recordLocalCut,
   recordNativeCompaction, withPendingNativeCompaction } from "./penro-history.js";
@@ -392,18 +392,24 @@ const stepReservations = {
 };
 const MAX_STEP_RESERVATIONS = 128;
 
-function reserveStep(session, phase, seq) {
+function reserveStep(session, phase, seq, owner) {
+  if (owner.retired) return null;
   const claims = stepReservations[phase];
   const key = session.id || session;
-  const previous = claims.get(key);
+  // Keep ID-based exclusion across engines and session proxies, but an
+  // in-flight claim cannot outlive its authoritative attachment.
+  const held = claims.get(key);
+  const previous = held?.owner?.retired ? undefined : held;
   if (previous?.active || (previous && seq <= previous.seq)) return null;
   const claim = {
-    active: true, seq, committed: false,
+    active: true, seq, owner, committed: false,
     finish() {
       if (!claim.active) return;
       claim.active = false;
+      if (claims.get(key) !== claim) return;
       // Store only the sequence, never the closure over the previous claim.
-      if (claim.committed) claims.set(key, { seq });
+      if (owner.retired) claims.delete(key);
+      else if (claim.committed) claims.set(key, { seq });
       else if (previous) claims.set(key, previous);
       else claims.delete(key);
       while (claims.size > MAX_STEP_RESERVATIONS) {
@@ -624,6 +630,62 @@ function liveAgentOf(state) {
   if (!ref) return null;
   if (typeof ref.deref === "function") return ref.deref() ?? null;
   return ref;
+}
+
+function sameAgent(a, b) {
+  return (a?.[cordisOriginal] ?? a) === (b?.[cordisOriginal] ?? b);
+}
+
+function maintenanceState() {
+  return {
+    opPin: null,
+    opPinCount: 0,
+    warming: false,
+    localOnly: false,
+    stepCheck: null,
+    lastMidStepSeq: undefined,
+    midTurnBudget: undefined,
+    maintenanceJob: null,
+    maintenanceAbort: null,
+    maintenanceOwner: null,
+    pendingMaintenance: false,
+    retryWaitingJob: null,
+    retryRequestedDuringJob: null,
+    retryScheduled: false,
+    turnEndScheduled: false,
+    turnEndPending: false,
+    turnEndEvent: undefined,
+    turnEndSeq: -1,
+    lastMaintenanceTurnEndSeq: -1,
+    lastStoppingTurnEndSeq: -1,
+    lastStoppingTurnStartSeq: -1,
+    rawCutRetryAttempts: 0,
+  };
+}
+
+// A provider can outlive several agents with the same session ID. Check the
+// binding before lifecycle work (including retries) can reach stateFor().
+const lifecyclePairing = {
+  liveAgent(state) {
+    const live = liveAgentOf(state);
+    // Before host creation, detached callers may use fresh wrappers for the
+    // same session. Only a bound agent has a persistent identity to compare.
+    if (live?.ctx || state?.penro || sessionAgents.has(live?.session)) return live;
+  },
+};
+function ownsAutomatic(engine, agent, session = agent?.session) {
+  return (!agent || currentAgent(engine, agent, lifecyclePairing)) && ownsProvider(engine, agent, session);
+}
+
+// A direct finishTurn() without an event batch can be the first call on a
+// reopened, detached session. No host registration or queued work is involved.
+function canBindDetached(engine, agent) {
+  const { session } = agent;
+  const state = engine.sessionState?.get(session.id);
+  return !agent.ctx && !state?.penro && !lifecyclePairing.liveAgent(state) &&
+    !sessionAgents.has(session) && !sessionAgents.has(state?.statsPrefix?.session.deref()) &&
+    !engine.hostService?.("agents")?.get?.(session.id) && !engine.hostService?.("sessions")?.get?.(session.id) &&
+    ownsProvider(engine, agent);
 }
 
 // rawSeen/callIndex/captureCursor/retryableCaptureSeqs 的按会话分桶视图。
@@ -2854,8 +2916,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     super._registerAutomaticCompaction.call(registration);
   }
 
-  ownsSession(session) {
-    const agent = this.hostService("agents")?.get?.(session.id) ??
+  ownsSession(session, owner) {
+    if (!attachedTo(this.sessionState.get(session.id), session)) return false;
+    const agent = owner ?? this.hostService("agents")?.get?.(session.id) ??
       sessionAgents.get(session)?.deref() ?? liveAgentOf(this.sessionState.get(session.id));
     return ownsAutomatic(this, agent, session);
   }
@@ -2907,12 +2970,13 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       });
       ctx.on("session/event", (session, event) => {
         try {
+          const state = this.sessionState.get(session.id);
+          if (!attachedTo(state, session)) return;
           if (this.standDown?.() || !this.ownsSession(session)) {
-            this.sessionState.get(session.id)?.penro?.cancelCorrection();
+            state?.penro?.cancelCorrection();
             return;
           }
           this.noteEvent(session, event);
-          const state = this.sessionState.get(session.id);
           observeNativeStep(state, session, event);
           observeUsage(state, session, event);
           observePrompt(state, event, session);
@@ -2978,8 +3042,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       });
       ctx.on("agent/created", ({ agent }) => {
         sessionAgents.set(agent.session, new WeakRef(agent));
-        if (!ownsAutomatic(this, agent) || this.standDown?.()) return;
-        this.stateFor(agent);
+        // Only creation may supersede an existing attachment.
+        if (!ownsProvider(this, agent) || this.standDown?.()) return;
+        this.stateFor(agent, { created: true });
+      });
+      ctx.on("session/disposed", session => {
+        this.sessionState.get(session.id)?.penro?.detach(session);
+      });
+      ctx.on("agent/disposed", ({ agent }) => {
+        const state = this.sessionState.get(agent.session.id);
+        if (sameAgent(liveAgentOf(state), agent)) state.penro?.detach(agent.session);
       });
       ctx.on("agent/status", ({ agent, status }) => {
         if (status !== "idle" || !ownsAutomatic(this, agent) || !hybridSettings(this.liveConfig).localCut) return;
@@ -3218,11 +3290,27 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     };
   }
 
-  stateFor(agent) {
+  stateFor(agent, { created = false } = {}) {
     const key = sessionKey(agent);
     let state = this.sessionState.get(key);
     if (state) {
-      if (state.statsPrefix?.session.deref() !== agent.session) bindSessionControls(state, agent.session);
+      const changed = state.statsPrefix?.session.deref() !== agent.session;
+      if (changed || (created && !sameAgent(liveAgentOf(state), agent))) {
+        // The state object is the maintenance generation. Every job keeps its
+        // original state through finally, including its own pins and barriers.
+        const previous = state;
+        state = { ...previous, ...maintenanceState() };
+        previous.retired = true;
+        previous.penro = undefined;
+        const catchup = this.pendingCatchups.get(key);
+        if (catchup) this.finishCaptureCatchup(catchup, { retired: true });
+        if (state.penro) {
+          state.penro.state = state;
+          if (changed) state.penro.configure(agent);
+          else state.penro.detach(agent.session);
+        }
+        bindSessionControls(state, agent.session);
+      }
       bindStats(state, agent.session, firstStepKind);
       state.liveAgent = toLiveRef(agent);
       this.sessionState.delete(key);
@@ -3234,26 +3322,12 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       key,
       ...readControls(key, this.ctx?.logger),
       liveAgent: toLiveRef(agent),
-      opPin: null,
-      opPinCount: 0,
-      warming: false,
-      localOnly: false,
+      ...maintenanceState(),
       approvedCard: null,
       lastPrefix: "",
       lastPrefixTokens: 0,
       turnBase: null,
       maxTurnGrowth: 0,
-      maintenanceJob: null,
-      retryWaitingJob: null,
-      maintenanceAbort: null,
-      maintenanceOwner: null,
-      turnEndScheduled: false,
-      turnEndPending: false,
-      turnEndSeq: -1,
-      lastMaintenanceTurnEndSeq: -1,
-      lastStoppingTurnEndSeq: -1,
-      lastStoppingTurnStartSeq: -1,
-      rawCutRetryAttempts: 0,
       lastCardPath: "",
       cardRawPaths: [],
       cardRawPathsStructured: false,
@@ -3305,6 +3379,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     let job;
     job = (async () => {
       await null;
+      if (state.retired) return;
       return this.finishTurn(agent, events, { deferCapture: true });
     })()
       .catch((error) => noteShadowWarning(this.ctx?.logger, error))
@@ -3314,7 +3389,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (state.maintenanceJob === job) state.maintenanceJob = null;
         if (state.maintenanceAbort) state.maintenanceAbort = null;
         this.pendingCuts.delete(job);
-        if (state.turnEndPending && !state.warming) {
+        if (!state.retired && state.turnEndPending && !state.warming) {
           state.turnEndPending = false;
           this.scheduleTurnEndMaintenance(agent, state.turnEndSeq);
         }
@@ -3324,7 +3399,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   async tryMidTurnCut({ agent, signal, turn, step, messages }, revision) {
-    if (!hybridSettings(this.liveConfig).localCut) return false;
+    if (!currentAgent(this, agent, lifecyclePairing) || !hybridSettings(this.liveConfig).localCut) return false;
     const { session } = agent;
     const state = this.stateFor(agent);
     if (paused(state)) return false;
@@ -3354,7 +3429,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!(totalTokens >= URGENT_TOKENS && totalTokens >= settings.minTokens &&
           totalTokens > settings.keepRoundTokens && totalTokens < settings.bigGate) ||
         !cutOk(toolPairingBalancedAfter, session, tool.seq)) return;
-    const admission = reserveStep(session, "prestep", end.seq);
+    const admission = reserveStep(session, "prestep", end.seq, state);
     if (!admission) return;
     try {
       // Back off even after an unprofitable attempt. Failed writes never spend
@@ -3416,7 +3491,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (midTurn && (agent.session.seq !== stepEndSeq + 1 || stoppingEnd ||
             start?.data?.turn !== turn)) return false;
         reservation = reserveStep(agent.session, midTurn ? "mid-turn" : "turn-end",
-          stepEndSeq ?? turnMaintenanceSeq(events, agent.session));
+          stepEndSeq ?? turnMaintenanceSeq(events, agent.session), state);
         if (!reservation) return false;
         observation = startMaintenanceStatus(state, turn ?? stoppingEnd?.data?.turn, stoppingSeq, stepEndSeq);
         if (Number.isInteger(stoppingSeq)) {
@@ -3476,7 +3551,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           state.maintenanceAbort = null;
           state.maintenanceOwner = null;
           if (state.maintenanceJob === job) state.maintenanceJob = null;
-          if (state.turnEndPending) {
+          if (!state.retired && state.turnEndPending) {
             state.turnEndPending = false;
             this.scheduleTurnEndMaintenance(agent, state.turnEndSeq);
           }
@@ -3563,7 +3638,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
     if (state.turnEndScheduled) return;
     state.turnEndScheduled = true;
+    const attachment = state.statsPrefix;
     scheduleImmediate(async () => {
+      if (state.retired || state.statsPrefix !== attachment) return;
       state.turnEndScheduled = false;
       if (!ownsAutomatic(this, agent) || paused(state) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
       // `turn/end` is the host's persisted turn boundary.  Some CLI agents
@@ -3588,7 +3665,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   async waitForMaintenance(agent, signal) {
-    const state = this.stateFor(agent);
+    // Waiting on an existing session barrier does not require rebinding its
+    // agent. Recheck the owner before any timeout can change that barrier.
+    const state = this.sessionState?.get(sessionKey(agent)) ?? (ownsAutomatic(this, agent) && this.stateFor(agent));
+    if (!state || !attachedTo(state, agent.session)) return;
     const timeoutMs = Number.isFinite(this.prestepWaitTimeoutMs)
       ? Math.max(1, this.prestepWaitTimeoutMs)
       : PRESTEP_WAIT_TIMEOUT_MS;
@@ -3604,6 +3684,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (!jobs.length) {
           if (!(state.pendingMaintenance || state.warming || state.retryScheduled)) break;
           await new Promise((resolve) => scheduleImmediate(resolve));
+          if (!ownsAutomatic(this, agent)) return;
           if (timeoutController.signal.aborted && !signal?.aborted) {
             state.maintenanceAbort?.abort({ kind: "prestep-timeout" });
             if (Number.isInteger(state.turnEndSeq)) {
@@ -3626,6 +3707,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         await Promise.race([settled, aborted]);
         waitSignal.removeEventListener("abort", abort);
         if (!waitSignal.aborted) await new Promise((resolve) => scheduleImmediate(resolve));
+        if (!ownsAutomatic(this, agent)) return;
         if (timeoutController.signal.aborted && !signal?.aborted) {
           state.maintenanceAbort?.abort({ kind: "prestep-timeout" });
           if (Number.isInteger(state.turnEndSeq)) {
@@ -3814,7 +3896,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     });
   }
 
-  finishCaptureCatchup(task) {
+  finishCaptureCatchup(task, { retired = false } = {}) {
     if (!task || task.finished) return;
     if (task.retryTimer) {
       clearTimeout(task.retryTimer);
@@ -3824,7 +3906,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     this.pendingCatchups.delete(task.key);
     this.pendingCatchupJobs.delete(task.promise);
     task.resolve();
-    if (this.disposed) return;
+    if (retired || this.disposed) return;
     if ((task.session && task.agent.session !== task.session) || !ownsAutomatic(this, task.agent)) {
       const state = this.sessionState?.get(task.key);
       if (state && !state.maintenanceOwner && !state.maintenanceJob) {
@@ -3900,6 +3982,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     state.retryScheduled = true;
     scheduleImmediate(() => {
       state.retryScheduled = false;
+      if (state.retired) return;
       if (agent.session !== session || !ownsAutomatic(this, agent) || paused(this.sessionState?.get(sessionKey(agent))) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
         state.pendingMaintenance = false;
         state.retryRequestedDuringJob = null;
@@ -3913,7 +3996,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const retryAfterJob = () => {
           if (state.retryWaitingJob !== waitingJob) return;
           state.retryWaitingJob = null;
-          if (!this.disposed && !state.maintenanceJob && state.pendingMaintenance) {
+          if (!state.retired && !this.disposed && !state.maintenanceJob && state.pendingMaintenance) {
             this.scheduleMaintenanceRetry(agent);
           }
         };
@@ -3948,7 +4031,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           if (!keepRetry) state.warming = false;
           state.maintenanceAbort = null;
           state.maintenanceJob = null;
-          if (requeueBoundary) this.scheduleTurnEndMaintenance(agent, state.turnEndSeq, state.turnEndEvent);
+          if (!state.retired && requeueBoundary) this.scheduleTurnEndMaintenance(agent, state.turnEndSeq, state.turnEndEvent);
         });
       state.maintenanceJob = job;
       this.pendingCuts.add(job);
@@ -3957,7 +4040,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   async finishTurn(agent, events, options = {}) {
     const { session } = agent;
-    if (!ownsAutomatic(this, agent) || !hybridSettings(this.liveConfig).localCut) return false;
+    if (!hybridSettings(this.liveConfig).localCut) return false;
+    if (!ownsAutomatic(this, agent) && (events !== undefined || !canBindDetached(this, agent))) return false;
     const midTurn = options.stepEndSeq !== undefined;
     if (this.standDown?.()) {
       setObservationReason(options.observation, "stand-down");
@@ -3989,7 +4073,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       // The persisted turn/end bridge and capture retries bypass the driver.
       if (!reservation && (options.deferCapture || options.maintenanceRetry)) {
         reservation = reserveStep(agent.session, midTurn ? "mid-turn" : "turn-end",
-          options.stepEndSeq ?? turnMaintenanceSeq(ev, agent.session));
+          options.stepEndSeq ?? turnMaintenanceSeq(ev, agent.session), state);
         if (!reservation) return false;
       }
       if (!observation) {
@@ -5009,6 +5093,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   rememberPrefix(agent) {
+    if (!ownsAutomatic(this, agent)) return;
     const state = this.stateFor(agent);
     try {
       if (process.env.SPINE_THUNDER === "1") {
@@ -7043,6 +7128,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   async summarize(input, agent, signal) {
+    assertCompactionOwner(this, agent, agent.session);
     const decision = takeLocalCut(input?.liveCompact);
     const state = this.stateFor(agent);
     state.approvedCard = null;

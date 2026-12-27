@@ -281,3 +281,129 @@ test("a work-only decision or new turn independently revokes summary authorizati
     }
   }
 });
+
+test("quiet requests accrue rent without firing a cliff or spending economic triggers", () => {
+  const p = new PolicyController({ usableWindow: 1000000, rates, cliff: 272000, rentCost: () => 1e7 });
+  assert.equal(p.decide(history, 271000, { quiet: true }).mode, "none");
+  assert.equal(p.lastCliffHeadroom, undefined);
+  assert.equal(p.rentDone, 1e7);
+  assert.equal(p.decide(history, 271000).mode, "cliff");
+  assert.equal(p.decide(history, 90000, { quiet: true }).mode, "none");
+  assert.equal(p.decide(history, 90000).mode, "done");
+});
+
+test("only delivery consumes urgent headroom, including legacy two-argument calls", () => {
+  const p = new PolicyController({ usableWindow: 1000000, rates });
+  const options = { quiet: true, deferNotice: true };
+  assert.equal(p.decide(history, 999999, { ...options, allowUrgent: false }).shouldNotify, false);
+  const offer = p.decide(history, 999999, options);
+  assert.equal(offer.urgent, true);
+  assert.equal(offer.urgentHeadroom, 1);
+  assert.equal(p.lastUrgentHeadroom, undefined);
+  p.onNoticeDelivered(offer);
+  assert.equal(p.lastUrgentHeadroom, 1);
+  p.onNoticeDelivered(p.decide(history, 100000, options));
+  assert.equal(p.lastUrgentHeadroom, 1);
+  assert.equal(p.decide(history, 1000002).urgent, true);
+  assert.equal(p.lastUrgentHeadroom, -2);
+});
+
+test("urgent fallback respects the relief floor for work, summaries, mixed and protected work", () => {
+  const user = node("u", "user", 100);
+  const summaries = [node("x1", "summary", 1000), node("x2", "summary", 1000)];
+  const work = node("r1", "work", 1000);
+  for (const nodes of [[work, user], [...summaries, user], [...summaries, work, user],
+    [user, work, node("r2", "work", 1000)]]) {
+    const p = new PolicyController({ usableWindow: 100000, rates });
+    const mixed = nodes.includes(work) && nodes.includes(summaries[0]);
+    const relief = (nodes.includes(work) ? 1000 - p.est.expectedSummaryOut(1000) : 0) +
+      (nodes.includes(summaries[0]) ? 2000 - p.est.expectedFoldOut(2000, mixed) : 0);
+    const decide = minimumRelief => p.decide(nodes, 99999, { quiet: true, minimumRelief });
+    assert.equal(decide(relief + 1).shouldNotify, false);
+    assert.equal(p.lastUrgentHeadroom, undefined);
+    assert.equal(p.emergencyTailStartId, undefined);
+    const atFloor = decide(relief);
+    assert.ok(atFloor.urgent);
+    assert.equal(atFloor.piggybackFold, mixed);
+  }
+});
+
+const deliveryFields = [
+  "rentDone", "rentActive", "rentSummary", "rentMixed", "lastUrgentHeadroom", "lastCliffHeadroom",
+  "emergencyTailStartId", "activeSplitUnlocked", "foldAuthorized", "foldOnlyLatch",
+];
+const deliveryState = policy => Object.fromEntries(deliveryFields.map(key => [key, policy[key]]));
+
+for (const scenario of ["emergency", "cliff", "summary", "mixed", "done"]) {
+  test(`deferred ${scenario} preserves rent and authorization until delivery and matches legacy decide`, () => {
+    const cfg = { usableWindow: 100000, rates, rentCost: () => 0,
+      ...(scenario === "cliff" && { cliff: 65000 }) };
+    const user = node("u", "user", 100);
+    const summaries = [node("x1", "summary", 12000), node("x2", "summary", 12000)];
+    const work = Array.from({ length: 4 }, (_, i) => node("a" + i, "work", 5000));
+    const nodes = scenario === "emergency" ? [user, ...work] :
+      scenario === "summary" ? [...summaries, user] :
+      scenario === "mixed" ? [...summaries, node("r", "work", 2000), user] :
+      [node("r", "work", 45000), user];
+    const pressure = scenario === "cliff" ? 64999 : scenario === "done" ? 60000 : 99999;
+    if (scenario === "done") cfg.rentCost = ({ pool }) => pool === "done" ? 1e7 : 0;
+    const create = () => Object.assign(new PolicyController(cfg), {
+      rentDone: 101, rentActive: 102, rentSummary: 103, rentMixed: 104,
+      lastUrgentHeadroom: 30000, lastCliffHeadroom: 30000,
+      emergencyTailStartId: "old", activeSplitUnlocked: scenario !== "emergency",
+      foldAuthorized: scenario !== "summary", foldOnlyLatch: scenario !== "summary",
+    });
+    const p = create(), immediate = create();
+    const before = deliveryState(p);
+    const offer = p.decide(nodes, pressure, { deferNotice: true });
+    assert.equal(offer.shouldNotify, true);
+    if (scenario === "done") before.rentDone += 1e7;
+    assert.deepEqual(deliveryState(p), before);
+    if (scenario === "emergency") assert.equal(offer.emergencyTailRelaxed, true);
+    if (scenario === "mixed") assert.equal(offer.piggybackFold, true);
+    if (scenario === "cliff") assert.equal(offer.mode, "cliff");
+    if (scenario === "summary") assert.equal(offer.mode, "fold");
+    const legacy = immediate.decide(nodes, pressure);
+    const { urgentHeadroom, ...publicDecision } = offer;
+    assert.deepEqual(legacy, publicDecision);
+    p.onNoticeDelivered(offer);
+    assert.deepEqual(deliveryState(p), deliveryState(immediate));
+    p.rentDone = 99;
+    p.onNoticeDelivered(offer);
+    assert.equal(p.rentDone, 99, "replaying a delivery cannot spend fresh rent");
+  });
+}
+
+for (const boundary of ["delivery", "decision", "turn", "compaction", "prune", "config"]) {
+  test(`deferred authorization cannot cross a newer ${boundary}`, () => {
+    for (const scenario of ["summary", "emergency"]) {
+      const cfg = { usableWindow: 100000, rates, rentCost: () => 0 };
+      const p = new PolicyController(cfg);
+      const user = node("u", "user", 100);
+      const summaries = [node("x1", "summary", 12000), node("x2", "summary", 12000), user];
+      const active = [user, ...Array.from({ length: 4 }, (_, i) => node("a" + i, "work", 5000))];
+      const offer = nodes => p.decide(nodes, 99999, { deferNotice: true });
+      const stale = offer(scenario === "summary" ? summaries : active);
+      assert.equal(stale.shouldNotify, true);
+      if (scenario === "summary") assert.equal(stale.mode, "fold");
+      else assert.equal(stale.emergencyTailRelaxed, true);
+      switch (boundary) {
+        case "delivery": {
+          const current = offer(scenario === "summary" ? active : summaries);
+          assert.equal(current.shouldNotify, true);
+          p.onNoticeDelivered(current);
+          assert.equal(p.foldAuthorized, scenario === "emergency");
+          break;
+        }
+        case "decision": p.decide(history, 30000); break;
+        case "turn": p.onUserTurn(); break;
+        case "compaction": p.onCompacted({ kind: "native" }); break;
+        case "prune": p.onLocalWorkPruned("active", 500, 1500); break;
+        case "config": p.updateConfig({ ...cfg, usableWindow: 200000 }); break;
+      }
+      const current = deliveryState(p);
+      p.onNoticeDelivered(stale);
+      assert.deepEqual(deliveryState(p), current, scenario);
+    }
+  });
+}
