@@ -123,11 +123,11 @@ export function offload(engine, exec, result, controller, settings) {
     return plan.publish();
 }
 
-export function prepareOffload(engine, exec, result, controller, settings, revisionNotice) {
+export function prepareOffload(engine, exec, result, controller, settings, revisionNotice, previousRead) {
   if (paused(controller.state)) return;
   const { name, callId, agent } = exec;
   const dispatches = name === "run_code" ? ptcDispatches(agent?.session, callId) : [];
-  const read = readIngress(exec, result, dispatches);
+  const read = previousRead ?? readIngress(exec, result, dispatches);
   if (
     controller.sealed(exec) ||
     !settings.ingressOffload ||
@@ -169,7 +169,7 @@ export function prepareOffload(engine, exec, result, controller, settings, revis
   const marker = receipt ? "\n" + receipt.marker : shellExitMarker(name, result, text);
   let body = (!result.isError && structured(text, lines)) || excerpt(lines);
   // Keep the terminal status last, even when the tail was clipped or summarized.
-  if (revisionNotice && !marker) body = revisionNotice + "\n" + body;
+  if (revisionNotice && (!marker || marker === "\n[exit code: 0]")) body = revisionNotice + "\n" + body;
   if (marker) {
     const trimmed = body.trimEnd();
     if (trimmed.endsWith(marker)) body = trimmed.slice(0, -marker.length).replace(/\r$/, "");
@@ -200,7 +200,7 @@ export function prepareOffload(engine, exec, result, controller, settings, revis
     controller.policy === policy && !controller.sealed(exec);
   return {
     archive: { target, body: text, extra },
-    details, current,
+    details, current, read,
     publish(record) {
       if (!current()) return;
       controller.pending.set(target, policy.settings.preset === "experimental" ? policy.registerOffload() : controller.steps);

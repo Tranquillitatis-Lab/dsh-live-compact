@@ -5,7 +5,7 @@ import { hybridSettings } from "./settings.js";
 import { isBridgeCallId, MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
 import { registerLiveCompactDock } from "./penro-dock.js";
-import { revisionPlan } from "./penro-revisions.js";
+import { priceNotice, revisionPlan } from "./penro-revisions.js";
 import { prefixInspector } from "./penro-subagents.js";
 import { pendingIngressMetrics, prepareOffload } from "./penro-ingress.js";
 import { captureLegacyKind } from "./penro-ingress-kind.js";
@@ -146,19 +146,19 @@ function register(tools, engines, pairing) {
       try {
         const { agent } = exec, { session } = agent;
         const controller = sessionController(engine, agent, pairing);
-        const compute = notice => prepareOffload(engine, exec, result, controller, hybridSettings(engine.liveConfig), notice);
+        const compute = (notice, read) => prepareOffload(engine, exec, result, controller, hybridSettings(engine.liveConfig), notice, read);
         let plan = compute();
         if (!plan) return decision;
         const snapshot = session.seq;
-        const revision = result.meta?.liveCompact?.table && revisionPlan(exec, result);
+        const revision = controller.policy.settings.preset !== "paper-v1" && revisionPlan(exec, result);
         if (revision) {
           let notice;
           try {
             if (revision.request) notice = await engine.tableChange(agent, revision.request, plan.archive.body);
           } catch { /* Missing, stale or unreadable bases can only yield a snapshot. */ }
           if (agent.session !== session || session.seq !== snapshot || !plan.current() || owner(agent) !== engine) return decision;
-          const hint = notice && controller.estimate(notice) <= 256 ? notice : revision.fallback;
-          plan = compute(hint);
+          const hint = priceNotice(notice, controller.estimate, revision.fallback);
+          if (hint) plan = compute(hint, plan.read);
           if (!plan) return decision;
         }
         const receipt = await engine.saveIngressAsync(exec.agent, plan.archive);

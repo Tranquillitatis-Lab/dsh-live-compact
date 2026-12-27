@@ -3080,10 +3080,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   async tableChange(agent, request, text) {
     const shadow = shadowDirectory(), cap = shadowMaxBytes();
     if (this.disposed || shadowAccessFused()) return;
-    const change = await runShadowWorker(this, {
-      operation: "table-change", shadow, cap, sessionKey: agent.session.id, request, body: text,
-    });
-    if (shadow === shadowDirectory() && cap === shadowMaxBytes() && !shadowAccessFused()) return change;
+    let timeout;
+    try {
+      const read = runShadowWorker(this, {
+        operation: "table-change", shadow, cap, sessionKey: agent.session.id, request, body: text,
+      });
+      // A comparison is optional. Never hold up an agent for the worker write timeout.
+      const deadline = new Promise(resolve => { timeout = setTimeout(resolve, 1500); });
+      const change = await Promise.race([read, deadline]);
+      if (shadow === shadowDirectory() && cap === shadowMaxBytes() && !shadowAccessFused()) return change;
+    } finally { clearTimeout(timeout); }
   }
 
   recordDecision(state, record = {}) {

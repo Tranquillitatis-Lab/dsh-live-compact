@@ -1927,17 +1927,23 @@ test("hybrid: ingress keeps the actual shell exit status at the preview boundary
   }
 });
 
-async function revisionResult(x, id, raw, table, name = "table_source") {
+async function revisionResult(x, id, raw, table, name = "table_source", opts = {}) {
   const { createAssistantMessage, createToolResultMessage } = await import("@deepseek-ai/dsh-llm");
   const pair = x.nextStep();
-  const meta = table ? { liveCompact: { table } } : {};
-  const call = { name, arguments: "{}" };
+  const meta = opts.meta ?? (table ? { liveCompact: { table } } : {});
+  const args = opts.args ?? {};
+  const call = { name, arguments: JSON.stringify(args) };
   x.append("step/start", pair);
   x.append("assistant/message", { ...pair, stream: [], message: createAssistantMessage({
     source: x.agent.options, content: [{ type: "tool-call", id, ...call }],
   }) }, { surfaceOp: "append" });
   const start = x.append("tool/call", { ...pair, callId: id, ...call });
-  const response = await ingress(x, id, raw, name, { result: { meta } });
+  for (const [i, child] of (opts.children ?? []).entries()) {
+    const dispatch = { rootCallId: id, parentCallId: id, subCallId: id + ":ptc:" + i, ...child };
+    x.append("tool/ptc-dispatch-start", dispatch);
+    x.append("tool/ptc-dispatch", { ...dispatch, isError: false, content: [block(raw)] });
+  }
+  const response = await ingress(x, id, raw, name, { exec: { arguments: args }, result: { meta, value: opts.value } });
   const content = response.content ?? [block(raw)];
   const result = x.append("tool/result", { ...pair, meta, message: createToolResultMessage({
     callId: id, content, isError: false,
@@ -2046,6 +2052,186 @@ test("table revisions: ambiguous IDs, unsupported metadata and missing bases nev
     const result = await revisionResult(x, "bad-" + i, raw, decl);
     assert.doesNotMatch(result.view, /Table delta/);
   }
+});
+
+test("table revisions: separated edits retain both current rows with or without declarations", async t => {
+  const first = revisionRows("-12.875"), second = revisionRows("240.5000");
+  second[1400] = second[1400].replace("200,", "209.50,");
+  for (const declared of [false, true]) {
+    const x = await setup(t);
+    x.begin("继续建塔");
+    x.notice({ contextWindow: 32000 });
+    await revisionResult(x, "old", encodeRows(first), declared ? tableV(1) : undefined);
+    const meta = declared ? tableV(2, { base: { callId: "old", revision: 1 } }) : undefined;
+    const { view } = await revisionResult(x, "new", encodeRows(second), meta);
+    for (const i of [731, 1400]) {
+      assert.ok(view.includes(second[i]), `missing row ${i}, declared=${declared}`);
+      assert.ok(!view.includes(first[i]));
+    }
+    assert.equal(view.includes("Table delta"), declared);
+    if (!declared) assert.match(view, /observation.*not a version/i);
+    assert.ok(x.controller().estimate(view) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+    const page = await x.context({ action: "read", target: "new", column: encodeRows(second).indexOf(second[1400]), limit: 1 });
+    assert.ok(page.lines[0].text.startsWith(second[1400]));
+  }
+});
+
+test("table revisions: ordinary calls never borrow a different source, scope, or invalid declaration", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const old = encodeRows(revisionRows("0")), next = encodeRows(revisionRows("42.5000"));
+  const send = (id, body, name, args, table) => revisionResult(x, id, body, table, name, { args });
+  await send("first", old, "mcp__cad__list", { file: "a", offset: 0 });
+  const other = await send("other", next, "mcp__cad__other", { file: "a", offset: 0 });
+  const page = await send("page", next, "mcp__cad__list", { file: "a", offset: 1 });
+  const file = await send("file", next, "mcp__cad__list", { file: "b", offset: 0 });
+  const invalid = await send("invalid", next, "mcp__cad__list", { file: "b", offset: 0 }, { version: 2 });
+  for (const { view } of [other, page, file, invalid]) assert.doesNotMatch(view, /Table delta|observation|42[.]5000/);
+  const same = await send("another", old, "plain_table", { file: "c", offset: 0 });
+  const comparable = await send("matching", next, "plain_table", { offset: 0, file: "c" });
+  assert.doesNotMatch(same.view, /observation/i);
+  assert.match(comparable.view, /42[.]5000/);
+  assert.doesNotMatch(comparable.view, /Table delta|assembly@|"file":"c"/);
+});
+
+test("table revisions: multiple insertions and deletions reconstruct in base coordinates", async () => {
+  const { tableDelta, applyDelta } = await import("../penro-revisions.js");
+  const before = revisionRows("-0");
+  const after = before.slice();
+  after.splice(1411, 2);
+  after.splice(721, 1, '{"z":1.20e-5,"z":-0}');
+  after.splice(102, 0, '[1,2,3]', '"quoted, ]"');
+  const changes = tableDelta(encodeRows(before), encodeRows(after));
+  assert.equal(changes.length, 3);
+  assert.equal(applyDelta(encodeRows(before), changes), encodeRows(after));
+  assert.ok(changes.every(edit => edit.insert.length <= 2));
+});
+
+test("table revisions: a file observation requires the same canonical path and read window", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const send = (id, path, changed, offset = 1) => {
+    const rows = revisionRows(changed ? "240.5000" : "-12.875");
+    const lines = rows.map((text, i) => ({ number: offset + i, text }));
+    const meta = { path, offset, totalLines: lines.length + offset - 1, lines };
+    const body = lines.map(line => line.number + ": " + line.text).join("\n");
+    const raw = `<path>${path}</path>\n<type>file</type>\n<content>\n${body}\n\n(End of file - total ${meta.totalLines} lines)\n</content>`;
+    return revisionResult(x, id, raw, undefined, "read", { args: { file_path: "table.jsonl", offset }, meta });
+  };
+  await send("one", "/one/table.jsonl", false);
+  const ok = await send("two", "/one/table.jsonl", true);
+  assert.match(ok.view, /240[.]5000/);
+  assert.match(ok.view, /line 732/);
+  assert.doesNotMatch(ok.view, /Table delta/);
+  assert.doesNotMatch((await send("three", "/other/table.jsonl", false)).view, /observation|-12[.]875/i);
+  assert.doesNotMatch((await send("four", "/other/table.jsonl", true, 2)).view, /observation|240[.]5000/i);
+});
+
+test("table revisions: ordinary output never revives a deleted value or invents a new copy on repetition", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const data = revisionRows("-12.875");
+  await revisionResult(x, "src", encodeRows(data));
+  data.splice(731, 1);
+  const deleted = await revisionResult(x, "deleted", encodeRows(data));
+  assert.match(deleted.view, /previous observation/i);
+  assert.match(deleted.view, /fewer|shorter/i);
+  assert.doesNotMatch(deleted.view, /-12[.]875|Table delta/);
+  const repeated = await revisionResult(x, "repeat", encodeRows(data));
+  assert.doesNotMatch(repeated.view, /observation|Table delta/);
+});
+
+test("table revisions: trim by whole changed rows and never call a subset a complete delta", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const rows = revisionRows("0");
+  await revisionResult(x, "many-base", encodeRows(rows), tableV(1));
+  for (let i = 100; i <= 1100; i += 50) rows[i] = `{"n":${i}.5000,"pos":[0,-0,9007199254740993]}`;
+  const current = await revisionResult(x, "many-now", encodeRows(rows), tableV(2, { base: { revision: 1, callId: "many-base" } }));
+  assert.match(current.view, /partial/i);
+  assert.ok(current.view.includes(rows[100]));
+  assert.doesNotMatch(current.view, /predecessor unverified|Table delta /);
+  assert.ok(x.controller().estimate(current.view) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+  const page = await x.context({ action: "read", target: "many-now", column: encodeRows(rows).indexOf(rows[1100]), limit: 1 });
+  assert.ok(page.lines[0].text.startsWith(rows[1100]));
+});
+
+test("table revisions: successful terminal and NDJSON observations retain new rows and terminal status", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const send = (id, value, exitCode = 0) => revisionResult(x, id, revisionRows(value).join("\n") + "\n",
+    undefined, "pwsh", { args: { command: "export-table" }, value: { kind: "foreground", exitCode } });
+  await send("shell-before", "-0");
+  const current = await send("shell-after", "1.2500");
+  assert.match(current.view, /previous observation/i);
+  assert.ok(current.view.includes(revisionRows("1.2500")[731]));
+  assert.ok(current.view.endsWith("[exit code: 0]"));
+  const failed = await send("shell-failed", "-1.00", 1);
+  assert.doesNotMatch(failed.view, /observation/);
+  assert.ok(failed.view.endsWith("[exit code: 1]"));
+});
+
+test("table revisions: PTC compares one matching source only; mixed dispatches and changed inputs fail closed", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const call = (id, count, path, value) => revisionResult(x, id, encodeRows(revisionRows(value)), undefined,
+    "run_code", { args: { code: "inspect(await tools.table(...))" }, children: Array.from({ length: count }, () => ({ name: "table", arguments: { path } })) });
+  await call("one-ptc", 1, "a", "0");
+  assert.match((await call("two-ptc", 1, "a", "1.7500")).view, /1[.]7500/);
+  assert.doesNotMatch((await call("changed-ptc", 1, "b", "2.5000")).view, /observation/);
+  assert.doesNotMatch((await call("mixed-ptc", 2, "b", "4.5000")).view, /observation/);
+  assert.doesNotMatch((await call("after-ptc", 1, "b", "6.5000")).view, /observation/);
+});
+
+test("table revisions: invalid provenance, hidden prior, ambiguous numbers and cross-session data cannot compare", async t => {
+  const { revisionPlan } = await import("../penro-revisions.js");
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const name = "inspection", query = { path: "stable" };
+  const original = encodeRows(revisionRows("-1.125"));
+  await revisionResult(x, "obs", original, undefined, name, { args: query });
+  const callId = "reading", args = JSON.stringify(query);
+  const call = x.append("tool/call", { turn: 1, step: 2, name, callId, arguments: args });
+  const exec = { name, callId, arguments: query, agent: x.agent, signal: x.signal };
+  const result = { content: [block(encodeRows(revisionRows("2.375")))], isError: false };
+  assert.ok(revisionPlan(exec, result)?.request.observation);
+  for (const patch of [{ host: { id: "remote" } }, { parent: {} }, { rootCallId: "other" }, { signal: AbortSignal.abort() }])
+    assert.equal(revisionPlan({ ...exec, ...patch }, result), undefined);
+  const at = x.session.eventAt.bind(x.session);
+  const hide = t.mock.method(x.session, "eventAt", seq => {
+    const event = at(seq);
+    if (event.type === "tool/result") return { ...event, sourceEventSeqs: [call.seq] };
+    return event;
+  });
+  assert.equal(revisionPlan(exec, result), undefined);
+  hide.mock.restore();
+  const boundary = t.mock.method(x.session, "eventAt", seq => {
+    const e = at(seq);
+    return e.type === "tool/call" ? { ...e, data: { ...e.data, arguments: seq === call.seq
+      ? '{"key":9007199254740992}' : '{"key":9007199254740993}' } } : e;
+  });
+  assert.equal(revisionPlan(exec, result), undefined);
+  boundary.mock.restore();
+  for (const session of [{ inheritedEventCount: 1 }, { header: { origin: "subagent" } }])
+    assert.equal(revisionPlan({ ...exec, agent: { session } }, result), undefined);
+});
+
+test("table revisions: a failed or changed source must not roll back to an older suitable result", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const raw = value => encodeRows(revisionRows(value));
+  await revisionResult(x, "old", raw("0"), undefined, "bash", { value: { kind: "foreground", exitCode: 0 } });
+  await revisionResult(x, "failed", raw("10"), undefined, "bash", { value: { kind: "foreground", exitCode: 1 } });
+  const ok = await revisionResult(x, "after", raw("20.00"), undefined, "bash", { value: { kind: "foreground", exitCode: 0 } });
+  assert.doesNotMatch(ok.view, /previous observation|20[.]00/);
 });
 
 test("table revisions: literal insert, replace and delete round-trip without changing numeric spelling", async () => {
