@@ -15,6 +15,34 @@ import { windowsAclCall } from "./helpers/windows-acl.mjs";
 const provider = "commandcode";
 const model = "native-test-model";
 
+// Parallel tests can create siblings in tmpdir. Control only that directory’s
+// clock; never replace identities, links, the Shadow root or its children.
+function recoveryClock(t, root, id, changes = 0) {
+  const shared = fs.statSync(dirname(root), { bigint: true });
+  const { openSync, statSync, lstatSync } = fs;
+  const watch = { opens: 0, changes };
+  const clock = original => (path, options) => {
+    const entry = original(path, options);
+    if (entry?.dev === shared.dev && entry.ino === shared.ino)
+      entry.ctimeNs = shared.ctimeNs + BigInt(Math.min(watch.opens, watch.changes));
+    return entry;
+  };
+  const stat = t.mock.method(fs, "statSync", clock(statSync));
+  const lstat = t.mock.method(fs, "lstatSync", clock(lstatSync));
+  const open = t.mock.method(fs, "openSync", (path, ...args) => {
+    if (String(path).endsWith(rawName(id))) watch.opens++;
+    return openSync(path, ...args);
+  });
+  syncBuiltinESMExports();
+  watch.restore = () => {
+    open.mock.restore();
+    stat.mock.restore();
+    lstat.mock.restore();
+    syncBuiltinESMExports();
+  };
+  return watch;
+}
+
 // NTFS disallows moving the parent of an open file. Inject the same swap
 // after both handles close, before readRawToolResult checks the directory.
 function swapDuringRead(t, swap) {
@@ -4702,6 +4730,7 @@ test("Round 18 invariants: linkless partial-write keeps peer-pinned prefix, Wind
   const rootB6 = `${h6.root}-r18-b`;
   mkdirSync(join(rootB6, f6.session.id), { recursive: true, mode: 0o700 });
   const savedShadow6 = process.env.SPINE_SHADOW_DIR;
+  const watch = recoveryClock(t, h6.root, "short-0", 2);
   try {
     process.env.SPINE_SHADOW_DIR = rootB6;
     eng6.recoverVisibleRaw(f6.session);
@@ -4715,6 +4744,15 @@ test("Round 18 invariants: linkless partial-write keeps peer-pinned prefix, Wind
 
     // 6b: warm ok record for short-0 must be invalidated BEFORE failing ensureShadowDir on root B.
     const shortKey6 = eng6.rawKey(f6.session, "short-0");
+    if (process.platform !== "linux") {
+      assert.equal(watch.opens, 2);
+      const interrupted = eng6.rawSeen.get(shortKey6);
+      assert.equal(interrupted?.ok, false);
+      assert.equal(interrupted?.retryable, true);
+      eng6.recoverVisibleRaw(f6.session);
+      assert.equal(watch.opens, 3, "retry the read once after ancestor churn stops");
+      assert.equal(eng6.rawSeen.get(mapKey6)?.reason, "duplicate-tool-call-id");
+    }
     assert.equal(eng6.rawSeen.get(shortKey6)?.ok, true);
     process.env.SPINE_SHADOW_DIR = rootB6;
     const failingAccess = { runner() { throw new Error("ACL denied on B"); } };
@@ -4732,6 +4770,7 @@ test("Round 18 invariants: linkless partial-write keeps peer-pinned prefix, Wind
     assert.equal(eng6.rawSeen.get(shortKey6)?.ok, false, "recoverVisibleRawBatch must invalidate warm A record before ensureShadowDir fails on B");
     assert.equal(eng6.rawSeen.get(shortKey6)?.reason, "hash-mismatch");
   } finally {
+    watch.restore();
     if (savedShadow6 === undefined) delete process.env.SPINE_SHADOW_DIR;
     else process.env.SPINE_SHADOW_DIR = savedShadow6;
     fs.rmSync(rootB6, { recursive: true, force: true });
@@ -6601,42 +6640,21 @@ test("Round 25 invariants: digest-certified .wx blocks extending complete/empty 
   // Add non-replace PRUNE_MARKER so inspectVisibleSurface needs the original text:
   const longData7 = f7.session.eventAt(f7.longRound[1]).data;
   f7.add("tool/result", { ...longData7, message: { ...longData7.message, content: [{ type: "text", text: PRUNE_MARKER }] } }, 100);
-  // Other tests can create siblings in tmpdir mid-read. Control only that
-  // directory clock, not identities, links, the Shadow root or its children.
-  const shared = fs.statSync(dirname(h7.root), { bigint: true });
-  const { openSync, statSync, lstatSync } = fs;
-  let opens = 0, churn = false;
-  const clock = original => (path, options) => {
-    const entry = original(path, options);
-    if (entry?.dev === shared.dev && entry.ino === shared.ino) {
-      entry.ctimeNs = shared.ctimeNs + (churn && opens > 0 ? 1n : 0n);
-    }
-    return entry;
-  };
-  const statHook = t.mock.method(fs, "statSync", clock(statSync));
-  const lstatHook = t.mock.method(fs, "lstatSync", clock(lstatSync));
-  const openHook = t.mock.method(fs, "openSync", (path, ...args) => {
-    if (String(path).endsWith(rawName("long"))) opens++;
-    return openSync(path, ...args);
-  });
-  syncBuiltinESMExports();
+  const watch = recoveryClock(t, h7.root, "long");
   try {
     eng7.recoverVisibleRaw(f7.session);
-    assert.equal(opens, 1, "stable recovery must not reopen raw via verifiedRaw");
+    assert.equal(watch.opens, 1, "stable recovery must not reopen raw via verifiedRaw");
     assert.equal(eng7.rawSeen.get(eng7.rawKey(f7.session, "long"))?.ok, true);
     if (process.platform !== "linux") {
       const { engine } = h7.engine({}, "local");
-      churn = true;
-      opens = 0;
+      watch.changes = 1;
+      watch.opens = 0;
       engine.recoverVisibleRaw(f7.session);
-      assert.equal(opens, 2, "one higher ancestor change discards exactly one read");
+      assert.equal(watch.opens, 2, "one higher ancestor change discards exactly one read");
       assert.equal(engine.rawSeen.get(engine.rawKey(f7.session, "long"))?.ok, true);
     }
   } finally {
-    openHook.mock.restore();
-    statHook.mock.restore();
-    lstatHook.mock.restore();
-    syncBuiltinESMExports();
+    watch.restore();
   }
   // Symlink passed directly to verifiedRaw must be rejected via O_NOFOLLOW without following!
   const symTarget7 = join(h7.root, "outside-verified.txt");
