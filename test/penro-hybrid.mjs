@@ -772,6 +772,67 @@ test("numeric evidence: keep every row of an irregular table in budget and mark 
   assert.equal((await x.context({ action: "read", target: "ingress:small-window", column: table.indexOf("-12.875") })).lines[0].text.slice(0, 7), "-12.875");
 });
 
+test("numeric evidence: a one-row edit from 31 to 33 ranges fits the actual preview budget", async t => {
+  const x = await setup(t);
+  x.begin("Continue");
+  x.notice({ contextWindow: 32000 });
+  const make = value => Array.from({ length: 1200 }, (_, i) =>
+    `{"n":${i},"e":${i === 731 ? value : i > 0 && i < 160 && i % 10 === 0 ? i : -12.875}}`);
+  for (const [id, value] of [["before", "-12.875"], ["after", "240.5"]]) {
+    const rows = make(value);
+    const view = rowText(await ingress(x, id, "[" + rows.join(",") + "]"));
+    assert.doesNotMatch(view, /incomplete/);
+    assert.ok(x.controller().estimate(view) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+    const restored = [];
+    for (const line of view.split("\n")) {
+      const m = /^\[(\d+)(?:\.\.(\d+))?\] (.*)$/.exec(line);
+      if (!m) continue;
+      assert.equal(+m[1], restored.length);
+      for (let i = +m[1]; i <= +(m[2] ?? m[1]); i++) restored.push(m[3].replaceAll("{{i}}", String(i)));
+    }
+    assert.deepEqual(restored, rows);
+    if (id === "after") assert.ok(view.includes('[731] {"n":731,"e":240.5}'));
+    x.round(id, view);
+  }
+});
+
+test("numeric evidence: a partial newer result keeps its warning and pointer ahead of older data", async t => {
+  const { retainedTables } = await import("../penro-tables.js");
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const older = x.round("older", rowText(await ingress(x, "older", repeated)));
+  const raw = JSON.stringify(Array.from({ length: 1400 }, (_, i) => ({ r: i, k: i === 731 ? 240.5 : i / 7 })));
+  const view = rowText(await ingress(x, "newer", raw));
+  const newer = x.round("newer", view);
+  assert.match(view, /incomplete.*earlier/i);
+  assert.ok(view.includes("[shadow:ingress:newer]"));
+  const measurement = x.meter.measure(x.session);
+  const window = measurement.nodes.find(n => n.seq === newer.seq).tokens * 8;
+  const keep = retainedTables(x.session, measurement, window);
+  assert.ok(keep.has(newer.seq));
+  assert.ok(!keep.has(older.seq));
+  const page = await x.context({ action: "read", target: "newer", column: raw.indexOf("240.5"), limit: 1 });
+  assert.ok(page.lines[0].text.startsWith("240.5"));
+  const quote = x.round("other", view);
+  assert.ok(!retainedTables(x.session, x.meter.measure(x.session), window).has(quote.seq), "quoted warning is not a new source");
+});
+
+test("numeric evidence: charge the entire preview before deciding whether a table fits", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const rows = count => "[" + Array.from({ length: 1200 }, (_, i) =>
+    `{"n":${i},"e":${i && i <= count * 10 && i % 10 === 0 ? i : -12.875}}`).join(",") + "]";
+  const medium = rowText(await ingress(x, "medium", rows(31)));
+  assert.match(medium, /Complete JSON rows/);
+  assert.ok(x.controller().estimate(medium) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+  const over = rowText(await ingress(x, "over", rows(60)));
+  assert.doesNotMatch(over, /Complete JSON rows/);
+  assert.match(over, /incomplete numeric data/);
+  assert.ok(over.includes("[shadow:ingress:over]"));
+});
+
 test("numeric evidence: expand the complete representation back to every original source row", async t => {
   const x = await setup(t);
   x.begin("继续建塔");

@@ -1,6 +1,7 @@
 // Numeric data is selected by the original tool result, never the next user
 // message. A range describes every source row, not a sample.
 const coverage = "Complete JSON rows (zero-based inclusive ranges):";
+export const incomplete = "[incomplete numeric data: read this original; earlier results cannot supply missing rows]";
 const classified = new WeakMap();
 
 export function tableBudget(window) {
@@ -61,6 +62,10 @@ function template(a, b, index) {
   return left.join("");
 }
 
+// Bound work and transient allocations independently of the token budget.
+// Ranges can be cheap even if there are many of them.
+const maxCandidateChars = 32768;
+
 export function numericTable(raw) {
   const runs = [];
   let index = 0, length = 0, overflow = false, first, last;
@@ -68,12 +73,14 @@ export function numericTable(raw) {
     if (overflow) return;
     if (!index) first = text;
     last = text;
-    if (text.length > 1200 || text.includes(variable) || text.includes("\n")) { overflow = true; return; }
+    if (text.length > maxCandidateChars || text.includes(variable) || text.includes("\n")) { overflow = true; return; }
     const prev = runs.at(-1);
     if (prev && prev.text.replaceAll(variable, String(index)) === text) prev.last = index;
     else {
       const pattern = prev && prev.first === index - 1 ? template(prev.text, text, index) : undefined;
       if (pattern) {
+        if (pattern.replaceAll(variable, String(index - 1)) !== prev.text ||
+            pattern.replaceAll(variable, String(index)) !== text) { overflow = true; return; }
         length += pattern.length - prev.text.length;
         prev.text = pattern;
         prev.last = index;
@@ -81,12 +88,21 @@ export function numericTable(raw) {
         length += text.length;
         runs.push({ first: index, last: index, text });
       }
-      if (runs.length > 32 || length > 1200) overflow = true;
+      if (length + 4 * runs.length > maxCandidateChars) overflow = true;
     }
     index++;
   }
   if (!scan(raw, collect)) return;
   if (overflow || !runs.length || runs.length === index) return { complete: false };
+  // Verify the final representation against source slices, including both
+  // members of a newly inferred pair. Do not depend on JSON numeric equality.
+  let i = 0, r = 0, exact = true;
+  scan(raw, source => {
+    const run = runs[r];
+    if (!run || i < run.first || i > run.last || run.text.replaceAll(variable, String(i)) !== source) exact = false;
+    if (i++ === run?.last) r++;
+  });
+  if (!exact || i !== index || r !== runs.length) return { complete: false };
   const rows = runs.map(({ first, last, text }) =>
     `[${first === last ? first : first + ".." + last}] ${text}`);
   const header = coverage + " Expand {{i}} as the decimal row index in each range.";
@@ -96,10 +112,16 @@ export function numericTable(raw) {
 function isTable(event) {
   if (event?.type !== "tool/result" || event.data?.message?.isError) return false;
   if (classified.has(event)) return classified.get(event);
-  const content = event.data?.message?.content;
-  const yes = Array.isArray(content) && content.some(b => b.type === "text" && typeof b.text === "string" &&
+  const { content, toolCallId } = event.data.message;
+  const tail = content?.[0]?.text?.slice(-4096);
+  const footer = toolCallId && tail?.lastIndexOf(`\n[shadow:ingress:${toolCallId}]\n[Live Compact ingress preview: `);
+  // The pointer and gap are the only visible evidence of an unrepresentable
+  // newer result. Keep them in the same newest-first budget as intact rows.
+  const partial = footer > 0 && (tail.slice(0, footer).endsWith(incomplete) ||
+    tail.slice(0, footer).endsWith("[incomplete large result: read the original before using omitted rows]"));
+  const yes = partial || (Array.isArray(content) && content.some(b => b.type === "text" && typeof b.text === "string" &&
     (b.text.startsWith(coverage) || (b.text.includes("\n[Live Compact ingress preview: ") &&
-      b.text.includes("\n" + coverage)) || scan(b.text)));
+      b.text.includes("\n" + coverage)) || scan(b.text))));
   classified.set(event, yes);
   return yes;
 }
