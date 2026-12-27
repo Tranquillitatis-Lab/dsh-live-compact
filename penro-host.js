@@ -84,9 +84,27 @@ export function owns(engine, agent) {
   return ownsProvider(engine, agent, activeCompaction(agent));
 }
 
+// Session IDs survive reopen. Check the objects without touching stateFor(),
+// which is also the host's authoritative rebind operation.
+export function attachedTo(state, session) {
+  return (!state?.statsPrefix || state.statsPrefix.session.deref() === session) &&
+    (!state?.penro?.session || state.penro.session.deref() === session);
+}
+
+export function currentAgent(engine, agent, pairing) {
+  const session = agent?.session;
+  if (!session?.id) return false;
+  const state = engine.sessionState?.get(session.id);
+  if (!attachedTo(state, session)) return false;
+  const live = pairing.liveAgent(state);
+  if (live && original(live) !== original(agent)) return false;
+  const registered = engine.hostService?.("agents")?.get?.(session.id);
+  return !registered || original(registered) === original(agent);
+}
+
 function register(tools, engines, pairing) {
   function owner(agent) {
-    for (const engine of engines) if (owns(engine, agent)) return engine;
+    for (const engine of engines) if (currentAgent(engine, agent, pairing) && owns(engine, agent)) return engine;
   }
   const unregister = tools.register({
     name: "live_compact_context",
@@ -213,10 +231,10 @@ function wrap(llm, engines, pairing, markers) {
       for (const engine of engines) {
         const state = engine.sessionState.get(options.sessionId);
         const agent = pairing.liveAgent(state);
-        if (!agent || !owns(engine, agent)) continue;
+        if (!currentAgent(engine, agent, pairing) || !owns(engine, agent)) continue;
+        let controller;
         try {
-          const controller = sessionController(engine, agent, pairing);
-          controller.l3SinceAttach.requests++;
+          controller = sessionController(engine, agent, pairing);
           if (paused(state) || engine.appendOnlyGuard(agent, options) || !hybridSettings(engine.liveConfig).stageFold) {
             controller.invalidateGrant();
             controller.configure(agent, options);
@@ -234,6 +252,9 @@ function wrap(llm, engines, pairing, markers) {
           }
         } catch (error) {
           engine.ctx.logger?.warn?.("Live Compact notice unavailable: " + error.message);
+        } finally {
+          // configure() may have rebound the controller and reset its counters.
+          if (controller) controller.l3SinceAttach.requests++;
         }
         break;
       }
@@ -339,6 +360,7 @@ function controlsFor(engines, pairing) {
       if (!agent) continue;
       resident = true;
       if (agent.session?.id !== sessionId) continue;
+      if (invokingAgent && !currentAgent(engine, agent, pairing)) continue;
       if (!owns(engine, agent)) {
         const active = activeCompaction(agent);
         // Missing or unstable lookups cannot establish a competing owner.
