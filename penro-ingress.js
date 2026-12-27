@@ -123,7 +123,7 @@ export function offload(engine, exec, result, controller, settings) {
     return plan.publish();
 }
 
-export function prepareOffload(engine, exec, result, controller, settings) {
+export function prepareOffload(engine, exec, result, controller, settings, revisionNotice) {
   if (paused(controller.state)) return;
   const { name, callId, agent } = exec;
   const dispatches = name === "run_code" ? ptcDispatches(agent?.session, callId) : [];
@@ -169,6 +169,7 @@ export function prepareOffload(engine, exec, result, controller, settings) {
   const marker = receipt ? "\n" + receipt.marker : shellExitMarker(name, result, text);
   let body = (!result.isError && structured(text, lines)) || excerpt(lines);
   // Keep the terminal status last, even when the tail was clipped or summarized.
+  if (revisionNotice && !marker) body = revisionNotice + "\n" + body;
   if (marker) {
     const trimmed = body.trimEnd();
     if (trimmed.endsWith(marker)) body = trimmed.slice(0, -marker.length).replace(/\r$/, "");

@@ -53,6 +53,17 @@ async function handle(id, payload) {
   if (!managed) registerSelfWorkerOwner();
   try {
     const normalized = normalizeShadowBody(payload);
+    if (managed && normalized.operation === "table-change") {
+      const { shadow, cap, sessionKey, body, request } = normalized;
+      if (shadow !== shadowDirectory() || cap !== shadowMaxBytes() || shadowAccessFused()) {
+        parentPort.postMessage({ id, ok: true });
+      } else {
+        const { revisionText } = await import("./penro-revisions.js");
+        const result = revisionText(sessionKey, request, typeof body === "string" ? body : body.toString("utf8"));
+        parentPort.postMessage({ id, ok: true, result });
+      }
+      return;
+    }
     const result = normalized.operation === "ingress" || normalized.operation === "ingress-metrics"
       ? await ingressTask(normalized) : saveShadowTransaction(normalized);
     if (managed && result?.reason === "retry-main-thread-reclaim") {

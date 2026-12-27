@@ -1946,6 +1946,139 @@ test("hybrid: a promoted shell still has a terminal receipt after ingress withou
   assert.equal(toolEvidenceLine({ name: "pwsh", text, toolCallId: "promote" }), "");
 });
 
+async function revisionResult(x, id, raw, table, name = "table_source") {
+  const { createAssistantMessage, createToolResultMessage } = await import("@deepseek-ai/dsh-llm");
+  const pair = x.nextStep();
+  const meta = table ? { liveCompact: { table } } : {};
+  const call = { name, arguments: "{}" };
+  x.append("step/start", pair);
+  x.append("assistant/message", { ...pair, stream: [], message: createAssistantMessage({
+    source: x.agent.options, content: [{ type: "tool-call", id, ...call }],
+  }) }, { surfaceOp: "append" });
+  const start = x.append("tool/call", { ...pair, callId: id, ...call });
+  const response = await ingress(x, id, raw, name, { result: { meta } });
+  const content = response.content ?? [block(raw)];
+  const result = x.append("tool/result", { ...pair, meta, message: createToolResultMessage({
+    callId: id, content, isError: false,
+  }) }, { surfaceOp: "append", sourceEventSeqs: [start.seq] });
+  x.append("step/end", pair);
+  return { seq: result.seq, view: content.map(b => b.text).join("\n") };
+}
+
+const revisionRows = value => Array.from({ length: 1600 }, (_, i) =>
+  `{"k":"row-${i}","n":${i === 731 ? value : i / 7},"id":9007199254740993}`);
+const tableV = (revision, extra) => ({ version: 1, id: "assembly", revision, ...extra });
+const encodeRows = rows => "[" + rows.join(",") + "]";
+
+test("table revisions: only a proven predecessor can supply an exact edit, full originals remain independent", async t => {
+  const x = await setup(t);
+  x.begin("Continue");
+  x.notice({ contextWindow: 32000 });
+  const first = revisionRows("-12.875"), second = revisionRows("240.500");
+  const old = await revisionResult(x, "old", encodeRows(first), tableV(1));
+  const next = await revisionResult(x, "next", encodeRows(second), tableV(2, { base: { callId: "old", revision: 1 } }));
+  assert.ok(next.view.includes("assembly@2"));
+  assert.ok(next.view.includes("assembly@1"));
+  assert.ok(next.view.includes(second[731]));
+  assert.ok(!next.view.includes("-12.875"));
+  assert.ok(x.controller().estimate(next.view) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+  for (const [id, rows] of [["old", first], ["next", second]]) {
+    const column = encodeRows(rows).indexOf(rows[731]);
+    const read = await x.context({ action: "read", target: id, column, limit: 1 });
+    assert.ok(read.lines[0].text.startsWith(rows[731]));
+  }
+  const wrong = await revisionResult(x, "stale", encodeRows(first), tableV(3, { base: { callId: "old", revision: 1 } }));
+  assert.doesNotMatch(wrong.view, /Table delta/);
+  assert.match(wrong.view, /unverified/i);
+  assert.ok(old.seq < next.seq);
+});
+
+test("table revisions: stale dependencies invalidate the comparison and another producer is not a base", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const data = encodeRows(revisionRows("0"));
+  const dep = { id: "foundation", revision: 1, callId: "floor1" };
+  await revisionResult(x, "floor1", "[0]", { version: 1, id: "foundation", revision: 1 });
+  await revisionResult(x, "a", data, tableV(1, { dependsOn: [dep] }));
+  await revisionResult(x, "floor2", "[1]", { version: 1, id: "foundation", revision: 2 });
+  const stale = await revisionResult(x, "b", data, tableV(2, { base: { callId: "a", revision: 1 }, dependsOn: [dep] }));
+  assert.match(stale.view, /dependency.*unverified/i);
+  assert.doesNotMatch(stale.view, /Table delta/);
+  const other = await revisionResult(x, "c", data, tableV(3, { base: { callId: "b", revision: 2 } }), "other_source");
+  assert.doesNotMatch(other.view, /Table delta/);
+});
+
+test("table revisions: follow a bounded dependency chain and reject a superseded grandparent", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const parent = { version: 1, id: "ground", revision: 1 };
+  await revisionResult(x, "g1", "[0]", parent);
+  const ref = { id: "joint", revision: 1, callId: "j1" };
+  await revisionResult(x, "j1", "[1]", { version: 1, id: ref.id, revision: 1,
+    dependsOn: [{ id: parent.id, revision: 1, callId: "g1" }] });
+  const a = encodeRows(revisionRows("-0")), b = encodeRows(revisionRows("-1.25"));
+  await revisionResult(x, "v1", a, tableV(1, { dependsOn: [ref] }));
+  const current = await revisionResult(x, "v2", b, tableV(2, { base: { revision: 1, callId: "v1" }, dependsOn: [ref] }));
+  assert.match(current.view, /Table delta/);
+  await revisionResult(x, "g2", "[1]", { ...parent, revision: 2 });
+  const changed = await revisionResult(x, "v3", a, tableV(3, { base: { revision: 2, callId: "v2" }, dependsOn: [ref] }));
+  assert.match(changed.view, /dependency.*unverified/i);
+  assert.doesNotMatch(changed.view, /Table delta/);
+});
+
+test("table revisions: missing archive or a racing edit cannot publish a stale delta", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const full = encodeRows(revisionRows("240.500"));
+  await revisionResult(x, "base", encodeRows(revisionRows("-0")), tableV(1));
+  const dir = sessionDir(shadowDirectory(), x.session.id);
+  const raw = fs.readdirSync(dir).find(n => n.startsWith("ingress-") && n.endsWith(".raw"));
+  fs.appendFileSync(join(dir, raw), "!");
+  const second = await revisionResult(x, "second", full, tableV(2, { base: { revision: 1, callId: "base" } }));
+  assert.match(second.view, /unverified/i);
+  assert.doesNotMatch(second.view, /Table delta/);
+  assert.ok((await x.context({ action: "read", target: "second", column: full.indexOf("240.500"), limit: 1 })).lines[0].text.startsWith("240.500"));
+  const change = x.engine.tableChange.bind(x.engine);
+  t.mock.method(x.engine, "tableChange", async (...args) => {
+    const notice = await change(...args);
+    x.append("request/header", { header: { config: x.agent.options }, reason: "series" });
+    return notice;
+  });
+  const third = await revisionResult(x, "third", full, tableV(3, { base: { revision: 2, callId: "second" } }));
+  assert.equal(third.view, full);
+});
+
+test("table revisions: ambiguous IDs, unsupported metadata and missing bases never imply an update", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const raw = encodeRows(revisionRows("-0"));
+  await revisionResult(x, "one", raw, tableV(1));
+  const plain = await revisionResult(x, "same-shape", raw, undefined);
+  assert.doesNotMatch(plain.view, /Table delta|predecessor unverified/);
+  const base = { callId: "one", revision: 1 };
+  for (const [i, decl] of [tableV(2, { base, version: 9 }), tableV(2, { base: { ...base, callId: "missing" } }),
+    tableV(3, { base, dependsOn: [{ ...base, id: "assembly" }] })].entries()) {
+    const result = await revisionResult(x, "bad-" + i, raw, decl);
+    assert.doesNotMatch(result.view, /Table delta/);
+  }
+});
+
+test("table revisions: literal insert, replace and delete round-trip without changing numeric spelling", async () => {
+  const { tableDelta, applyDelta } = await import("../penro-revisions.js");
+  const before = '[{"id":9007199254740993,"key":"a,]"}, {"v":-0,"u":"mm"}, [1,2]]';
+  for (const after of [before, before.replace("-0", "1.500e-3"), before.replace("[1,2]", "[1,2],3"),
+    before.replace(' {"v":-0,"u":"mm"},', ""), "[]", "[1,2,3]", '[1, {"k":1,"k":2}, 3]']) {
+    const delta = tableDelta(before, after);
+    assert.equal(applyDelta(before, delta), after);
+  }
+  assert.equal(tableDelta("not JSON", before), undefined);
+  assert.equal(tableDelta(before, "[1,]"), undefined);
+});
+
 test("hybrid: dynamic tool ingress, exact read/error boundaries and request pricing", async (t) => {
   const x = await setup(t);
   x.begin();

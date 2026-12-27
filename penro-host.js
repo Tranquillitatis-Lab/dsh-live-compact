@@ -5,6 +5,7 @@ import { hybridSettings } from "./settings.js";
 import { isBridgeCallId, MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
 import { registerLiveCompactDock } from "./penro-dock.js";
+import { revisionPlan } from "./penro-revisions.js";
 import { prefixInspector } from "./penro-subagents.js";
 import { pendingIngressMetrics, prepareOffload } from "./penro-ingress.js";
 import { captureLegacyKind } from "./penro-ingress-kind.js";
@@ -143,16 +144,26 @@ function register(tools, engines, pairing) {
       }
       if (decision?.kind !== "accept" || "value" in decision || "content" in decision) return decision;
       try {
-        const plan = prepareOffload(
-          engine,
-          exec,
-          result,
-          sessionController(engine, exec.agent, pairing),
-          hybridSettings(engine.liveConfig),
-        );
+        const { agent } = exec, { session } = agent;
+        const controller = sessionController(engine, agent, pairing);
+        const compute = notice => prepareOffload(engine, exec, result, controller, hybridSettings(engine.liveConfig), notice);
+        let plan = compute();
         if (!plan) return decision;
+        const snapshot = session.seq;
+        const revision = result.meta?.liveCompact?.table && revisionPlan(exec, result);
+        if (revision) {
+          let notice;
+          try {
+            if (revision.request) notice = await engine.tableChange(agent, revision.request, plan.archive.body);
+          } catch { /* Missing, stale or unreadable bases can only yield a snapshot. */ }
+          if (agent.session !== session || session.seq !== snapshot || !plan.current() || owner(agent) !== engine) return decision;
+          const hint = notice && controller.estimate(notice) <= 256 ? notice : revision.fallback;
+          plan = compute(hint);
+          if (!plan) return decision;
+        }
         const receipt = await engine.saveIngressAsync(exec.agent, plan.archive);
         const current = () => owner(exec.agent) === engine && hybridSettings(engine.liveConfig).ingressOffload &&
+          (!revision || (agent.session === session && session.seq === snapshot)) &&
           plan.current() && receipt.current();
         if (!receipt || !current()) return decision;
         // Staging may yield. No pending trial, charge or worker write until

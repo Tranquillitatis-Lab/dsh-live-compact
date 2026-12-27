@@ -3077,6 +3077,15 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
   }
 
+  async tableChange(agent, request, text) {
+    const shadow = shadowDirectory(), cap = shadowMaxBytes();
+    if (this.disposed || shadowAccessFused()) return;
+    const change = await runShadowWorker(this, {
+      operation: "table-change", shadow, cap, sessionKey: agent.session.id, request, body: text,
+    });
+    if (shadow === shadowDirectory() && cap === shadowMaxBytes() && !shadowAccessFused()) return change;
+  }
+
   recordDecision(state, record = {}) {
     const key = state?.key || DEFAULT_KEY;
     const session = liveAgentOf(state)?.session;
