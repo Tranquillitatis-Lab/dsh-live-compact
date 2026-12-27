@@ -822,9 +822,11 @@ window.__ModuleLoader__.load({
     // END GENERATED DOCK
     const NS = "compaction-spine";
     const ROUTES = "statelessResponsesRoutes";
+    const NATIVE_ROUTES = "responsesCompactionRoutes";
+    const ROUTE_FIELDS = [ROUTES, NATIVE_ROUTES];
     // Both plugin surfaces share these fields and one edit session.
     const GROUPS = [
-      { id: "basic", keys: ["engineMode", "takeoverPresets", "showStatusPill", "localCut", "appendOnlyReasoningGuard", ROUTES, "firstStepPrefix"] },
+      { id: "basic", keys: ["engineMode", "takeoverPresets", "showStatusPill", "localCut", "appendOnlyReasoningGuard", ROUTES, "firstStepPrefix", NATIVE_ROUTES] },
       { id: "archive", keys: ["ingressOffload", "ingressMinTokens", "stageFold", "penroPreset", "activeWorkHysteresis", "foldConservatism"] },
       { id: "limits", keys: ["minTokens", "keepRounds", "chunkMin", "chunkMax", "pointerTokens", "keepRoundTokens", "bigGate", "cooldownMs", "turnEndMinGain"] },
       { id: "summary", keys: ["thresholdRatio", "headroomTokens", "retainTokens", "compactionRetries", "maxOverflowRetries", "forceCurrentModel"] },
@@ -860,34 +862,42 @@ window.__ModuleLoader__.load({
 
     // Keep raw strings in the shared draft, including incomplete rows. Only
     // complete, exact provider/model pairs may cross the host write boundary.
-    function readRoutes(text) {
+    function readRoutes(text, native) {
       try {
         const rows = JSON.parse(text);
         if (Array.isArray(rows) && rows.every(row => typeof row?.provider === "string" &&
-            typeof row.model === "string" && Object.keys(row).length === 2)) return rows;
+            typeof row.model === "string" && (native
+              ? Object.keys(row).length === 3 && ["number", "string"].includes(typeof row.compactThreshold)
+              : Object.keys(row).length === 2))) return rows;
       } catch {}
     }
 
-    function checkRoutes(rows) {
+    function checkRoutes(rows, native) {
       const seen = new Set();
-      return rows.map(({ provider, model }) => {
+      return rows.map(({ provider, model, compactThreshold }) => {
         const value = { provider: provider.trim(), model: model.trim() };
         const key = JSON.stringify(value);
         const issue = id => !id ? "routeRequired" : /[?*]/.test(id) ? "routeExact" : undefined;
         const errors = { provider: issue(value.provider), model: issue(value.model) };
         if (!errors.provider && !errors.model && seen.has(key)) errors.provider = errors.model = "routeDuplicate";
         seen.add(key);
-        return { value, errors, error: errors.provider || errors.model };
+        if (native) {
+          const text = String(compactThreshold).trim();
+          const n = Number(text);
+          if (!/^[0-9]+$/.test(text) || !Number.isSafeInteger(n) || n < 1024) errors.compactThreshold = "thresholdInvalid";
+          else value.compactThreshold = n;
+        }
+        return { value, errors, error: errors.provider || errors.model || errors.compactThreshold };
       });
     }
 
     function parseSelection(name, text) {
       const value = text.trim();
       if (!value) return { kind: "clear" };
-      if (name === ROUTES) {
-        const rows = readRoutes(value);
+      if (ROUTE_FIELDS.includes(name)) {
+        const rows = readRoutes(value, name === NATIVE_ROUTES);
         if (!rows) return;
-        const checked = checkRoutes(rows);
+        const checked = checkRoutes(rows, name === NATIVE_ROUTES);
         if (!checked.some(row => row.error)) return { kind: "set", value: checked.map(row => row.value) };
       } else if (name === "takeoverPresets") {
         if (value === "true" || value === "false") return { kind: "set", value: value === "true" };
@@ -909,7 +919,7 @@ window.__ModuleLoader__.load({
         // Keep inheritance distinct from an explicit choice equal to the resolved default.
         format(value) {
           if (!Object.hasOwn(scope.getSnapshot().user ?? {}, name)) return "";
-          if ((name === ROUTES || name === "takeoverPresets") && Array.isArray(value)) return JSON.stringify(value);
+          if ((ROUTE_FIELDS.includes(name) || name === "takeoverPresets") && Array.isArray(value)) return JSON.stringify(value);
           return ["boolean", "string", "number"].includes(typeof value) ? String(value) : "";
         },
         parse: (text) => parseSelection(name, text),
@@ -938,6 +948,10 @@ window.__ModuleLoader__.load({
       statelessResponsesRoutes: [
         ["无状态 Responses 路由", "仅添加每次都能完整重放历史的路由，不确定时请留空。自动模式仅允许对同一路由的纯文本和工具调用历史进行小切或折叠。"],
         ["Stateless Responses routes", "If unsure, leave this list empty. Add only routes that accept the full history on every request. Auto mode allows cuts and folding only for plain text and tool calls from the same route."],
+      ],
+      responsesCompactionRoutes: [
+        ["原生压缩 Responses 路由", "仅添加已确认支持服务端压缩的路由。阈值以 token 计，应低于宿主的压缩触发线。不确定时留空。"],
+        ["Native Responses compaction routes", "Only add routes that support server-side compaction. Use a token threshold below the host compaction trigger. If unsure, leave this list empty."],
       ],
       firstStepPrefix: [["首轮前缀优化", "新会话和独立子代理先保存共享指令。命中率取决于服务商。"], ["First-step prefix optimization", "Move shared instructions first in new sessions and independent subagents. Cache hits depend on the provider."]],
       ingressOffload: [["入站归档", "在大型工具结果进入上下文前归档原文。"], ["Archive on ingress", "Archive large tool outputs before they enter the context."]],
@@ -979,6 +993,7 @@ window.__ModuleLoader__.load({
       allPresets: "全部预设", noPresets: "不接管", somePresets: "指定预设", suggestions: "可选预设", presetId: "预设 ID", presetExample: "预设 ID，如 standard", addPreset: "添加预设", removePreset: "移除预设",
       advanced: "高级", routesEmpty: "未配置", routesCount: "已配置 {n} 条", routesDraft: "待保存 {n} 条", routesBase: "继承 {n} 条", routesCleared: "已清空", routesInactiveShort: "仅自动模式使用",
       routeProvider: "服务商 ID", routeModel: "模型 ID", addRoute: "添加路由", removeRoute: "移除路由",
+      routeThreshold: "压缩阈值（token）", thresholdInvalid: "请填写不小于 1024 的安全整数。",
       routesInactive: "当前保护模式为「{mode}」。可保存列表，切回「自动」后才会使用。",
       routeRequired: "请填写服务商 ID 和模型 ID，或移除此行。", routeExact: "请填写完整 ID，不支持通配符。", routeDuplicate: "这组服务商和模型已在列表中。",
       routesInvalid: "无法读取路由列表，请检查原配置。", routesMatch: "按完整 ID 匹配，区分大小写。",
@@ -1006,6 +1021,7 @@ window.__ModuleLoader__.load({
       allPresets: "All presets", noPresets: "No presets", somePresets: "Selected presets", suggestions: "Available presets", presetId: "Preset ID", presetExample: "Preset ID, e.g. standard", addPreset: "Add preset", removePreset: "Remove preset",
       advanced: "Advanced", routesEmpty: "Not configured", routesCount: "Configured · {n}", routesDraft: "Pending · {n}", routesBase: "Inherited · {n}", routesCleared: "Cleared", routesInactiveShort: "Auto mode only",
       routeProvider: "Provider ID", routeModel: "Model ID", addRoute: "Add route", removeRoute: "Remove route",
+      routeThreshold: "Threshold (tokens)", thresholdInvalid: "Enter a safe integer of at least 1024.",
       routesInactive: "The guard is set to “{mode}”. You can save this list. It applies only in Auto mode.",
       routeRequired: "Enter both IDs or remove this row.", routeExact: "Enter full IDs without wildcards.", routeDuplicate: "This provider and model are already listed.",
       routesInvalid: "Cannot read this list. Check the original configuration.", routesMatch: "IDs must match exactly, including case.",
@@ -1142,6 +1158,7 @@ window.__ModuleLoader__.load({
       .lc-settings .lc-route-panel { background: var(--lc-soft); border-radius: 0 0 9px 9px; padding: 0 16px 12px }
       .lc-settings .lc-route-panel p { margin: 0 }
       .lc-settings .lc-route { display: grid; grid-template-columns: 1fr 1.3fr auto; gap: 5px 10px; align-items: end; padding-top: 4px }
+      .lc-settings .lc-route-native { grid-template-columns: minmax(0,1fr) minmax(0,1.3fr) minmax(100px,1fr) auto }
       .lc-settings .lc-route label { display: block; font-size: 12px; margin-bottom: 5px }
       .lc-settings .lc-route .lc-remove { height: 36px; width: 32px; color: var(--lc-muted); border-radius: 8px }
       .lc-settings .lc-route .lc-error { grid-column: 1 / -1 }
@@ -1201,6 +1218,7 @@ window.__ModuleLoader__.load({
         .lc-settings .lc-route { grid-template-columns: minmax(0,1fr) auto; gap: 8px }
         .lc-settings .lc-route > div { grid-column: 1 }
         .lc-settings .lc-route .lc-remove { grid-column: 2; grid-row: 1 / 3; align-self: center }
+        .lc-settings .lc-route-native .lc-remove { grid-row: 1 / 4 }
         .lc-settings .lc-route + .lc-route { margin-top: 6px; padding-top: 10px; border-top: 1px solid var(--lc-line) }
         .lc-settings .lc-nav { display: grid; grid-template-columns: 1fr 1fr }
       }
@@ -1326,10 +1344,10 @@ window.__ModuleLoader__.load({
     }
 
     function SettingsRoutesField(props) {
-      const { t, id, open, disabled, inherited, guard, invalid, overridden } = props;
+      const { t, id, open, disabled, inherited, native, guard, invalid, overridden } = props;
       const draft = overridden || invalid;
-      const rows = readRoutes(draft ? props.text : JSON.stringify(inherited));
-      const checked = rows && checkRoutes(rows);
+      const rows = readRoutes(draft ? props.text : JSON.stringify(inherited), native);
+      const checked = rows && checkRoutes(rows, native);
       const status = !rows ? "routesInvalid" : invalid ? "groupError"
         : !rows.length ? (overridden && inherited.length ? "routesCleared" : "routesEmpty")
         : !draft ? "routesBase" : props.changed ? "routesDraft" : "routesCount";
@@ -1355,6 +1373,7 @@ window.__ModuleLoader__.load({
           h("label", { htmlFor: inputId }, t(label)),
           h("input", {
             id: inputId, type: "text", value, disabled, autoComplete: "off", spellCheck: false, autoCapitalize: "none",
+            inputMode: key === "compactThreshold" ? "numeric" : undefined,
             "aria-invalid": bad, "aria-describedby": error ? rowId(i) + "-error" : id + "-match",
             onChange: event => edit(rows.map((row, j) => i === j ? { ...row, [key]: event.target.value } : row)),
           }));
@@ -1376,8 +1395,9 @@ window.__ModuleLoader__.load({
             h("p", { className: "lc-hint", id: id + "-hint" }, props.hint),
             guard !== "auto" && h("p", { className: "lc-hint lc-pending", role: "status" },
               t("routesInactive").replace("{mode}", optionText(t, "appendOnlyReasoningGuard", guard))),
-            checked.map(({ error }, i) => h("div", { key: i, className: "lc-route" },
+            checked.map(({ error }, i) => h("div", { key: i, className: native ? "lc-route lc-route-native" : "lc-route" },
               input(i, "provider", "routeProvider"), input(i, "model", "routeModel"),
+              native && input(i, "compactThreshold", "routeThreshold"),
               h("button", {
                 type: "button", className: "lc-remove", disabled, title: t("removeRoute"), "aria-label": t("removeRoute") + " " + (i + 1),
                 onClick: event => {
@@ -1390,7 +1410,7 @@ window.__ModuleLoader__.load({
               h("button", {
                 type: "button", id: id + "-add", className: "lc-link", disabled: disabled || invalid,
                 onClick: event => {
-                  edit([...rows, { provider: "", model: "" }]);
+                  edit([...rows, native ? { provider: "", model: "", compactThreshold: "" } : { provider: "", model: "" }]);
                   focusAfterEdit(event, "#" + rowId(rows.length) + "-provider");
                 },
               }, "+ " + t("addRoute")),
@@ -1403,7 +1423,7 @@ window.__ModuleLoader__.load({
       const state = props.useLiveCompact(snapshot => snapshot);
       const [section, setSection] = React.useState("basic");
       const [query, setQuery] = React.useState("");
-      const [routesOpen, setRoutesOpen] = React.useState(false);
+      const [routesOpen, setRoutesOpen] = React.useState({});
       if (props.view === "summary") return t("currentMode") + ": " + t(state.preview.mode);
 
       function renderField(name) {
@@ -1412,8 +1432,9 @@ window.__ModuleLoader__.load({
           disabled: !state.writable || state.saving, resetLabel: t("reset"), ...state[name],
           onEdit: text => props.edit(name, text), onReset: () => props.resetField(name),
         };
-        if (name === ROUTES) return h(SettingsRoutesField, {
-          ...common, key: name, t, numeric: false, open: routesOpen, setOpen: setRoutesOpen,
+        if (ROUTE_FIELDS.includes(name)) return h(SettingsRoutesField, {
+          ...common, key: name, t, numeric: false, native: name === NATIVE_ROUTES,
+          open: !!routesOpen[name], setOpen: open => setRoutesOpen({ ...routesOpen, [name]: open }),
           inherited: state.inherited[name], saved: state.savedSelections[name],
           guard: state.preview.appendOnlyReasoningGuard, changed: state.changed.includes(name),
         });
@@ -1449,14 +1470,17 @@ window.__ModuleLoader__.load({
       const searchFor = value => {
         setQuery(value);
         const term = value.trim().toLowerCase();
-        if (term && matches(ROUTES, term) && !KEYS.some(name => name !== ROUTES && matches(name, term))) setRoutesOpen(true);
+        if (!term) return;
+        const hits = KEYS.filter(name => matches(name, term));
+        if (hits.length === 1 && ROUTE_FIELDS.includes(hits[0])) setRoutesOpen({ ...routesOpen, [hits[0]]: true });
       };
       const firstError = GROUPS.find(group => group.keys.some(name => state[name].invalid));
       const show = id => { setQuery(""); setSection(id); };
       const revealError = event => {
         const root = event.currentTarget.closest(".lc-foot").parentElement;
         show(firstError.id);
-        if (state[ROUTES].invalid) setRoutesOpen(true);
+        const invalidRoute = ROUTE_FIELDS.find(name => state[name].invalid);
+        if (invalidRoute) setRoutesOpen({ ...routesOpen, [invalidRoute]: true });
         requestAnimationFrame(() => {
           const group = root.querySelector("#live-compact-group-" + firstError.id);
           (group?.querySelector('input[aria-invalid="true"]') ?? group?.querySelector('[aria-invalid="true"]'))?.focus();
@@ -1550,13 +1574,13 @@ window.__ModuleLoader__.load({
           }
           return [];
         }
-        const specs = KEYS.map(name => name === ROUTES || Object.hasOwn(SELECT_DEFAULTS, name) ? selectionField(scope, name) : numberField(name));
+        const specs = KEYS.map(name => ROUTE_FIELDS.includes(name) || Object.hasOwn(SELECT_DEFAULTS, name) ? selectionField(scope, name) : numberField(name));
         const model = new SettingsFormModel(scope, specs);
         const store = model.bind(() => {
           const fields = Object.fromEntries(KEYS.map(name => [name, model.field(name)]));
           const snapshot = scope.getSnapshot();
           const inherited = Object.fromEntries(Object.entries(SELECT_DEFAULTS).map(([name, fallback]) => [name, snapshot.base?.[name] ?? fallback]));
-          inherited[ROUTES] = snapshot.base?.[ROUTES] ?? [];
+          for (const name of ROUTE_FIELDS) inherited[name] = snapshot.base?.[name] ?? [];
           const effective = (name) => fields[name].overridden && !fields[name].invalid ? parseSelection(name, fields[name].text)?.value ?? inherited[name] : inherited[name];
           const local = effective("localCut"), ingress = effective("ingressOffload"), fold = effective("stageFold");
           const mode = local && ingress && fold ? "modeHybrid" : !local && ingress && fold ? "modePenro" : !local && ingress && !fold ? "modeIngress" : "modeCustom";

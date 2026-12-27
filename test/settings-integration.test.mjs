@@ -471,32 +471,40 @@ test("real volatile policy arrays distinguish omitted inheritance from explicit 
   const h = host(t);
   const policies = stockFields.modelPolicies;
   const routes = [{ provider: "test", model: "routed" }];
-  const root = Entry.Config({ auto: false, modelPolicies: policies, statelessResponsesRoutes: routes });
+  const native = [{ ...routes[0], compactThreshold: 4096 }];
+  const lists = { modelPolicies: policies, statelessResponsesRoutes: routes, responsesCompactionRoutes: native };
+  const root = Entry.Config({ auto: false, ...lists });
   const forward = (child) => rewritePresetConfig({ id: "standard", plugins: [{ name: STOCK_ENGINE, config: child }] }, true, root).plugins[0].config;
-  for (const child of [{}, Entry.Config({})]) {
+  for (const child of [{}, Entry.Config({}), Entry.Config({ minTokens: 18000 })]) {
     const inherited = forward(child);
     assert.equal(inherited.modelPolicies.length, policies.length);
     assert.deepEqual(inherited.statelessResponsesRoutes, routes);
+    assert.deepEqual(inherited.responsesCompactionRoutes, native);
   }
-  const live = Entry.Config({ modelPolicies: policies, statelessResponsesRoutes: routes });
-  for (const key of ["modelPolicies", "statelessResponsesRoutes"]) {
+  const override = [{ ...routes[0], compactThreshold: 8192 }];
+  assert.deepEqual(forward(Entry.Config({ responsesCompactionRoutes: override })).responsesCompactionRoutes, override);
+  const live = Entry.Config(lists);
+  for (const key of Object.keys(lists)) {
     updateVolatile(live[key], Entry.Config({ [key]: [] })[key]);
   }
-  for (const child of [{ modelPolicies: [], statelessResponsesRoutes: [] }, Entry.Config({ modelPolicies: [], statelessResponsesRoutes: [] }), live]) {
+  const empty = { modelPolicies: [], statelessResponsesRoutes: [], responsesCompactionRoutes: [] };
+  for (const child of [empty, Entry.Config(empty), live]) {
     const cleared = forward(child);
     assert.deepEqual(cleared.modelPolicies, []);
     assert.deepEqual(cleared.statelessResponsesRoutes, []);
+    assert.deepEqual(cleared.responsesCompactionRoutes, []);
     const { engine } = h.engine(cleared);
     assert.deepEqual(engine.config.modelPolicies, []);
     assert.deepEqual(routeSettings(engine.liveConfig, {}).statelessResponsesRoutes, []);
   }
-  for (const key of ["modelPolicies", "statelessResponsesRoutes"]) {
+  for (const key of Object.keys(lists)) {
     updateVolatile(live[key], Entry.Config({})[key]);
     assert.equal(Object.hasOwn(configSnapshot(live), key), false);
   }
   const reset = forward(live);
   assert.equal(reset.modelPolicies.length, policies.length);
   assert.deepEqual(reset.statelessResponsesRoutes, routes);
+  assert.deepEqual(reset.responsesCompactionRoutes, native);
 });
 
 test("plugin preserves host-supported stock fields, native schema and constructor validation", (t) => {

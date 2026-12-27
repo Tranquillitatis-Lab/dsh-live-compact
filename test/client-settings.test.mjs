@@ -251,11 +251,11 @@ function harness({ roster, writable = true, accept = true, defaults: defaultOver
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 28);
+  assert.equal(ui.fields().length, 29);
   const floor = ui.fields().find(field => field.id === "live-compact-turnEndMinGain");
   assert.equal(floor.numeric, true);
   assert.equal(floor.text, "");
-  for (const name of ["showStatusPill", "firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "statelessResponsesRoutes", "maxOverflowRetries"]) {
+  for (const name of ["showStatusPill", "firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "statelessResponsesRoutes", "responsesCompactionRoutes", "maxOverflowRetries"]) {
     assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
   }
   assert.equal(ui.fields().find(field => field.id === "live-compact-firstStepPrefix").label, "首轮前缀优化");
@@ -861,8 +861,8 @@ test("bundle and component pages have one edit session and display the saved pre
   assert.equal(row.options.key, "dsh-live-compact#compaction-spine");
   assert.equal(row.component, ui.entries.get(ui.entry.name).component);
   assert.equal(row.options.inject().hooks.liveCompact, ui.face.hooks.liveCompact);
-  assert.equal(ui.fields().length, 28);
-  assert.equal(new Set(ui.fields().map(f => f.id)).size, 28);
+  assert.equal(ui.fields().length, 29);
+  assert.equal(new Set(ui.fields().map(f => f.id)).size, 29);
   assert.deepEqual(ui.writes, []);
   assert.equal(changeText(ui), "");
   const select = () => ui.nodes("select").find(n => n.props.id === "live-compact-firstStepPrefix");
@@ -889,7 +889,7 @@ test("bundle and component pages have one edit session and display the saved pre
 test("a legacy component entry survives a missing bundle slot, and both depend on the form", () => {
   const old = harness({ bundleSlot: false });
   assert.deepEqual([...old.entries.keys()], ["plugins.row.config"]);
-  assert.equal(old.fields().length, 28);
+  assert.equal(old.fields().length, 29);
   old.dispose();
   const absent = harness({ served: false });
   assert.equal(absent.entries.size, 0);
@@ -1025,11 +1025,12 @@ test("bilingual search spans sections and never drops or commits a hidden draft"
 
 const routesKey = "statelessResponsesRoutes";
 const routeId = "live-compact-" + routesKey;
-function routeEditor(ui) {
+function routeEditor(ui, name = routesKey) {
+  const routeId = "live-compact-" + name;
   const event = { currentTarget: { closest: () => ({}) } };
   const button = id => ui.nodes("button").find(n => n.props.id === id);
   return {
-    field: () => fieldOf(ui, routesKey),
+    field: () => fieldOf(ui, name),
     toggle: () => button(routeId).props.onClick(),
     header: () => button(routeId),
     add: () => button(routeId + "-add").props.onClick(event),
@@ -1037,6 +1038,61 @@ function routeEditor(ui) {
     remove: i => ui.nodes("button").find(n => n.props["aria-label"] === "移除路由 " + (i + 1)).props.onClick(event),
   };
 }
+
+const nativeKey = "responsesCompactionRoutes";
+for (const selectedSlot of ["plugins.row.config", "plugins.bundle.config"]) {
+  test(`${selectedSlot}: save exact native routes and a numeric threshold independently`, async () => {
+    const user = { [routesKey]: [{ provider: "different", model: "m" }] };
+    const ui = harness({ selectedSlot, user });
+    const routes = routeEditor(ui, nativeKey);
+    assert.equal(routes.header().props["aria-expanded"], false);
+    assert.match(textContent(routes.header()), /原生压缩/);
+    assert.match(ui.fields("en").find(f => f.id.endsWith(nativeKey)).label, /Native/);
+    change(searchBox(ui), nativeKey);
+    assert.equal(routes.header().props["aria-expanded"], true);
+    routes.add();
+    change(routes.input(0, "provider"), " Bridge-A ");
+    change(routes.input(0, "model"), " org/model ");
+    for (const value of ["", "1023", "3.5", "2e3", "9007199254740992"]) {
+      change(routes.input(0, "compactThreshold"), value);
+      assert.equal(routes.input(0, "compactThreshold").props["aria-invalid"], true);
+      await ui.save();
+    }
+    change(routes.input(0, "compactThreshold"), "1024");
+    routes.add();
+    change(routes.input(1, "provider"), "Bridge-A");
+    change(routes.input(1, "model"), "org/model");
+    change(routes.input(1, "compactThreshold"), "4096");
+    assert.equal(routes.field().invalid, true, "a different threshold cannot disambiguate a route");
+    await ui.save();
+    assert.deepEqual(ui.writes, []);
+    routes.remove(1);
+    change(searchBox(ui), "");
+    assert.equal(routeEditor(ui).header().props["aria-expanded"], false);
+    await ui.save();
+    const value = [{ provider: "Bridge-A", model: "org/model", compactThreshold: 1024 }];
+    assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: [nativeKey], value }]);
+    change(selectOf(ui, "localCut"), "false");
+    await ui.save();
+    assert.deepEqual(ui.writes[1].ops, [{ op: "set", path: ["localCut"], value: false }]);
+    ui.dispose();
+  });
+}
+
+test("native routes can mask an inherited list and restore it", async () => {
+  const base = { [nativeKey]: [{ provider: "p", model: "m", compactThreshold: 2048 }] };
+  const ui = harness({ base });
+  const routes = routeEditor(ui, nativeKey);
+  routes.toggle();
+  assert.equal(String(routes.input(0, "compactThreshold").props.value), "2048");
+  routes.remove(0);
+  await ui.save();
+  assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: [nativeKey], value: [] }]);
+  routes.field().onReset();
+  await ui.save();
+  assert.deepEqual(ui.writes[1].ops, [{ op: "unset", path: [nativeKey] }]);
+  ui.dispose();
+});
 
 test("advanced Responses routes start collapsed, empty and untouched, including after add/remove", async () => {
   const ui = harness();

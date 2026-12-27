@@ -27,7 +27,7 @@ export const ENV = Object.freeze({
 
 // volatile 字段的现值是 cosmokit 的取值对象，读之前先摊平。
 const plain = (value) => (value && typeof value === "object" && typeof value.get === "function" ? value.get() : value);
-const INHERITED_ARRAY_KEYS = new Set(["modelPolicies", "statelessResponsesRoutes", "presetEngines"]);
+const INHERITED_ARRAY_KEYS = new Set(["modelPolicies", "statelessResponsesRoutes", "responsesCompactionRoutes", "presetEngines"]);
 
 /** 预设加载时取得独立快照；未配置的 volatile 引用不能覆盖较低优先级的值。 */
 export function configSnapshot(config = {}) {
@@ -261,7 +261,7 @@ export function configSchema(z, stockSchema) {
     ingressMinTokens: count(0).description("工具结果动态归档的附加下限；0（默认）表示完全由 Penro 信息流缓存经济学动态计算。").volatile(),
     responsesCompactionRoutes: z.array(z.object({
       provider: z.string().required(), model: z.string().required(), compactThreshold: count(1024).required(),
-    })).description("支持原生压缩的 Responses 路由和触发阈值（token）。仅填已确认支持 context_management 的路由；默认不额外请求服务端压缩。").volatile(),
+    })).default(undefined).description("支持原生压缩的 Responses 路由和触发阈值（token）。仅填已确认支持 context_management 的路由；默认不额外请求服务端压缩。").volatile(),
     stageFold: z.boolean().description("允许按缓存收益提示折叠已完成阶段。").volatile(),
     penroPreset: z.union(["latest", "vnext", "paper-v1", "experimental"].map(value => z.const(value)))
       .description("Penro 策略。默认 latest（别名 vnext），可选择 paper-v1 或 experimental。").volatile(),
