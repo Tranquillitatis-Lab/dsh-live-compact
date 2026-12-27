@@ -4229,10 +4229,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             const tables = (state.preset ?? hybridSettings(this.liveConfig).penroPreset) !== "paper-v1"
               ? retainedTables(agent.session, measured, state.penro?.contextWindow) : undefined;
             const chunk = selectNewestChunk(agent.session, measured, state.key, {
-              retainedTables: tables,
               midTurn,
               turnEnd,
               settings,
+              retainedTables: tables,
               engine: proxy && !urgentLocal ? "cloud" : resolved.engine,
               jobs,
               calls,
@@ -4330,9 +4330,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               state.localOnly = true;
               state.approvedCard = chunk.card;
               const committed = await this.commitSelectedSpan(agent, chunk, op, {
-                retainedTables: tables,
                 drain, turn: options.stoppingTurn, totalTokens: before, stepEndSeq: options.stepEndSeq,
                 midTurnBudget: budget, reservation, turnEnd,
+                retainedTables: tables,
                 afterCommittedCut: drainNotes.length > 0,
               });
               if (agent.session !== session || !ownsAutomatic(this, agent)) return;
