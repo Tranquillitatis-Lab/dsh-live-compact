@@ -2108,6 +2108,120 @@ test("table revisions: multiple insertions and deletions reconstruct in base coo
   assert.ok(changes.every(edit => edit.insert.length <= 2));
 });
 
+test("table revisions: nested arrays use exact paths and preserve both distant current values", async t => {
+  const x = await setup(t);
+  x.begin("Next step");
+  x.notice({ contextWindow: 32000 });
+  const emit = (id, a, b) => {
+    const raw = `{"a.b":{"组":${encodeRows(a)}},"a":{"b":{"组":${encodeRows(b)}}}}`;
+    assert.equal(JSON.parse(raw)["a.b"]["组"].length, a.length);
+    return revisionResult(x, id, raw);
+  };
+  const before = revisionRows("-12.875"), first = revisionRows("240.5000"), second = revisionRows("-8.050e+2");
+  await emit("base", before, before);
+  const { view } = await emit("edited", first, second);
+  assert.ok(view.includes('$["a.b"]["组"][731] ' + first[731]));
+  assert.ok(view.includes('$["a"]["b"]["组"][731] ' + second[731]));
+  assert.doesNotMatch(view, /-12[.]875|Table delta/);
+  assert.ok(x.controller().estimate(view) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+  const skip = await revisionResult(x, "renamed", `{"other":${encodeRows(before)}}`);
+  assert.doesNotMatch(skip.view, /observation|-12[.]875/);
+});
+
+test("table revisions: long rows show exact current numeric fields and never a fabricated patch", async t => {
+  for (const declared of [false, true]) {
+    const x = await setup(t);
+    x.begin("继续建塔");
+    x.notice({ contextWindow: 32000 });
+    const make = (value, other) => {
+      const data = revisionRows("0");
+      const points = Array.from({ length: 380 }, (_, i) => i === 357 ? other : i);
+      data[731] = `{"points":[${points}],"t":{"p.y":${value},"u":"mm"}}`;
+      return encodeRows(data);
+    };
+    const raw = make("240.5000", "9007199254740993");
+    await revisionResult(x, "base", make("-12.875", "9007199254740992"), declared ? tableV(1) : undefined);
+    const { view } = await revisionResult(x, "edited", raw, declared ? tableV(2, { base: { callId: "base", revision: 1 } }) : undefined);
+    assert.ok(view.includes('[731]["t"]["p.y"] 240.5000'));
+    assert.ok(view.includes('[731]["points"][357] 9007199254740993'));
+    assert.match(view, /partial/i);
+    assert.doesNotMatch(view, /-12[.]875|9007199254740992|Table delta/);
+    const page = await x.context({ action: "read", target: "edited", column: raw.indexOf("240.5000"), limit: 1 });
+    assert.ok(page.lines[0].text.startsWith("240.5000"));
+  }
+});
+
+test("table revisions: whole file growth and shrink preserve current line numbers, cropped reads do not cross sizes", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const path = "/test/parts.ndjson";
+  const emit = (id, data, extra = 0, tweak = () => {}) => {
+    const lines = data.map((text, i) => ({ number: i + 1, text }));
+    const meta = { path, offset: 1, totalLines: lines.length + extra, lines };
+    const end = extra ? `(Showing lines 1-${lines.length} of ${meta.totalLines}. Use offset=${lines.length + 1} to continue.)`
+      : `(End of file - total ${lines.length} lines)`;
+    const body = lines.map(l => l.number + ": " + l.text).join("\n");
+    const raw = `<path>${path}</path>\n<type>file</type>\n<content>\n${body}\n\n${end}\n</content>`;
+    tweak(lines);
+    return revisionResult(x, id, raw, undefined, "read", { args: { file_path: path }, meta });
+  };
+  const data = Array.from({ length: 1950 }, (_, i) => `{"n":${i},"eval":${i === 731 ? "-12.875" : (i * 539) % 6203}}`);
+  await emit("one", data);
+  const current = data.slice();
+  current.splice(100, 0, '{"new":1.2500}');
+  current[732] = current[732].replace("-12.875", "240.5000");
+  assert.ok(current.length < 2000 && Buffer.byteLength(current.join("\n")) < 50 * 1024);
+  const up = await emit("two", current);
+  assert.ok(up.view.includes("line 733 " + current[732]));
+  assert.ok(up.view.includes("line 101 " + current[100]));
+  const down = await emit("three", data);
+  assert.ok(down.view.includes("line 732 " + data[731]));
+  assert.doesNotMatch(down.view, /240[.]5000|1[.]2500/);
+  assert.doesNotMatch((await emit("four", current, 2)).view, /observation|240[.]5000/);
+  assert.doesNotMatch((await emit("five", data, 2)).view, /observation|-12[.]875/);
+  const mismatch = await emit("six", data.map(s => s.replace("-12.875", "99.090")), 2, lines => { lines[731].number++; });
+  assert.doesNotMatch(mismatch.view, /observation|99[.]090/);
+  await emit("seven", data);
+  const wrongBody = await emit("eight", current, 0, lines => { lines[732].text = "unrelated"; });
+  assert.doesNotMatch(wrongBody.view, /observation|240[.]5000/);
+  await emit("nine", data);
+  const clipped = current.slice();
+  clipped[32] += "... (line truncated to 2000 chars)";
+  assert.doesNotMatch((await emit("ten", clipped)).view, /observation|240[.]5000/);
+});
+
+test("table revisions: an insertion before repeated rows cannot hide a distant replacement", async () => {
+  const { tableDelta, applyDelta, revisionText, priceNotice } = await import("../penro-revisions.js");
+  const data = Array.from({ length: 1600 }, (_, i) => `{"z":${i % 2},"x":-0,"y":1e-5,"u":"mm"}`);
+  const old = encodeRows(data);
+  data.splice(103, 0, '{"added":1}');
+  data[1202] = '{"z":240.5000}';
+  for (const swap of [false, true]) {
+    if (swap) data.splice(1399, 1);
+    const raw = encodeRows(data);
+    const changes = tableDelta(old, raw);
+    assert.equal(applyDelta(old, changes), raw);
+    const candidate = revisionText("fake", { inline: old, observation: true }, raw);
+    const hint = priceNotice(candidate, s => Math.ceil(s.length / 4));
+    assert.ok(hint?.includes("[1202] " + data[1202]));
+    assert.ok(hint.includes("[103] " + data[103]));
+  }
+});
+
+test("table revisions: unsafe or unpriceable fields yield a location, never a clipped value", async () => {
+  const { revisionText, priceNotice } = await import("../penro-revisions.js");
+  const wrap = inner => encodeRows(["0", "1", "2", `{"padding":"${"a".repeat(1200)}",${inner}}`, "4", "5"]);
+  const old = wrap('"n":-1');
+  for (const inner of ['"n":240.5000,"\\u006e":1', `"n":240.5000${"2".repeat(1100)}`]) {
+    const candidate = revisionText("fake", { inline: old, observation: true }, wrap(inner));
+    const hint = priceNotice(candidate, s => Math.ceil(s.length / 4));
+    assert.match(hint, /partial/i);
+    assert.match(hint, /omitted row: \[3\]/i);
+    assert.doesNotMatch(hint, /240[.]5000|-1/);
+  }
+});
+
 test("table revisions: a file observation requires the same canonical path and read window", async t => {
   const x = await setup(t);
   x.begin();

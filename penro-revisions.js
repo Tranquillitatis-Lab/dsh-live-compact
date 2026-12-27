@@ -1,3 +1,4 @@
+import { jsonFields } from "./penro-json-fields.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { exitCodeOf } from "./plan.js";
@@ -70,6 +71,20 @@ function differences(a, b) {
       if (match >= current) { j = match; break; }
       const parallel = current + i - start;
       if (parallel < endB && a[i] === b[parallel]) { j = parallel; break; }
+      // Repeated lines have no unique anchor. Prefer the suffix alignment,
+      // then try a short local shift with two more matching literals.
+      if (match === -1 && i + 2 < endA) {
+        const fits = at => at >= current && at + 2 < endB && a[i] === b[at] &&
+          a[i + 1] === b[at + 1] && a[i + 2] === b[at + 2];
+        const right = i + endB - endA;
+        if (fits(right)) { j = right; break; }
+        let aligned;
+        for (let shift = 1; shift <= 8 && aligned == null; shift++) {
+          if (fits(parallel + shift)) aligned = parallel + shift;
+          else if (fits(parallel - shift)) aligned = parallel - shift;
+        }
+        if (aligned != null) { j = aligned; break; }
+      }
       i++;
     }
     if (i === endA) j = endB;
@@ -79,7 +94,11 @@ function differences(a, b) {
 }
 
 export function tableDelta(before, after) {
-  const a = rows(before), b = rows(after);
+  return verifiedEdits(rows(before), after);
+}
+
+function verifiedEdits(a, after) {
+  const b = rows(after);
   if (!a || !b) return;
   const changes = differences(a, b);
   if ("[" + splice(a, changes).join(",") + "]" === after) return changes;
@@ -156,12 +175,11 @@ function observed(exec, result, text) {
     if (call.data.turn === active.data.turn && call.data.step === active.data.step) return;
     if (shell && message.content.some(b => b.type === "text" && exitCodeOf(b.text))) return;
     if (meta?.liveCompact?.table !== undefined || !sameArguments(active, call)) return;
-    if (file && !sameWindow(meta, result.meta)) return;
+    const pair = file && readPair(meta, result.meta);
+    if (file && !pair) return;
     if (exec.name === "run_code" && !sameChild(session, active, call, event.seq)) return;
     const request = sourceRequest(event, call.seq, { callId: id });
-    if (request) return { request: { ...request, observation: true, file: file ? {
-      path: meta.path, offset: meta.offset, count: meta.lines.length, total: meta.totalLines,
-    } : undefined } };
+    if (request) return { request: { ...request, observation: true, file: pair || undefined } };
     return;
   }
 }
@@ -178,12 +196,27 @@ function sameArguments(current, previous) {
   } catch { return false; }
 }
 
-function sameWindow(a, b) {
-  return typeof a?.path === "string" && /^(?:[A-Za-z]:[\\/]|[\\/])/.test(a.path) && a.path.length <= 4096 && a.path === b?.path &&
-    Number.isSafeInteger(a.offset) && a.offset > 0 && a.offset === b.offset && a.totalLines === b.totalLines &&
-    Number.isSafeInteger(a.totalLines) && Array.isArray(a.lines) && Array.isArray(b.lines) &&
-    a.lines.length > 0 && a.lines.length <= 8192 && a.lines.length === b.lines.length &&
-    a.offset + a.lines.length - 1 <= a.totalLines;
+function fileWindow(meta) {
+  const { path, offset, totalLines: total, lines } = meta ?? {};
+  if (typeof path !== "string" || !/^(?:[A-Za-z]:[\\/]|[\\/])/.test(path) || path.length > 4096 ||
+      !Number.isSafeInteger(offset) || offset < 1 || !Number.isSafeInteger(total) || !Array.isArray(lines) ||
+      !lines.length || lines.length > 8192 || offset - 1 > total - lines.length) return;
+  const hash = createHash("sha256");
+  let size = 0;
+  for (const [i, line] of lines.entries()) {
+    if (line?.number !== offset + i || typeof line.text !== "string" ||
+        (size += line.text.length + 1) > maxChars || line.text.includes("\n") || !line.text.isWellFormed()) return;
+    hash.update(line.text).update("\n");
+  }
+  return { path, offset, total, count: lines.length, digest: hash.digest("hex") };
+}
+
+function readPair(previous, current) {
+  const a = fileWindow(previous), b = fileWindow(current);
+  if (!a || !b || a.path !== b.path || a.offset !== b.offset) return;
+  // A crop cannot distinguish an insertion from the window moving.
+  if ((a.total === b.total && a.count === b.count) ||
+      (a.offset === 1 && a.count === a.total && b.count === b.total)) return { a, b };
 }
 
 function sourceRequest(event, start, base) {
@@ -262,9 +295,8 @@ export function revisionPlan(exec, result) {
   return request ? { fallback, request: { ...request, label } } : { fallback };
 }
 
-// Read only the authenticated original or current output, never a file on
-// disk identified by the arguments. File columns are relative to the same
-// canonical read window. A truncated, unnumbered or mismatched window fails.
+// Compare each authenticated body with its own metadata. Never reopen the
+// requested path, infer a missing line or compare a truncated window.
 function fileRows(raw, file) {
   const lines = raw.split("\n"), end = file.offset + file.count - 1;
   if (lines.length !== file.count + 6 || lines[0] !== `<path>${file.path}</path>` ||
@@ -278,57 +310,103 @@ function fileRows(raw, file) {
     if (!line.startsWith(prefix) || line.includes("(line truncated to ")) return;
     values.push(line.slice(prefix.length));
   }
-  return values;
+  if (createHash("sha256").update(values.join("\n") + "\n").digest("hex") === file.digest) return values;
 }
 
-function observedRows(raw) {
+function tables(raw) {
   const text = raw.trim().replace(/\r?\n\[exit code: 0\]$/, "").trimEnd();
-  if (text.startsWith("[")) return rows(text);
+  if (text.startsWith("[")) return { kind: "array", data: new Map([["", rows(text)]]) };
   if (!text.startsWith("{")) return;
+  const fields = jsonFields(text);
+  if (fields) {
+    const data = new Map();
+    for (const [path, { start, end }] of fields) {
+      if (text[start] === "[") data.set(path, rows(text.slice(start, end)));
+    }
+    if (data.size) return { kind: "object", data };
+    return;
+  }
   const lines = text.split("\n");
   if (lines.length > 8192 || lines.length < 2) return;
   try {
-    if (lines.every(line => line.trimStart().startsWith("{") && JSON.parse(line))) return lines;
+    if (lines.every(line => line.trimStart().startsWith("{") && JSON.parse(line)))
+      return { kind: "ndjson", data: new Map([["", lines]]) };
   } catch { /* Mixed logs are not a table. */ }
 }
 
-// Return bounded candidates to the host. The host prices them with its real
-// meter and can drop whole lines, never a suffix of a number or a record.
-function currentRows(changes, offset) {
-  const lines = [];
-  let size = 0, count = 0;
-  for (const { current, insert } of changes) {
-    count += insert.length;
-    for (const [i, literal] of insert.entries()) {
-      if (literal.length > 1024 || size + literal.length > 4096 || lines.length >= 24) continue;
-      const place = offset ? `line ${offset + current + i}` : `[${current + i}]`;
-      lines.push(`${place} ${literal}`);
-      size += literal.length;
+// A path identifies a literal in the current row, never an object across
+// reads. Report numbers only, and only at unambiguous corresponding paths.
+function changedNumbers(before, after, add) {
+  const a = jsonFields(before, true), b = jsonFields(after, true);
+  if (!a || !b) return;
+  for (const [path, { start, end }] of b) {
+    const old = a.get(path);
+    if (!old || !/[-0-9]/.test(after[start]) || !/[-0-9]/.test(before[old.start])) continue;
+    const value = after.slice(start, end);
+    if (value !== before.slice(old.start, old.end) && !add(path.slice(1) + " " + value)) break;
+  }
+}
+
+// Bound the worker response separately from the host token budget. Keep
+// smaller field alternatives for rows that the actual meter might reject.
+function currentRows(groups) {
+  let count = 0, size = 0, alternatives = 0;
+  const items = [];
+  for (const { base, edits, offset, path } of groups) {
+    for (const { start, current, remove, insert } of edits) {
+      count += insert.length;
+      for (const [i, literal] of insert.entries()) {
+        if (items.length === 24) break;
+        const place = offset ? `line ${offset + current + i}` : `${path}[${current + i}]`;
+        const item = { place, fields: [] };
+        items.push(item);
+        if (literal.length <= 1024 && size + literal.length <= 4096) {
+          item.line = place + " " + literal;
+          size += literal.length;
+        }
+        if (literal.length > 192 && remove === insert.length && alternatives < 24) {
+          changedNumbers(base[start + i], literal, field => {
+            if (field.length > 1024 || size + field.length > 8192) return true;
+            item.fields.push(place + field);
+            size += field.length;
+            return ++alternatives < 24;
+          });
+        }
+      }
     }
   }
-  return { lines, count };
+  return { items, count };
 }
 
 function observedText(before, after, file) {
-  const extract = raw => file ? fileRows(raw, file) : observedRows(raw);
-  const a = extract(before), b = extract(after);
-  if (!a || !b || !a.length || !b.length) return;
-  const edits = differences(a, b);
-  if (!edits.length) return;
-  const rebuilt = splice(a, edits);
-  if (rebuilt.length !== b.length || !rebuilt.every((s, i) => s === b[i])) return;
-  const changed = edits.reduce((sum, edit) => sum + Math.max(edit.insert.length, edit.remove), 0);
-  if (changed > Math.min(a.length, b.length) / 4) return;
+  const a = file ? { kind: "file", data: new Map([["", fileRows(before, file.a)]]) } : tables(before);
+  const b = file ? { kind: "file", data: new Map([["", fileRows(after, file.b)]]) } : tables(after);
+  if (!a || !b || a.kind !== b.kind || a.data.size !== b.data.size) return;
+  const groups = [];
+  let fewer = 0;
+  for (const [path, values] of b.data) {
+    const base = a.data.get(path);
+    if (!base || !values) return;
+    const edits = differences(base, values);
+    if (!edits.length) continue;
+    const rebuilt = splice(base, edits);
+    if (rebuilt.length !== values.length || !rebuilt.every((s, i) => s === values[i])) return;
+    const changed = edits.reduce((sum, edit) => sum + Math.max(edit.insert.length, edit.remove), 0);
+    if (changed > Math.min(base.length, values.length) / 4) return;
+    fewer += base.length - values.length;
+    groups.push({ base, edits, path, offset: file?.b.offset });
+  }
+  if (!groups.length) return;
   const header = "Current rows vs previous observation (not a version claim)." +
-    (b.length < a.length ? ` ${a.length - b.length} fewer rows.` : "");
-  return { header, ...currentRows(edits, file?.offset) };
+    (fewer > 0 ? ` ${fewer} fewer rows.` : "");
+  return { header, ...currentRows(groups) };
 }
 
-function declaredText(request, changes) {
+function declaredText(request, changes, original) {
   const { base, label, seq } = request;
   const header = `Table ${label} compared with ${base.id}@${base.revision}.`;
-  const summary = { declared: true, header, ...currentRows(changes) };
-  if (changes.length > 24 || summary.lines.length !== summary.count) return summary;
+  const summary = { declared: true, header, ...currentRows([{ base: original, edits: changes, path: "" }]) };
+  if (changes.length > 24 || summary.items.length !== summary.count || summary.items.some(item => !item.line)) return summary;
   const edits = changes.map(({ start, remove, insert }) =>
     `start ${start}, delete ${remove}, insert [${insert.join(",")}]`);
   const title = `Table delta ${label} from ${base.id}@${base.revision} (tool ${base.callId}, event ${seq}).`;
@@ -337,16 +415,26 @@ function declaredText(request, changes) {
 
 export function priceNotice(candidate, estimate, fallback) {
   if (!candidate) return fallback;
-  const { header, lines, count, full } = candidate;
+  const { header, items, count, full } = candidate;
   if (full && estimate(full) <= 256) return full;
   const shown = [];
-  for (const line of lines) {
-    const proposal = [...shown, line];
-    if (estimate([header, "Partial; read the current archive for omitted changes.", ...proposal].join("\n")) <= 256)
-      shown.push(line);
+  const warning = "Partial; read the current archive for omitted changes.";
+  const show = line => {
+    if (!line || estimate([header, warning, ...shown, line].join("\n")) > 256) return false;
+    shown.push(line);
+    return true;
+  };
+  let partial = candidate.declared || items.length !== count;
+  const omitted = [];
+  for (const { place, line, fields } of items) {
+    if (show(line)) continue;
+    partial = true;
+    const previous = shown.length;
+    for (const field of fields) show(field);
+    if (shown.length === previous) omitted.push(place);
   }
-  const partial = candidate.declared || shown.length !== count;
-  const text = [header, ...(partial ? ["Partial; read the current archive for omitted changes."] : []), ...shown].join("\n");
+  if (omitted.length) show("First omitted row: " + omitted[0]);
+  const text = [header, ...(partial ? [warning] : []), ...shown].join("\n");
   if (estimate(text) <= 256) return text;
   return fallback;
 }
@@ -363,6 +451,6 @@ export function revisionText(sessionKey, request, text) {
     before = raw;
   }
   if (request.observation) return observedText(before, text, request.file);
-  const edits = tableDelta(before, text);
-  if (edits) return declaredText(request, edits);
+  const original = rows(before), edits = verifiedEdits(original, text);
+  if (edits) return declaredText(request, edits, original);
 }

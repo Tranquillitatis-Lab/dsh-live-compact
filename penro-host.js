@@ -176,7 +176,7 @@ function register(tools, engines, pairing) {
           } catch { /* Missing, stale or unreadable bases can only yield a snapshot. */ }
           if (agent.session !== session || session.seq !== snapshot || !plan.current() || owner(agent) !== engine) return decision;
           const hint = priceNotice(notice, controller.estimate, revision.fallback);
-          if (hint) plan = compute(hint, plan.read);
+          if (hint) plan = compute({ text: hint, compared: hint !== revision.fallback }, plan.read);
           if (!plan) return decision;
         }
         const receipt = await engine.saveIngressAsync(exec.agent, plan.archive);
