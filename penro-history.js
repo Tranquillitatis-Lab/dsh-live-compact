@@ -311,6 +311,9 @@ function checkpoint(stats, event, previous, lastTool, estimate) {
   const price = previous?.data;
   if (cut || kind === "fold") {
     stats[cut ? "localCutCount" : "stageFoldCount"]++;
+    // Only a validated prune/replace pair can carry a signed route receipt.
+    // Older checkpoints have only the structural prune and card prices.
+    if (kind === "fold" && Number.isSafeInteger(src.foldTokenDelta)) return src.foldTokenDelta;
     const card = estimate(event.data);
     if (positive(price.shadowedTokenCount) && positive(card)) {
       const change = price.shadowedTokenCount - card;
