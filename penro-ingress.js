@@ -172,12 +172,12 @@ export function prepareOffload(engine, exec, result, controller, settings, revis
   const receipt = !result.isError && (!result.value?.kind || result.value.kind === "promoted")
     ? backgroundJobReceipt(text, name) : undefined;
   const marker = receipt ? "\n" + receipt.marker : shellExitMarker(name, result, text);
-  // A verified comparison already supplies exact current literals. Mixing in
-  // reserialized samples can round IDs or put a clipped number next to them.
-  const notice = (!marker || marker === "\n[exit code: 0]") && revisionNotice;
-  let body = notice?.compared ? notice.text : (!result.isError && structured(text, lines)) || excerpt(lines);
-  if (notice && !notice.compared) body = notice.text + "\n" + body;
+  let body = (!result.isError && structured(text, lines)) || excerpt(lines);
   // Keep the terminal status last, even when the tail was clipped or summarized.
+  if (revisionNotice && (!marker || marker === "\n[exit code: 0]")) {
+    // Parsed samples can round IDs or clip numeric tokens next to exact values.
+    body = revisionNotice.compared ? revisionNotice.text : revisionNotice.text + "\n" + body;
+  }
   if (marker) {
     const trimmed = body.trimEnd();
     if (trimmed.endsWith(marker)) body = trimmed.slice(0, -marker.length).replace(/\r$/, "");
