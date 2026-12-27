@@ -2,7 +2,7 @@
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { agentLoopMarkers } from "./adapter.js";
 import { hybridSettings } from "./settings.js";
-import { MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
+import { isBridgeCallId, MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
 import { registerLiveCompactDock } from "./penro-dock.js";
 import { offload } from "./penro-ingress.js";
@@ -100,9 +100,12 @@ function register(tools, engines, pairing) {
     // Run downstream policy first. Never override a veto or safe replacement.
     stop = tools.ctx.on("tools/post-execute", async (exec, result, next) => {
       const decision = await next();
-      if (decision?.kind !== "accept" || "value" in decision || "content" in decision) return decision;
       const engine = owner(exec.agent);
       if (!engine) return decision;
+      if (isBridgeCallId(exec?.callId)) {
+        sessionController(engine, exec.agent, pairing).markBridge(exec.agent.session);
+      }
+      if (decision?.kind !== "accept" || "value" in decision || "content" in decision) return decision;
       try {
         const replacement = offload(
           engine,

@@ -181,11 +181,63 @@ function ptcOnly(engine, agent, schemas) {
 // only the incompatible route on this live session, including across engine eviction.
 const bridgeRoutes = new WeakMap();
 const bridgeError = "Fold is unavailable on out-of-band MCP bridge turns (no matching trailing tool call)";
+const BRIDGE_CALL_ID_RE = /^agy-mcp-/;
+const MIRRORED_BRIDGE_CALL_ID_RE = /^agytc-/;
+
+export function isBridgeCallId(callId) {
+  return typeof callId === "string" && BRIDGE_CALL_ID_RE.test(callId);
+}
+
 function markBridge(controller, session) {
+  if (!session || !controller?.routeKey) return;
   let routes = bridgeRoutes.get(session);
   if (!routes) bridgeRoutes.set(session, routes = new Set());
   routes.add(controller.routeKey);
   controller.invalidateGrant();
+}
+
+// Detect a mirrored reverse-MCP tool call on the active route segment (since the
+// latest request/context boundary) so resumed sessions skip the first L3 notice
+// without tainting unrelated routes after a model switch.
+function hasActiveMirroredBridgeCall(session, groups, options) {
+  if (typeof session?.eventAt !== "function" || !Number.isInteger(session.seq)) {
+    const lastTool = groups.findLast((g) => g.tool);
+    return !!lastTool && calls(lastTool.messages[0]).some(
+      (call) => typeof call?.id === "string" && MIRRORED_BRIDGE_CALL_ID_RE.test(call.id),
+    );
+  }
+  let sawMirrored = false;
+  for (let seq = session.seq - 1; seq >= 0; seq--) {
+    let event;
+    try {
+      event = session.eventAt(seq);
+    } catch {
+      continue;
+    }
+    if (!event) continue;
+    if (event.type === "request/context") {
+      if (!sawMirrored) return false;
+      const evProvider = event.data?.provider;
+      const evModel = event.data?.model;
+      if (options?.provider && evProvider && evProvider !== options.provider) return false;
+      if (options?.model && evModel && evModel !== options.model) return false;
+      return true;
+    }
+    if (sawMirrored) continue;
+    if (event.type === "tool/call") {
+      const id = event.data?.callId;
+      if (typeof id !== "string" || !MIRRORED_BRIDGE_CALL_ID_RE.test(id)) return false;
+      sawMirrored = true;
+    } else if (event.type === "assistant/message") {
+      const list = calls(event.data?.message);
+      if (list.length) {
+        if (!list.some((call) => typeof call?.id === "string" && MIRRORED_BRIDGE_CALL_ID_RE.test(call.id)))
+          return false;
+        sawMirrored = true;
+      }
+    }
+  }
+  return sawMirrored;
 }
 
 // A parallel sibling may already have returned. Its result belongs to the
@@ -203,7 +255,7 @@ function soloCall(controller, groups, exec) {
   const active = groups.at(-1);
   const outerCalls = calls(active?.messages[0]);
   const matched = trailingCall(session, active, outerId);
-  if (!matched && (!nested || /^agy-mcp-/.test(exec.callId))) {
+  if (!matched && (!nested || isBridgeCallId(exec.callId))) {
     markBridge(controller, session);
     throw Error(bridgeError);
   }
@@ -573,6 +625,9 @@ export class PenroSessionController {
     if (miss) this.recordArchiveMiss();
     this.observeFiles(paths, step);
   }
+  markBridge(session) {
+    markBridge(this, session);
+  }
   notice(agent, options) {
     const session = agent.session;
     this.configure(agent, options);
@@ -588,6 +643,10 @@ export class PenroSessionController {
     if (this.requestSeq === session.seq && this.requestGeneration === session.surface.contentGeneration)
       return this.grant?.notice;
     const groups = groupsOf(this.engine, session, this.pairing);
+    if (hasActiveMirroredBridgeCall(session, groups, options)) {
+      markBridge(this, session);
+      return;
+    }
     const prior = this.requestGeneration === session.surface.contentGeneration ? this.grant : null;
     this.grant = null;
     this.requestSeq = session.seq;
@@ -700,7 +759,7 @@ export class PenroSessionController {
     exec.signal?.throwIfAborted();
     if (args.action === "fold" || args.action === "replace") this.l3SinceAttach.submissions++;
     if (this.sealed(exec)) throw Error("Fold must be called alone");
-    if (/^agy-mcp-/.test(exec.callId) && ["read", "find"].includes(args.action)) markBridge(this, session);
+    if (isBridgeCallId(exec.callId) && ["read", "find"].includes(args.action)) markBridge(this, session);
     if (args.action === "read") {
       const base = archiveTarget(args.target)?.key ?? "";
       if (base === "fold:index") return readArchive(session, args, this.estimate);
