@@ -472,6 +472,54 @@ test("V4: inherited archives require the exact seeded event and stop at the fork
   await assert.rejects(read(id), /Inherited archive unavailable/);
 });
 
+test("#223: inherited pages reuse positions, not source validation or child-local ambiguity", async t => {
+  const x = await setup(t, { localCut: false });
+  if (x.engine.answeredRoute == null) return t.skip("requires V4 fork data");
+  x.begin();
+  const id = "paged";
+  const text = "first\nsecond\nthird\n" + huge;
+  const original = x.round(id, (await ingress(x, id, text)).content[0].text);
+  for (let i = 0; i < 120; i++) x.round("padding-" + i, "ok");
+  x.end();
+  const child = await forkFixture(t, x, "paged-child");
+  const page = target => child.context({ action: "read", target });
+  const calls = [];
+  const read = child.session.readEvents.bind(child.session);
+  const limit = child.session.inheritedEventCount;
+  let tamper;
+  const abort = new AbortController();
+  t.mock.method(child.session, "readEvents", async (start, end) => {
+    calls.push([start, end]);
+    const events = await read(start, end);
+    if (start > 0 && !abort.signal.aborted) abort.abort();
+    return events.map(event => event.seq === tamper ? { ...event, type: "changed" } : event);
+  });
+  const parent = t.mock.method(x.session, "readEvents");
+  const { inheritedSource } = await import("../penro-inheritance.js");
+  await assert.rejects(inheritedSource(child.engine, child.session, id, abort.signal), { name: "AbortError" });
+  calls.length = 0;
+  assert.equal((await page(id + "#L1")).lines[0].text, "first");
+  assert.ok(calls.length && calls.every(([a, b]) => b - a < limit), "bounded cold scan");
+  assert.equal(calls[0][0], 0, "an aborted scan must not publish a partial cursor");
+  calls.length = 0;
+  assert.equal((await page("ingress:" + id + "#L2")).lines[0].text, "second");
+  assert.equal((await page(id + "#L3")).lines[0].text, "third");
+  assert.ok(calls.reduce((n, [a, b]) => n + b - a, 0) <= 6, "only evidence is re-read");
+  assert.equal(parent.mock.callCount(), 3, "never cache the source check");
+  for (tamper of [original.seq, limit]) await assert.rejects(page(id), /Inherited archive unavailable/);
+  tamper = undefined;
+  calls.length = 0;
+  const before = child.session.seq;
+  child.begin();
+  child.round("other", "unrelated");
+  assert.equal((await page(id + "#L2")).lines[0].text, "second");
+  assert.ok(calls.reduce((n, [a, b]) => n + b - a, 0) <= child.session.seq - before + 3);
+  const local = child.round(id, "local");
+  await assert.rejects(page(id), /Inherited archive unavailable/);
+  assert.equal((await page(id + "#S" + local.seq)).lines[0].text, "local");
+  assert.equal((await page(id + "#S" + original.seq)).lines[0].text, "first");
+});
+
 test("#204: a missing inherited raw denies recall without disabling other sessions", async t => {
   const x = await setup(t);
   if (x.engine.answeredRoute == null) return t.skip("requires V4 fork data");
