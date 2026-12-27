@@ -6,6 +6,8 @@ import { validArchiveId, validId } from "./penro-ids.js";
 import { loadArchive } from "./penro-vault.js";
 
 const maxChars = 200000;
+// At most three UTF-8 bytes per UTF-16 code unit (a surrogate pair uses four).
+const maxArchiveBytes = maxChars * 3;
 const token = id => validId(id) && id.length <= 80;
 const revision = n => Number.isSafeInteger(n) && n >= 0;
 
@@ -319,11 +321,12 @@ function tables(raw) {
   if (!text.startsWith("{")) return;
   const fields = jsonFields(text);
   if (fields) {
-    const data = new Map();
+    const data = new Map(), scalars = new Map();
     for (const [path, { start, end }] of fields) {
       if (text[start] === "[") data.set(path, rows(text.slice(start, end)));
+      else scalars.set(path, text.slice(start, end));
     }
-    if (data.size) return { kind: "object", data };
+    if (data.size) return { kind: "object", data, scalars };
     return;
   }
   const lines = text.split("\n");
@@ -335,6 +338,7 @@ function tables(raw) {
 }
 
 const fieldThreshold = 192;
+const maxItems = 24;
 
 // For unequal edit spans, position alone cannot identify a predecessor.
 // Compare the literal layout (including units and strings), masking only
@@ -368,7 +372,7 @@ function alignRows(previous, current) {
 
 // A path identifies a literal in the current row, never an object across
 // reads. Report numbers only, and only at unambiguous corresponding paths.
-function changedNumbers(before, after, shifted, add) {
+function* changedNumbers(item, before, after, shifted) {
   const a = jsonFields(before, true), b = jsonFields(after, true);
   if (!a || !b) return;
   if (shifted) {
@@ -384,44 +388,94 @@ function changedNumbers(before, after, shifted, add) {
     const old = a.get(path);
     if (!old || !/[-0-9]/.test(after[start]) || !/[-0-9]/.test(before[old.start])) continue;
     const value = after.slice(start, end);
-    if (value !== before.slice(old.start, old.end) && !add(path.slice(1) + " " + value)) break;
+    if (value !== before.slice(old.start, old.end)) yield { item, field: path.slice(1) + " " + value };
   }
 }
 
-// Bound the worker response separately from the host token budget. Keep
-// smaller field alternatives for rows that the actual meter might reject.
-function currentRows(groups) {
-  let count = 0, size = 0, alternatives = 0;
+// Only send current literals. A scalar is context, not metadata inferred from
+// its name. Prioritize new/changed fields, then short, unchanged context.
+function envelope(previous, current) {
+  const required = [], optional = [];
+  let missing = false;
+  for (const key of previous.keys()) if (!current.has(key)) missing = true;
+  for (const [path, value] of current) {
+    const changed = previous.get(path) !== value;
+    (changed ? required : optional).push({ path, value });
+  }
+  const order = (a, b) => a.value.length - b.value.length || byPath(a, b);
   const items = [];
-  for (const { base, edits, offset, path } of groups) {
-    for (const { start, current, remove, insert } of edits) {
-      count += insert.length;
-      if (items.length === 24) continue;
-      const shifted = remove !== insert.length;
-      const aligned = shifted && remove > 0 && alternatives < 24 && insert.some(row => row.length > fieldThreshold)
-        ? alignRows(base.slice(start, start + remove), insert) : undefined;
-      for (const [i, literal] of insert.entries()) {
-        if (items.length === 24) break;
-        const place = offset ? `line ${offset + current + i}` : `${path}[${current + i}]`;
-        const item = { place, fields: [] };
-        items.push(item);
-        if (literal.length <= 1024 && size + literal.length <= 4096) {
-          item.line = place + " " + literal;
-          size += literal.length;
-        }
-        const previous = shifted ? aligned?.get(i) : base[start + i];
-        if (literal.length > fieldThreshold && previous != null && alternatives < 24) {
-          changedNumbers(previous, literal, shifted, field => {
-            if (field.length > 1024 || size + field.length > 8192) return true;
-            item.fields.push(place + field);
-            size += field.length;
-            return ++alternatives < 24;
-          });
-        }
-      }
+  let size = 0;
+  for (const { path, value } of [...required.sort(order), ...optional.sort(order)]) {
+    const changed = previous.get(path) !== value;
+    const line = `${changed ? "Field" : "Context"} ${path} ${value}`;
+    if (line.length > 1024 || size + line.length > 4096 || items.length >= maxItems) {
+      if (changed) missing = true;
+      continue;
+    }
+    size += line.length;
+    items.push({ place: path, line, primary: changed });
+  }
+  return { items, changed: required.length > 0, missing };
+}
+
+function byPath(a, b) {
+  return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+}
+
+function* changedRows({ base, edits, offset, path }) {
+  let primary = true;
+  for (const { start, current, remove, insert } of edits) {
+    const shifted = remove !== insert.length;
+    const aligned = shifted && remove > 0 && insert.some(row => row.length > fieldThreshold)
+      ? alignRows(base.slice(start, start + remove), insert) : undefined;
+    for (const [i, literal] of insert.entries()) {
+      const place = offset ? `line ${offset + current + i}` : `${path}[${current + i}]`;
+      const previous = shifted ? aligned?.get(i) : base[start + i];
+      yield { place, literal, previous, shifted, primary };
+      primary = false;
     }
   }
-  return { items, count };
+}
+
+// Apply the worker limits after interleaving both rows and their fallback
+// fields. A single busy table (or a single wide row) must not take all slots.
+function* roundRobin(sources) {
+  const active = new Set(sources);
+  while (active.size) {
+    for (const source of active) {
+      const result = source.next();
+      if (result.done) active.delete(source);
+      else yield result.value;
+    }
+  }
+}
+
+function currentRows(groups) {
+  let count = 0, size = 0, alternatives = 0, omitted;
+  const items = [], streams = [], fields = [];
+  for (const group of groups.sort(byPath)) {
+    const n = group.edits.reduce((sum, edit) => sum + edit.insert.length, 0);
+    count += n;
+    if (n && streams.length <= maxItems) streams.push(changedRows(group));
+  }
+  for (const { place, literal, previous, shifted, primary } of roundRobin(streams)) {
+    if (items.length === maxItems) { omitted = place; break; }
+    const item = { place, primary, fields: [] };
+    items.push(item);
+    if (literal.length <= 1024 && size + literal.length <= 4096) {
+      item.line = place + " " + literal;
+      size += literal.length;
+    }
+    if (literal.length > fieldThreshold && previous != null)
+      fields.push(changedNumbers(item, previous, literal, shifted));
+  }
+  for (const { item, field } of roundRobin(fields)) {
+    if (field.length > 1024 || size + field.length > 8192) continue;
+    item.fields.push(item.place + field);
+    size += field.length;
+    if (++alternatives === maxItems) break;
+  }
+  return { items, count, omitted };
 }
 
 function observedText(before, after, file) {
@@ -431,10 +485,11 @@ function observedText(before, after, file) {
   const groups = [];
   // Compare each exact path independently. A missing table or a changed
   // short vector cannot invalidate verified observations of its siblings.
-  let skipped = a.data.size !== b.data.size, fewer = 0;
+  let skipped = a.data.size !== b.data.size, fewer = 0, matched = false;
   for (const [path, values] of b.data) {
     const base = a.data.get(path);
     if (!base || !values) { skipped = true; continue; }
+    matched = true;
     const edits = differences(base, values);
     if (!edits.length) continue;
     const rebuilt = splice(base, edits);
@@ -444,10 +499,12 @@ function observedText(before, after, file) {
     fewer += base.length - values.length;
     groups.push({ base, edits, path, offset: file?.b.offset });
   }
-  if (!groups.length) return;
+  if (!matched) return;
+  const fields = b.scalars && envelope(a.scalars, b.scalars);
+  if (!groups.length && !fields?.changed) return;
   const header = "Current rows vs previous observation (not a version claim)." +
     (fewer > 0 ? ` ${fewer} fewer rows.` : "");
-  return { header, skipped, ...currentRows(groups) };
+  return { header, skipped: skipped || fields?.missing, context: fields?.items, ...currentRows(groups) };
 }
 
 function declaredText(request, changes, original) {
@@ -463,25 +520,60 @@ function declaredText(request, changes, original) {
 
 export function priceNotice(candidate, estimate, fallback) {
   if (!candidate) return fallback;
-  const { header, items, count, full } = candidate;
+  const { header, items, count, full, context = [] } = candidate;
   if (full && estimate(full) <= 256) return full;
   const shown = [];
   const warning = "Partial; read the current archive for omitted changes.";
+  const price = lines => estimate([header, warning, ...lines].join("\n"));
   const show = line => {
-    if (!line || estimate([header, warning, ...shown, line].join("\n")) > 256) return false;
+    if (!line || price([...shown, line]) > 256) return false;
     shown.push(line);
     return true;
   };
   let partial = candidate.declared || candidate.skipped || items.length !== count;
-  const omitted = [];
-  for (const { place, line, fields } of items) {
-    if (show(line)) continue;
-    partial = true;
-    const previous = shown.length;
-    for (const field of fields) show(field);
-    if (shown.length === previous) omitted.push(place);
+  const leaders = [...context, ...items].filter(item => item.primary);
+  // Give each table and changed scalar a turn before filling in detail. If
+  // full rows compete, offer a shorter exact field rather than crowding out
+  // another path. Only the host has the meter used to make that decision.
+  const first = item => item.line ?? item.fields[0];
+  const compact = price(leaders.map(first)) > 256;
+  const choices = leaders.map(item => {
+    const field = item.fields?.[0];
+    const line = compact && field && (!item.line || estimate(field) < estimate(item.line)) ? field : first(item);
+    return { item, line, cost: compact && line ? estimate(line) : 0 };
+  });
+  if (compact) choices.sort((a, b) => a.cost - b.cost);
+  const deferred = [];
+  const location = item => (item.fields ? "First omitted row: " : "Omitted field: ") + item.place;
+  let gap;
+  for (const { item, line } of choices) {
+    if (!show(line)) { gap ??= location(item); partial = true; continue; }
+    if (line !== item.line) { partial = true; deferred.push(...item.fields.slice(1)); }
   }
-  if (omitted.length) show("First omitted row: " + omitted[0]);
+  for (const item of context) if (!item.primary) show(item.line);
+  for (const line of deferred) show(line);
+  const tail = [];
+  for (const item of items) {
+    if (item.primary) continue;
+    const start = shown.length;
+    if (!show(item.line)) {
+      partial = true;
+      for (const field of item.fields) show(field);
+    }
+    if (shown.length === start) gap ??= location(item);
+    else tail.push({ start, gap: gap ?? location(item) });
+  }
+  if (candidate.omitted) gap ??= "First omitted row: " + candidate.omitted;
+  // Making room for a pointer can move the gap earlier. Reprice at whole
+  // row boundaries and keep the evidence if the pointer itself cannot fit.
+  if (gap) {
+    tail.push({ start: shown.length, gap });
+    for (const { start, gap } of tail.reverse()) {
+      if (price([...shown.slice(0, start), gap]) > 256) continue;
+      shown.splice(start, shown.length - start, gap);
+      break;
+    }
+  }
   const text = [header, ...(partial ? [warning] : []), ...shown].join("\n");
   if (estimate(text) <= 256) return text;
   return fallback;
@@ -493,11 +585,13 @@ export function revisionText(sessionKey, request, text) {
   const { base, seq, start, preview } = request;
   let before = request.inline;
   if (preview) {
-    const { record, text: raw } = loadArchive({ id: sessionKey }, "ingress:" + base.callId, 256 * 1024);
+    const { record, text: raw } = loadArchive({ id: sessionKey }, "ingress:" + base.callId, maxArchiveBytes);
     if (!Number.isSafeInteger(record.resultFrom) || record.resultFrom <= start || record.resultFrom > seq ||
         record.previewSha256 !== preview) return;
     before = raw;
   }
+  if (typeof before !== "string" || before.length > maxChars || !before.isWellFormed() ||
+      text.length > maxChars || !text.isWellFormed()) return;
   if (request.observation) return observedText(before, text, request.file);
   const original = rows(before), edits = verifiedEdits(original, text);
   if (edits) return declaredText(request, edits, original);

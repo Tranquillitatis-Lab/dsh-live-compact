@@ -2128,6 +2128,108 @@ test("table revisions: nested arrays use exact paths and preserve both distant c
   assert.doesNotMatch(skip.view, /observation|-12[.]875/);
 });
 
+test("table revisions: outer scalars stay with the row, including changed units and exact numeric context", async t => {
+  const x = await setup(t);
+  x.begin("继续建塔");
+  x.notice({ contextWindow: 32000 });
+  const make = (n, unit, origin) => `{"a.b":{"basis":${origin}},"a":{"b":{"basis":-0}},` +
+    `"measure":"${unit}","snapshot":9007199254740993,"parts":${encodeRows(revisionRows(n))}}`;
+  await revisionResult(x, "old", make("-12.875", "mm", "-300.1250"));
+  const raw = make("240.5000", "cm", "317.1250");
+  const { view } = await revisionResult(x, "now", raw);
+  for (const literal of ['$["measure"] "cm"', '$["a.b"]["basis"] 317.1250', '$["a"]["b"]["basis"] -0',
+    '$["snapshot"] 9007199254740993', '$["parts"][731] ' + revisionRows("240.5000")[731]])
+    assert.ok(view.includes(literal), literal);
+  assert.doesNotMatch(view, /"mm"|-300[.]1250|-12[.]875|9007199254740992|Table delta/);
+  const read = await x.context({ action: "read", target: "now", column: raw.indexOf("317.1250"), limit: 1 });
+  assert.ok(read.lines[0].text.startsWith("317.1250"));
+  const scalar = await revisionResult(x, "scalar", make("240.5000", "m", "3.171250e+2"));
+  assert.ok(scalar.view.includes('$["measure"] "m"') && scalar.view.includes('$["a.b"]["basis"] 3.171250e+2'));
+  assert.doesNotMatch(scalar.view, /"cm"|317[.]1250|Table delta/);
+});
+
+test("table revisions: outer scalars cannot revive absent values or manufacture ambiguous paths", async () => {
+  const { revisionText, priceNotice } = await import("../penro-revisions.js");
+  const before = '{"label":"previous","rows":[1,2,3,4,5]}';
+  const hint = raw => priceNotice(revisionText("test", { inline: before, observation: true }, raw), s => Math.ceil(s.length / 4));
+  const fresh = hint('{"u":null,"flag":false,"rows":[1,2,3,4,6]}');
+  assert.ok(fresh.includes('$["u"] null') && fresh.includes('$["flag"] false'));
+  assert.doesNotMatch(fresh, /previous"/);
+  assert.match(fresh, /partial|absent|missing/i);
+  assert.equal(hint('{"unit":"m","\\u0075nit":"mm","rows":[1,2,3,4,6]}'), undefined);
+  assert.equal(hint('{"unit":"m","renamed":[1,2,3,4,6]}'), undefined);
+  const big = hint(`{"label":"unfit-${"z".repeat(3000)}","rows":[1,2,3,4,6]}`);
+  assert.match(big, /partial/i);
+  assert.ok(big.includes('$["rows"][4] 6'));
+  assert.doesNotMatch(big, /unfit-|"previous"/);
+});
+
+test("table revisions: fair coverage is independent of key order before worker and host limits", async () => {
+  const { revisionText, priceNotice } = await import("../penro-revisions.js");
+  const source = (reverse, updated) => {
+    const marks = Array.from({ length: 500 }, (_, i) => `{"k":${i},"m":${updated && i >= 212 && i < 242 ? i + ".2500" : i}}`);
+    const entries = [`"marks":${encodeRows(marks)}`, `"parts":${encodeRows(revisionRows(updated ? "240.5000" : "-12.875"))}`];
+    return `{"unit":"${updated ? "cm" : "mm"}",${(reverse ? entries.reverse() : entries).join(",")}}`;
+  };
+  for (const meter of [s => Math.ceil(s.length / 4), s => Math.ceil(s.length / 2)]) {
+    const hints = [false, true].map(reverse => {
+      const request = { inline: source(reverse, false), observation: true };
+      const result = priceNotice(revisionText("test", request, source(reverse, true)), meter);
+      assert.ok(result.includes('$["parts"][731] ' + revisionRows("240.5000")[731]));
+      assert.ok(result.includes('$["marks"][212]') && result.includes('$["unit"] "cm"'));
+      assert.match(result, /partial/i);
+      assert.doesNotMatch(result, /"mm"|-12[.]875|Table delta/);
+      assert.ok(meter(result) <= 256);
+      return result;
+    });
+    assert.equal(hints[0], hints[1]);
+  }
+});
+
+test("table revisions: long rows share field slots across paths and point to the first actual gap", async () => {
+  const { revisionText, priceNotice } = await import("../penro-revisions.js");
+  const price = s => Math.ceil(s.length / 3);
+  const compare = make => priceNotice(revisionText("test", { observation: true, inline: make(false) }, make(true)), price);
+  const wide = (changed, edits) => {
+    const values = Array.from({ length: 480 }, (_, i) => changed && i < edits ? i + ".7500" : i);
+    return `[0,1,2,3,{"x":[${values}],"h":${changed ? "240.5000" : "-12.875"}},5,6,7,8]`;
+  };
+  const hint = compare(now => `{"a":${wide(now, 32)},"z":${wide(now, 0)}}`);
+  assert.ok(hint.includes('$["a"][4]["x"][0] 0.7500') && hint.includes('$["z"][4]["h"] 240.5000'));
+  assert.ok(price(hint) <= 256);
+  const crowded = compare(now => JSON.stringify({
+    x: Array.from({ length: 150 }, (_, i) => ({ key: i, n: now && i < 30 ? i + 0.25 : i })), u: now ? "cm" : "mm",
+  }));
+  const last = [...crowded.matchAll(/\$\["x"\]\[(\d+)\] \{/g)].at(-1);
+  assert.ok(crowded.includes(`omitted row: $["x"][${Number(last[1]) + 1}]`));
+  assert.ok(price(crowded) <= 256);
+});
+
+test("table revisions: UTF-8 archives compare through the character limit, never beyond it", async t => {
+  const x = await setup(t);
+  x.begin("继续");
+  x.notice({ contextWindow: 32000 });
+  const make = (value, char, length) => {
+    const rows = revisionRows(value);
+    rows[0] = '"' + char.repeat(length - encodeRows(rows).length + rows[0].length - 2) + '"';
+    const text = encodeRows(rows);
+    assert.equal(text.length, length);
+    return text;
+  };
+  const big = make("-12.875", "零", 200000);
+  assert.ok(Buffer.byteLength(big) > 256 * 1024);
+  await revisionResult(x, "big", big);
+  const now = make("240.5000", "零", 200000);
+  const { view } = await revisionResult(x, "now", now);
+  assert.match(view, /previous observation/);
+  assert.ok(view.includes(revisionRows("240.5000")[731]));
+  const page = await x.context({ action: "read", target: "now", column: now.indexOf("240.5000"), limit: 1 });
+  assert.ok(page.lines[0].text.startsWith("240.5000"));
+  await revisionResult(x, "over", make("-12.875", "x", 200001));
+  const after = await revisionResult(x, "after", make("406.2500", "x", 200000));
+  assert.doesNotMatch(after.view, /previous observation|406[.]2500/);
+});
+
 test("table revisions: changes to sibling arrays do not hide an independently matched path", async t => {
   const x = await setup(t);
   x.begin("继续");
