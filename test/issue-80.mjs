@@ -6601,21 +6601,43 @@ test("Round 25 invariants: digest-certified .wx blocks extending complete/empty 
   // Add non-replace PRUNE_MARKER so inspectVisibleSurface needs the original text:
   const longData7 = f7.session.eventAt(f7.longRound[1]).data;
   f7.add("tool/result", { ...longData7, message: { ...longData7.message, content: [{ type: "text", text: PRUNE_MARKER }] } }, 100);
-  let openCallsForRaw7 = 0;
-  const origOpen7 = fs.openSync;
-  const openM7 = t.mock.method(fs, "openSync", (p, ...rest) => {
-    if (String(p).endsWith(rawName("long"))) openCallsForRaw7 += 1;
-    return origOpen7(p, ...rest);
+  // Other tests can create siblings in tmpdir mid-read. Control only that
+  // directory clock, not identities, links, the Shadow root or its children.
+  const shared = fs.statSync(dirname(h7.root), { bigint: true });
+  const { openSync, statSync, lstatSync } = fs;
+  let opens = 0, churn = false;
+  const clock = original => (path, options) => {
+    const entry = original(path, options);
+    if (entry?.dev === shared.dev && entry.ino === shared.ino) {
+      entry.ctimeNs = shared.ctimeNs + (churn && opens > 0 ? 1n : 0n);
+    }
+    return entry;
+  };
+  const statHook = t.mock.method(fs, "statSync", clock(statSync));
+  const lstatHook = t.mock.method(fs, "lstatSync", clock(lstatSync));
+  const openHook = t.mock.method(fs, "openSync", (path, ...args) => {
+    if (String(path).endsWith(rawName("long"))) opens++;
+    return openSync(path, ...args);
   });
   syncBuiltinESMExports();
   try {
     eng7.recoverVisibleRaw(f7.session);
+    assert.equal(opens, 1, "stable recovery must not reopen raw via verifiedRaw");
+    assert.equal(eng7.rawSeen.get(eng7.rawKey(f7.session, "long"))?.ok, true);
+    if (process.platform !== "linux") {
+      const { engine } = h7.engine({}, "local");
+      churn = true;
+      opens = 0;
+      engine.recoverVisibleRaw(f7.session);
+      assert.equal(opens, 2, "one higher ancestor change discards exactly one read");
+      assert.equal(engine.rawSeen.get(engine.rawKey(f7.session, "long"))?.ok, true);
+    }
   } finally {
-    openM7.mock.restore();
+    openHook.mock.restore();
+    statHook.mock.restore();
+    lstatHook.mock.restore();
     syncBuiltinESMExports();
   }
-  assert.equal(openCallsForRaw7, 1, "cold recovery must open raw file only once without reopening via verifiedRaw");
-  assert.equal(eng7.rawSeen.get(eng7.rawKey(f7.session, "long"))?.ok, true);
   // Symlink passed directly to verifiedRaw must be rejected via O_NOFOLLOW without following!
   const symTarget7 = join(h7.root, "outside-verified.txt");
   writeFileSync(symTarget7, longText7, { mode: 0o600 });
