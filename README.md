@@ -510,7 +510,7 @@ STEP-5 较 1.1.22 多用 2,209.3 秒，其中首个计时流块到助手消息�
 ```yaml
 responsesCompactionRoutes:
   - provider: your-provider
-    model: gpt-6.3-astra
+    model: your-model
     compactThreshold: 100000
 ```
 
