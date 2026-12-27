@@ -886,13 +886,15 @@ export class PenroSessionController {
         this.detachedRepeatStep = this.steps;
       } else this.afterStep();
     }
+    if (this.policy.settings.preset !== "paper-v1") {
+      const tables = retainedTables(session, measurement, this.contextWindow);
+      for (const group of groups) if (group.seqs.some(seq => tables.has(seq))) group.foldable = false;
+    }
     this.grant = null;
     this.requestSeq = session.seq;
     this.requestStep = this.steps;
     this.requestGeneration = session.surface.contentGeneration;
     try {
-      const tables = this.policy.settings.preset === "paper-v1" ? new Set() : retainedTables(session, measurement, this.contextWindow);
-      for (const group of groups) if (group.seqs.some(seq => tables.has(seq))) group.foldable = false;
       return this.offer(agent, options, groups, measurement.totalTokens, { prior, retry, repeat });
     } finally {
       // Only a delivered replacement takes over the original invitation.
