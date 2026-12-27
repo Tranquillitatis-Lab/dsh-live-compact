@@ -4,6 +4,7 @@ import { recordHybridStats, shadowDirectory } from "./shadow.js";
 import { randomUUID } from "node:crypto";
 import { archiveBatch, loadArchive, readArchive } from "./penro-vault.js";
 import { inheritedSource } from "./penro-inheritance.js";
+import { linkedEvidence } from "./penro-evidence.js";
 import { archiveTarget, validArchiveId } from "./penro-ids.js";
 import { fidelityContract, resolvePreset } from "./penro-presets.js";
 import { collectReadTargets, failedCalls, ptcDispatches, readTargets } from "./penro-read-targets.js";
@@ -800,6 +801,15 @@ export class PenroSessionController {
         }
         if (!origin) throw error;
         throw Error("Inherited archive unavailable: missing or unverifiable original, or invalid read range");
+      }
+      if (!origin && this.policy.settings.preset === "experimental") {
+        const evidence = linkedEvidence(session, args, page, this.estimate);
+        if (evidence) {
+          page.evidence = evidence;
+          this.recordReread(evidence.target);
+          this.log("recall", { target: args.target });
+          return page;
+        }
       }
       if (this.policy.settings.preset === "latest") {
         if (source?.startsWith("ingress:")) this.recordReread(source);

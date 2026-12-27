@@ -99,14 +99,14 @@ function visibleIndex(session) {
   return rows.join("\n") || "No visible Live Compact checkpoints.";
 }
 
-function readPrivate(root, dir, path) {
+function readPrivate(root, dir, path, cap = Infinity) {
   for (const folder of [root, dir]) {
     if (!fs.lstatSync(folder).isDirectory()) denied();
     tightenShadow(folder, "dir");
   }
   const parent = directoryIdentity(dir);
   const entry = fs.lstatSync(path);
-  if (!entry.isFile() || entry.nlink !== 1 || entry.size > shadowMaxBytes()) denied();
+  if (!entry.isFile() || entry.nlink !== 1 || entry.size > Math.min(cap, shadowMaxBytes())) denied();
   tightenShadow(path, "file");
   const fd = fs.openSync(
     path,
@@ -198,9 +198,9 @@ function commitArchiveBatch(session, items, getProtection, verify) {
 // or any part of its log after the fork. This marker is not a tool argument.
 const inheritedEvent = Symbol("inherited event");
 
-export function loadArchive(session, target) {
+export function loadArchive(session, target, cap) {
   const { root, dir, sid, file, meta } = location(session, target);
-  const record = JSON.parse(readPrivate(root, dir, meta));
+  const record = JSON.parse(readPrivate(root, dir, meta, cap));
   if (record.sid !== sid || record.target !== target) denied();
   const event = session[inheritedEvent];
   if (event && target.startsWith("ingress:")) {
@@ -210,9 +210,23 @@ export function loadArchive(session, target) {
     if (!Number.isSafeInteger(record.resultFrom) || record.resultFrom < 0 || record.resultFrom > event.seq ||
         record.previewSha256 !== digest(preview)) denied();
   }
-  const text = readPrivate(root, dir, file);
+  const text = readPrivate(root, dir, file, cap);
   if (record.bytes !== Buffer.byteLength(text) || record.sha256 !== digest(text)) denied();
   return { record, text };
+}
+
+// Resolve only the original result associated with the admitted preview.
+// A repeated ID quoting the same preview is not a second source.
+export function loadBoundIngress(session, event) {
+  const id = event.data.message.toolCallId;
+  const bound = { id: session.id, [inheritedEvent]: event };
+  const { text, record } = loadArchive(bound, "ingress:" + id, 256 * 1024);
+  if (event.seq - record.resultFrom > 64) denied();
+  for (let i = record.resultFrom; i < event.seq; i++) {
+    const previous = session.eventAt(i);
+    if (!previous || (previous.type === "tool/result" && previous.data.message.toolCallId === id)) denied();
+  }
+  return text;
 }
 
 function lookup(session, target, resultSeq) {
