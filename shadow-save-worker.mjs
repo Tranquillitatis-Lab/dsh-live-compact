@@ -52,6 +52,17 @@ let reclaimGate = null;
 async function handle(id, payload) {
   if (!managed) registerSelfWorkerOwner();
   try {
+    if (managed && payload.operation === "table-change") {
+      const { shadow, cap, sessionKey, body, request } = normalizeShadowBody(payload);
+      if (shadow !== shadowDirectory() || cap !== shadowMaxBytes() || shadowAccessFused()) {
+        parentPort.postMessage({ id, ok: true });
+      } else {
+        const { revisionText } = await import("./penro-revisions.js");
+        const result = revisionText(sessionKey, request, typeof body === "string" ? body : body.toString("utf8"));
+        parentPort.postMessage({ id, ok: true, result });
+      }
+      return;
+    }
     const normalized = normalizeShadowBody(payload);
     const result = normalized.operation === "ingress" || normalized.operation === "ingress-metrics"
       ? await ingressTask(normalized) : saveShadowTransaction(normalized);

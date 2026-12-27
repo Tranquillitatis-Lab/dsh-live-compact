@@ -1927,6 +1927,698 @@ test("hybrid: ingress keeps the actual shell exit status at the preview boundary
   }
 });
 
+async function revisionResult(x, id, raw, table, name = "table_source", opts = {}) {
+  const { createAssistantMessage, createToolResultMessage } = await import("@deepseek-ai/dsh-llm");
+  const pair = x.nextStep();
+  const meta = opts.meta ?? (table ? { liveCompact: { table } } : {});
+  const args = opts.args ?? {};
+  const call = { name, arguments: JSON.stringify(args) };
+  x.append("step/start", pair);
+  x.append("assistant/message", { ...pair, stream: [], message: createAssistantMessage({
+    source: x.agent.options, content: [{ type: "tool-call", id, ...call }],
+  }) }, { surfaceOp: "append" });
+  const start = x.append("tool/call", { ...pair, callId: id, ...call });
+  for (const [i, child] of (opts.children ?? []).entries()) {
+    const dispatch = { rootCallId: id, parentCallId: id, subCallId: id + ":ptc:" + i, ...child };
+    x.append("tool/ptc-dispatch-start", dispatch);
+    x.append("tool/ptc-dispatch", { ...dispatch, isError: false, content: [block(raw)] });
+  }
+  const response = await ingress(x, id, raw, name, { exec: { arguments: args }, result: { meta, value: opts.value } });
+  const content = response.content ?? [block(raw)];
+  const result = x.append("tool/result", { ...pair, meta, message: createToolResultMessage({
+    callId: id, content, isError: false,
+  }) }, { surfaceOp: "append", sourceEventSeqs: [start.seq] });
+  x.append("step/end", pair);
+  return { seq: result.seq, view: content.map(b => b.text).join("\n") };
+}
+
+const revisionRows = value => Array.from({ length: 1600 }, (_, i) =>
+  `{"k":"row-${i}","n":${i === 731 ? value : i / 7},"id":9007199254740993}`);
+const tableV = (revision, extra) => ({ version: 1, id: "assembly", revision, ...extra });
+const encodeRows = rows => "[" + rows.join(",") + "]";
+
+test("table revisions: only a proven predecessor can supply an exact edit, full originals remain independent", async t => {
+  const x = await setup(t);
+  x.begin("Continue");
+  x.notice({ contextWindow: 32000 });
+  const first = revisionRows("-12.875"), second = revisionRows("240.500");
+  const old = await revisionResult(x, "old", encodeRows(first), tableV(1));
+  const next = await revisionResult(x, "next", encodeRows(second), tableV(2, { base: { callId: "old", revision: 1 } }));
+  assert.ok(next.view.includes("assembly@2"));
+  assert.ok(next.view.includes("assembly@1"));
+  assert.ok(next.view.includes(second[731]));
+  assert.ok(!next.view.includes("-12.875"));
+  assert.ok(x.controller().estimate(next.view) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+  for (const [id, rows] of [["old", first], ["next", second]]) {
+    const column = encodeRows(rows).indexOf(rows[731]);
+    const read = await x.context({ action: "read", target: id, column, limit: 1 });
+    assert.ok(read.lines[0].text.startsWith(rows[731]));
+  }
+  const wrong = await revisionResult(x, "stale", encodeRows(first), tableV(3, { base: { callId: "old", revision: 1 } }));
+  assert.doesNotMatch(wrong.view, /Table delta/);
+  assert.match(wrong.view, /unverified/i);
+  assert.ok(old.seq < next.seq);
+});
+
+test("table revisions: stale dependencies invalidate the comparison and another producer is not a base", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const data = encodeRows(revisionRows("0"));
+  const dep = { id: "foundation", revision: 1, callId: "floor1" };
+  await revisionResult(x, "floor1", "[0]", { version: 1, id: "foundation", revision: 1 });
+  await revisionResult(x, "a", data, tableV(1, { dependsOn: [dep] }));
+  await revisionResult(x, "floor2", "[1]", { version: 1, id: "foundation", revision: 2 });
+  const stale = await revisionResult(x, "b", data, tableV(2, { base: { callId: "a", revision: 1 }, dependsOn: [dep] }));
+  assert.match(stale.view, /dependency.*unverified/i);
+  assert.doesNotMatch(stale.view, /Table delta/);
+  const other = await revisionResult(x, "c", data, tableV(3, { base: { callId: "b", revision: 2 } }), "other_source");
+  assert.doesNotMatch(other.view, /Table delta/);
+});
+
+test("table revisions: follow a bounded dependency chain and reject a superseded grandparent", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const parent = { version: 1, id: "ground", revision: 1 };
+  await revisionResult(x, "g1", "[0]", parent);
+  const ref = { id: "joint", revision: 1, callId: "j1" };
+  await revisionResult(x, "j1", "[1]", { version: 1, id: ref.id, revision: 1,
+    dependsOn: [{ id: parent.id, revision: 1, callId: "g1" }] });
+  const a = encodeRows(revisionRows("-0")), b = encodeRows(revisionRows("-1.25"));
+  await revisionResult(x, "v1", a, tableV(1, { dependsOn: [ref] }));
+  const current = await revisionResult(x, "v2", b, tableV(2, { base: { revision: 1, callId: "v1" }, dependsOn: [ref] }));
+  assert.match(current.view, /Table delta/);
+  await revisionResult(x, "g2", "[1]", { ...parent, revision: 2 });
+  const changed = await revisionResult(x, "v3", a, tableV(3, { base: { revision: 2, callId: "v2" }, dependsOn: [ref] }));
+  assert.match(changed.view, /dependency.*unverified/i);
+  assert.doesNotMatch(changed.view, /Table delta/);
+});
+
+test("table revisions: missing archive or a racing edit cannot publish a stale delta", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const full = encodeRows(revisionRows("240.500"));
+  await revisionResult(x, "base", encodeRows(revisionRows("-0")), tableV(1));
+  const dir = sessionDir(shadowDirectory(), x.session.id);
+  const raw = fs.readdirSync(dir).find(n => n.startsWith("ingress-") && n.endsWith(".raw"));
+  fs.appendFileSync(join(dir, raw), "!");
+  const second = await revisionResult(x, "second", full, tableV(2, { base: { revision: 1, callId: "base" } }));
+  assert.match(second.view, /unverified/i);
+  assert.doesNotMatch(second.view, /Table delta/);
+  assert.ok((await x.context({ action: "read", target: "second", column: full.indexOf("240.500"), limit: 1 })).lines[0].text.startsWith("240.500"));
+  const change = x.engine.tableChange.bind(x.engine);
+  t.mock.method(x.engine, "tableChange", async (...args) => {
+    const notice = await change(...args);
+    x.append("request/header", { header: { config: x.agent.options }, reason: "series" });
+    return notice;
+  });
+  const third = await revisionResult(x, "third", full, tableV(3, { base: { revision: 2, callId: "second" } }));
+  assert.equal(third.view, full);
+});
+
+test("table revisions: ambiguous IDs, unsupported metadata and missing bases never imply an update", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const raw = encodeRows(revisionRows("-0"));
+  await revisionResult(x, "one", raw, tableV(1));
+  const plain = await revisionResult(x, "same-shape", raw, undefined);
+  assert.doesNotMatch(plain.view, /Table delta|predecessor unverified/);
+  const base = { callId: "one", revision: 1 };
+  for (const [i, decl] of [tableV(2, { base, version: 9 }), tableV(2, { base: { ...base, callId: "missing" } }),
+    tableV(3, { base, dependsOn: [{ ...base, id: "assembly" }] })].entries()) {
+    const result = await revisionResult(x, "bad-" + i, raw, decl);
+    assert.doesNotMatch(result.view, /Table delta/);
+  }
+});
+
+test("table revisions: separated edits retain both current rows with or without declarations", async t => {
+  const first = revisionRows("-12.875"), second = revisionRows("240.5000");
+  second[1400] = second[1400].replace("200,", "209.50,");
+  for (const declared of [false, true]) {
+    const x = await setup(t);
+    x.begin("继续建塔");
+    x.notice({ contextWindow: 32000 });
+    await revisionResult(x, "old", encodeRows(first), declared ? tableV(1) : undefined);
+    const meta = declared ? tableV(2, { base: { callId: "old", revision: 1 } }) : undefined;
+    const { view } = await revisionResult(x, "new", encodeRows(second), meta);
+    for (const i of [731, 1400]) {
+      assert.ok(view.includes(second[i]), `missing row ${i}, declared=${declared}`);
+      assert.ok(!view.includes(first[i]));
+    }
+    assert.equal(view.includes("Table delta"), declared);
+    if (!declared) assert.match(view, /observation.*not a version/i);
+    assert.ok(x.controller().estimate(view) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+    const page = await x.context({ action: "read", target: "new", column: encodeRows(second).indexOf(second[1400]), limit: 1 });
+    assert.ok(page.lines[0].text.startsWith(second[1400]));
+  }
+});
+
+test("table revisions: ordinary calls never borrow a different source, scope, or invalid declaration", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const old = encodeRows(revisionRows("0")), next = encodeRows(revisionRows("42.5000"));
+  const send = (id, body, name, args, table) => revisionResult(x, id, body, table, name, { args });
+  await send("first", old, "mcp__cad__list", { file: "a", offset: 0 });
+  const other = await send("other", next, "mcp__cad__other", { file: "a", offset: 0 });
+  const page = await send("page", next, "mcp__cad__list", { file: "a", offset: 1 });
+  const file = await send("file", next, "mcp__cad__list", { file: "b", offset: 0 });
+  const invalid = await send("invalid", next, "mcp__cad__list", { file: "b", offset: 0 }, { version: 2 });
+  for (const { view } of [other, page, file, invalid]) assert.doesNotMatch(view, /Table delta|observation|42[.]5000/);
+  const same = await send("another", old, "plain_table", { file: "c", offset: 0 });
+  const comparable = await send("matching", next, "plain_table", { offset: 0, file: "c" });
+  assert.doesNotMatch(same.view, /observation/i);
+  assert.match(comparable.view, /42[.]5000/);
+  assert.doesNotMatch(comparable.view, /Table delta|assembly@|"file":"c"/);
+});
+
+test("table revisions: multiple insertions and deletions reconstruct in base coordinates", async () => {
+  const { tableDelta, applyDelta } = await import("../penro-revisions.js");
+  const before = revisionRows("-0");
+  const after = before.slice();
+  after.splice(1411, 2);
+  after.splice(721, 1, '{"z":1.20e-5,"z":-0}');
+  after.splice(102, 0, '[1,2,3]', '"quoted, ]"');
+  const changes = tableDelta(encodeRows(before), encodeRows(after));
+  assert.equal(changes.length, 3);
+  assert.equal(applyDelta(encodeRows(before), changes), encodeRows(after));
+  assert.ok(changes.every(edit => edit.insert.length <= 2));
+});
+
+test("table revisions: nested arrays use exact paths and preserve both distant current values", async t => {
+  const x = await setup(t);
+  x.begin("Next step");
+  x.notice({ contextWindow: 32000 });
+  const emit = (id, a, b) => {
+    const raw = `{"a.b":{"组":${encodeRows(a)}},"a":{"b":{"组":${encodeRows(b)}}}}`;
+    assert.equal(JSON.parse(raw)["a.b"]["组"].length, a.length);
+    return revisionResult(x, id, raw);
+  };
+  const before = revisionRows("-12.875"), first = revisionRows("240.5000"), second = revisionRows("-8.050e+2");
+  await emit("base", before, before);
+  const { view } = await emit("edited", first, second);
+  assert.ok(view.includes('$["a.b"]["组"][731] ' + first[731]));
+  assert.ok(view.includes('$["a"]["b"]["组"][731] ' + second[731]));
+  assert.doesNotMatch(view, /-12[.]875|Table delta/);
+  assert.ok(x.controller().estimate(view) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+  const skip = await revisionResult(x, "renamed", `{"other":${encodeRows(before)}}`);
+  assert.doesNotMatch(skip.view, /observation|-12[.]875/);
+});
+
+test("table revisions: outer scalars stay with the row, including changed units and exact numeric context", async t => {
+  const x = await setup(t);
+  x.begin("继续建塔");
+  x.notice({ contextWindow: 32000 });
+  const make = (n, unit, origin) => `{"a.b":{"basis":${origin}},"a":{"b":{"basis":-0}},` +
+    `"measure":"${unit}","snapshot":9007199254740993,"parts":${encodeRows(revisionRows(n))}}`;
+  await revisionResult(x, "old", make("-12.875", "mm", "-300.1250"));
+  const raw = make("240.5000", "cm", "317.1250");
+  const { view } = await revisionResult(x, "now", raw);
+  for (const literal of ['$["measure"] "cm"', '$["a.b"]["basis"] 317.1250', '$["a"]["b"]["basis"] -0',
+    '$["snapshot"] 9007199254740993', '$["parts"][731] ' + revisionRows("240.5000")[731]])
+    assert.ok(view.includes(literal), literal);
+  assert.doesNotMatch(view, /"mm"|-300[.]1250|-12[.]875|9007199254740992|Table delta/);
+  const read = await x.context({ action: "read", target: "now", column: raw.indexOf("317.1250"), limit: 1 });
+  assert.ok(read.lines[0].text.startsWith("317.1250"));
+  const scalar = await revisionResult(x, "scalar", make("240.5000", "m", "3.171250e+2"));
+  assert.ok(scalar.view.includes('$["measure"] "m"') && scalar.view.includes('$["a.b"]["basis"] 3.171250e+2'));
+  assert.doesNotMatch(scalar.view, /"cm"|317[.]1250|Table delta/);
+});
+
+test("table revisions: outer scalars cannot revive absent values or manufacture ambiguous paths", async () => {
+  const { revisionText, priceNotice } = await import("../penro-revisions.js");
+  const before = '{"label":"previous","rows":[1,2,3,4,5]}';
+  const hint = raw => priceNotice(revisionText("test", { inline: before, observation: true }, raw), s => Math.ceil(s.length / 4));
+  const fresh = hint('{"u":null,"flag":false,"rows":[1,2,3,4,6]}');
+  assert.ok(fresh.includes('$["u"] null') && fresh.includes('$["flag"] false'));
+  assert.doesNotMatch(fresh, /previous"/);
+  assert.match(fresh, /partial|absent|missing/i);
+  assert.equal(hint('{"unit":"m","\\u0075nit":"mm","rows":[1,2,3,4,6]}'), undefined);
+  assert.equal(hint('{"unit":"m","renamed":[1,2,3,4,6]}'), undefined);
+  const big = hint(`{"label":"unfit-${"z".repeat(3000)}","rows":[1,2,3,4,6]}`);
+  assert.match(big, /partial/i);
+  assert.ok(big.includes('$["rows"] [1,2,3,4,6]'));
+  assert.doesNotMatch(big, /unfit-|"previous"/);
+});
+
+test("table revisions: fair coverage is independent of key order before worker and host limits", async () => {
+  const { revisionText, priceNotice } = await import("../penro-revisions.js");
+  const source = (reverse, updated) => {
+    const marks = Array.from({ length: 500 }, (_, i) => `{"k":${i},"m":${updated && i >= 212 && i < 242 ? i + ".2500" : i}}`);
+    const entries = [`"marks":${encodeRows(marks)}`, `"parts":${encodeRows(revisionRows(updated ? "240.5000" : "-12.875"))}`];
+    return `{"unit":"${updated ? "cm" : "mm"}",${(reverse ? entries.reverse() : entries).join(",")}}`;
+  };
+  for (const meter of [s => Math.ceil(s.length / 4), s => Math.ceil(s.length / 2)]) {
+    const hints = [false, true].map(reverse => {
+      const request = { inline: source(reverse, false), observation: true };
+      const result = priceNotice(revisionText("test", request, source(reverse, true)), meter);
+      assert.ok(result.includes('$["parts"][731] ' + revisionRows("240.5000")[731]));
+      assert.ok(result.includes('$["marks"][212]') && result.includes('$["unit"] "cm"'));
+      assert.match(result, /partial/i);
+      assert.doesNotMatch(result, /"mm"|-12[.]875|Table delta/);
+      assert.ok(meter(result) <= 256);
+      return result;
+    });
+    assert.equal(hints[0], hints[1]);
+  }
+});
+
+test("table revisions: long rows share field slots across paths and point to the first actual gap", async () => {
+  const { revisionText, priceNotice } = await import("../penro-revisions.js");
+  const price = s => Math.ceil(s.length / 3);
+  const compare = make => priceNotice(revisionText("test", { observation: true, inline: make(false) }, make(true)), price);
+  const wide = (changed, edits) => {
+    const values = Array.from({ length: 480 }, (_, i) => changed && i < edits ? i + ".7500" : i);
+    return `[0,1,2,3,{"x":[${values}],"h":${changed ? "240.5000" : "-12.875"}},5,6,7,8]`;
+  };
+  const hint = compare(now => `{"a":${wide(now, 32)},"z":${wide(now, 0)}}`);
+  assert.ok(hint.includes('$["a"][4]["x"][0] 0.7500') && hint.includes('$["z"][4]["h"] 240.5000'));
+  assert.ok(price(hint) <= 256);
+  const crowded = compare(now => JSON.stringify({
+    x: Array.from({ length: 150 }, (_, i) => ({ key: i, n: now && i < 30 ? i + 0.25 : i })), u: now ? "cm" : "mm",
+  }));
+  const last = [...crowded.matchAll(/\$\["x"\]\[(\d+)\] \{/g)].at(-1);
+  assert.ok(crowded.includes(`omitted row: $["x"][${Number(last[1]) + 1}]`));
+  assert.ok(price(crowded) <= 256);
+});
+
+test("table revisions: UTF-8 archives compare through the character limit, never beyond it", async t => {
+  const x = await setup(t);
+  x.begin("继续");
+  x.notice({ contextWindow: 32000 });
+  const make = (value, char, length) => {
+    const rows = revisionRows(value);
+    rows[0] = '"' + char.repeat(length - encodeRows(rows).length + rows[0].length - 2) + '"';
+    const text = encodeRows(rows);
+    assert.equal(text.length, length);
+    return text;
+  };
+  const big = make("-12.875", "零", 200000);
+  assert.ok(Buffer.byteLength(big) > 256 * 1024);
+  await revisionResult(x, "big", big);
+  const now = make("240.5000", "零", 200000);
+  const { view } = await revisionResult(x, "now", now);
+  assert.match(view, /previous observation/);
+  assert.ok(view.includes(revisionRows("240.5000")[731]));
+  const page = await x.context({ action: "read", target: "now", column: now.indexOf("240.5000"), limit: 1 });
+  assert.ok(page.lines[0].text.startsWith("240.5000"));
+  await revisionResult(x, "over", make("-12.875", "x", 200001));
+  const after = await revisionResult(x, "after", make("406.2500", "x", 200000));
+  assert.doesNotMatch(after.view, /previous observation|406[.]2500/);
+});
+
+test("table revisions: changes to sibling arrays do not hide an independently matched path", async t => {
+  const x = await setup(t);
+  x.begin("继续");
+  x.notice({ contextWindow: 32000 });
+  const make = (value, extra) => `{${extra}"data":{"parts":${encodeRows(revisionRows(value))}}}`;
+  const origin = '"origin":[0,0,1],';
+  await revisionResult(x, "first", make("-12.875", origin));
+  const oversized = `"wide":[${"0,".repeat(8192)}0],`;
+  const variants = ['"origin":[0,0,2],', "", origin, '"unrelated":[7],', oversized, oversized];
+  for (const [i, extra] of variants.entries()) {
+    const value = `${240 + i}.5000`;
+    const raw = make(value, extra);
+    const { view } = await revisionResult(x, "change" + i, raw);
+    assert.ok(view.includes('$["data"]["parts"][731] ' + revisionRows(value)[731]), `lost row on change ${i}`);
+    if (i === 0) assert.ok(view.includes('Field $["origin"] [0,0,2]'));
+    else assert.match(view, /partial/i);
+    if (i === 1) assert.ok(view.includes('Not in current result: $["origin"]'));
+    assert.doesNotMatch(view, /-12[.]875|Table delta/);
+    if (i !== 2) assert.doesNotMatch(view, /\[0,0,1\]/);
+    assert.ok(x.controller().estimate(view) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+  }
+  const next = await revisionResult(x, "other", make("-80.875", origin), undefined, "another_source");
+  assert.doesNotMatch(next.view, /observation|-80[.]875/);
+});
+
+test("table revisions: small numeric vectors keep all components even above the edit ratio", async t => {
+  const x = await setup(t);
+  x.begin("继续");
+  x.notice({ contextWindow: 32000 });
+  const body = (v, n) => `{"axes.x":{"local":${v}},"parts":${encodeRows(revisionRows(n))}}`;
+  await revisionResult(x, "base", body("[0,-300.1250,0]", "-12.875"));
+  const raw = body("[-0,317.1250,9.007e+42]", "240.5000");
+  const { view } = await revisionResult(x, "now", raw);
+  assert.ok(view.includes('$["axes.x"]["local"] [-0,317.1250,9.007e+42]'));
+  assert.ok(view.includes('$["parts"][731] ' + revisionRows("240.5000")[731]));
+  assert.doesNotMatch(view, /-300[.]1250|-12[.]875|Table delta/);
+  const changed = await revisionResult(x, "only", body("[0,9007199254740993,0]", "240.5000"));
+  assert.ok(changed.view.includes('$["axes.x"]["local"] [0,9007199254740993,0]'));
+  const read = await x.context({ action: "read", target: "now", column: raw.indexOf("317.1250"), limit: 1 });
+  assert.ok(read.lines[0].text.startsWith("317.1250"));
+});
+
+test("table revisions: long records keep local context, including units, states and short vectors", async t => {
+  const x = await setup(t);
+  x.begin("Next step");
+  x.notice({ contextWindow: 32000 });
+  const make = (value, unit, enabled, axis) => {
+    const data = revisionRows("0");
+    const points = Array.from({ length: 380 }, (_, i) => i);
+    data[731] = `{"points":[${points}],"scale":{"y":${value},"u":${unit},"on":${enabled},"axis":[0,${axis},-0]}}`;
+    return encodeRows(data);
+  };
+  await revisionResult(x, "prev", make("-12.875", '"mm"', false, 3));
+  const raw = make("240.5000", '"cm"', true, 9);
+  const { view } = await revisionResult(x, "fresh", raw);
+  for (const part of ['["y"] 240.5000', '["u"] "cm"', '["on"] true', '["axis"] [0,9,-0]'])
+    assert.ok(view.includes('[731]["scale"]' + part), part);
+  assert.match(view, /partial/i);
+  assert.doesNotMatch(view, /-12[.]875|"mm"|Table delta/);
+  const same = await revisionResult(x, "unchanged-unit", make("250.000", '"cm"', true, 9));
+  assert.ok(same.view.includes('[731]["scale"]["u"] "cm"'));
+  const state = await revisionResult(x, "only-state", make("250.000", "null", false, 9));
+  assert.ok(state.view.includes('[731]["scale"]["u"] null'));
+  assert.ok(state.view.includes('[731]["scale"]["on"] false'));
+  assert.doesNotMatch(state.view, /"cm"|Table delta/);
+});
+
+test("table revisions: a missing field is named without reviving it or claiming deletion", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const parts = encodeRows(revisionRows("-0"));
+  const make = extra => `{"params":{${extra}},"parts":${parts}}`;
+  const old = make('"u.v":"mm","other":"legacy"');
+  await revisionResult(x, "first", old);
+  const { view } = await revisionResult(x, "absent", make('"other":"legacy"'));
+  assert.ok(view.includes('Not in current result: $["params"]["u.v"]'));
+  assert.doesNotMatch(view, /"mm"|\bdeleted\b|Table delta/i);
+  const repeated = await revisionResult(x, "repeat", make('"other":"legacy"'));
+  assert.doesNotMatch(repeated.view, /Not in current result|previous observation/);
+  for (const [i, next] of ["null", "{}", "[]", '{"scale":1}'].entries()) {
+    await revisionResult(x, `prev${i}`, old);
+    const fresh = await revisionResult(x, `next${i}`, make(`"u.v":${next},"other":"fresh"`));
+    assert.doesNotMatch(fresh.view, /Not in current result|"mm"/);
+  }
+  const unrelated = await revisionResult(x, "other-source", make(""), undefined, "elsewhere");
+  assert.doesNotMatch(unrelated.view, /Not in current result|previous observation/);
+});
+
+test("table revisions: missing keys in matched rows are explicit at either length", async () => {
+  const { revisionText, priceNotice } = await import("../penro-revisions.js");
+  for (const length of [3, 380]) {
+    const row = extra => `{"points":[${Array.from({ length }, (_, i) => i)}],"p":{"v":-0${extra}}}`;
+    const wrap = extra => `[0,1,2,3,${row(extra)},5,6,7,8]`;
+    const before = wrap(',"u.v":"mm"');
+    const hint = priceNotice(revisionText("test", { inline: before, observation: true }, wrap("")), s => Math.ceil(s.length / 4));
+    assert.ok(hint.includes('Not in current result: [4]["p"]["u.v"]'));
+    assert.doesNotMatch(hint, /"mm"|deleted/i);
+  }
+});
+
+test("table revisions: compact vectors preserve dimensions, not arbitrary dissimilar lists", async () => {
+  const { revisionText, priceNotice } = await import("../penro-revisions.js");
+  const wrap = cells => `{"local":[${cells}],"parts":[{"n":1},{"n":2},{"n":3},{"n":4}]}`;
+  const compare = (a, b) => priceNotice(revisionText("test", { observation: true, inline: wrap(a) }, wrap(b)), s => Math.ceil(s.length / 4));
+  for (const n of [2, 3, 4, 8, 16]) {
+    const old = Array(n).fill("0").join(","), fresh = Array(n).fill("-1.20e-3").join(", ");
+    const hint = compare(old, fresh);
+    assert.ok(hint.includes(`$["local"] [${fresh}]`));
+    assert.equal(compare(fresh, fresh), undefined);
+  }
+  assert.equal(compare('1,"2",3', '1,"4",3'), undefined);
+  assert.equal(compare(Array(80).fill(1).join(","), Array(80).fill(2).join(",")), undefined);
+});
+
+test("table revisions: long rows show exact current numeric fields and never a fabricated patch", async t => {
+  for (const declared of [false, true]) {
+    const x = await setup(t);
+    x.begin("继续建塔");
+    x.notice({ contextWindow: 32000 });
+    const make = (value, other) => {
+      const data = revisionRows("0");
+      const points = Array.from({ length: 380 }, (_, i) => i === 357 ? other : i);
+      data[731] = `{"points":[${points}],"t":{"p.y":${value},"u":"mm"}}`;
+      return encodeRows(data);
+    };
+    const raw = make("240.5000", "9007199254740993");
+    await revisionResult(x, "base", make("-12.875", "9007199254740992"), declared ? tableV(1) : undefined);
+    const { view } = await revisionResult(x, "edited", raw, declared ? tableV(2, { base: { callId: "base", revision: 1 } }) : undefined);
+    assert.ok(view.includes('[731]["t"]["p.y"] 240.5000'));
+    assert.ok(view.includes('[731]["points"][357] 9007199254740993'));
+    assert.match(view, /partial/i);
+    assert.doesNotMatch(view, /-12[.]875|9007199254740992|Table delta/);
+    const page = await x.context({ action: "read", target: "edited", column: raw.indexOf("240.5000"), limit: 1 });
+    assert.ok(page.lines[0].text.startsWith("240.5000"));
+  }
+});
+
+test("table revisions: adjacent inserts and deletes retain a unique long row at its current position", async () => {
+  const { revisionText, priceNotice, tableDelta, applyDelta } = await import("../penro-revisions.js");
+  const points = Array.from({ length: 380 }, (_, i) => i);
+  const row = value => `{"points":[${points}],"transform":{"height":${value}},"unit":"mm"}`;
+  const make = (value, at) => {
+    const rows = revisionRows("0");
+    rows[731] = row(value);
+    if (at != null) rows.splice(at, 0, '{"added":1.7500}');
+    return encodeRows(rows);
+  };
+  for (const [from, to] of [[null, 731], [null, 732], [731, null], [732, null]]) {
+    const before = make("-12.875", from), after = make("240.5000", to);
+    assert.equal(applyDelta(before, tableDelta(before, after)), after);
+    for (const observation of [true, false]) {
+      const request = { observation, inline: before, base: { id: "part", revision: 1 }, label: "part@2" };
+      const result = priceNotice(revisionText("test", request, after), s => Math.ceil(s.length / 4));
+      assert.ok(result.includes(`[${to === 731 ? 732 : 731}]["transform"]["height"] 240.5000`));
+      assert.equal(result.includes("1.7500"), to != null);
+      assert.match(result, /partial/i);
+      assert.doesNotMatch(result, /-12[.]875|Table delta/);
+    }
+  }
+});
+
+test("table revisions: ambiguous long rows in an unequal edit stay partial without guessing a pairing", async () => {
+  const { revisionText, priceNotice } = await import("../penro-revisions.js");
+  const row = (v, s = "mm") => `{"u":"${s}","p":[${"0,".repeat(550)}${v}]}`;
+  const wrap = rows => encodeRows(["0", "1", "2", "3", ...rows, "4", "5", "6", "7", "8"]);
+  const old = row("-12.875"), next = row("240.5000"), peer = row("777.3750");
+  const allChanged = (n, value) => `[${(n + ",").repeat(550)}${value}]`;
+  for (const [a, b] of [
+    [[old, peer], [next]], [[old], [peer, next]], [[old], ["11", row("240.5000", "cm")]],
+    [[allChanged("0", "-12.875")], ["11", allChanged("1", "240.5000")]],
+  ]) {
+    const candidate = revisionText("test", { observation: true, inline: wrap(a) }, wrap(b));
+    const hint = priceNotice(candidate, s => Math.ceil(s.length / 4));
+    assert.match(hint, /partial/i);
+    assert.match(hint, /omitted row:/i);
+    assert.doesNotMatch(hint, /-12[.]875|240[.]5000|777[.]3750/);
+  }
+});
+
+test("table revisions: whole file growth and shrink preserve current line numbers, cropped reads do not cross sizes", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const path = "/test/parts.ndjson";
+  const emit = (id, data, extra = 0, tweak = () => {}) => {
+    const lines = data.map((text, i) => ({ number: i + 1, text }));
+    const meta = { path, offset: 1, totalLines: lines.length + extra, lines };
+    const end = extra ? `(Showing lines 1-${lines.length} of ${meta.totalLines}. Use offset=${lines.length + 1} to continue.)`
+      : `(End of file - total ${lines.length} lines)`;
+    const body = lines.map(l => l.number + ": " + l.text).join("\n");
+    const raw = `<path>${path}</path>\n<type>file</type>\n<content>\n${body}\n\n${end}\n</content>`;
+    tweak(lines);
+    return revisionResult(x, id, raw, undefined, "read", { args: { file_path: path }, meta });
+  };
+  const data = Array.from({ length: 1950 }, (_, i) => `{"n":${i},"eval":${i === 731 ? "-12.875" : (i * 539) % 6203}}`);
+  await emit("one", data);
+  const current = data.slice();
+  current.splice(100, 0, '{"new":1.2500}');
+  current[732] = current[732].replace("-12.875", "240.5000");
+  assert.ok(current.length < 2000 && Buffer.byteLength(current.join("\n")) < 50 * 1024);
+  const up = await emit("two", current);
+  assert.ok(up.view.includes("line 733 " + current[732]));
+  assert.ok(up.view.includes("line 101 " + current[100]));
+  const down = await emit("three", data);
+  assert.ok(down.view.includes("line 732 " + data[731]));
+  assert.doesNotMatch(down.view, /240[.]5000|1[.]2500/);
+  assert.doesNotMatch((await emit("four", current, 2)).view, /observation|240[.]5000/);
+  assert.doesNotMatch((await emit("five", data, 2)).view, /observation|-12[.]875/);
+  const mismatch = await emit("six", data.map(s => s.replace("-12.875", "99.090")), 2, lines => { lines[731].number++; });
+  assert.doesNotMatch(mismatch.view, /observation|99[.]090/);
+  await emit("seven", data);
+  const wrongBody = await emit("eight", current, 0, lines => { lines[732].text = "unrelated"; });
+  assert.doesNotMatch(wrongBody.view, /observation|240[.]5000/);
+  await emit("nine", data);
+  const clipped = current.slice();
+  clipped[32] += "... (line truncated to 2000 chars)";
+  assert.doesNotMatch((await emit("ten", clipped)).view, /observation|240[.]5000/);
+});
+
+test("table revisions: an insertion before repeated rows cannot hide a distant replacement", async () => {
+  const { tableDelta, applyDelta, revisionText, priceNotice } = await import("../penro-revisions.js");
+  const data = Array.from({ length: 1600 }, (_, i) => `{"z":${i % 2},"x":-0,"y":1e-5,"u":"mm"}`);
+  const old = encodeRows(data);
+  data.splice(103, 0, '{"added":1}');
+  data[1202] = '{"z":240.5000}';
+  for (const swap of [false, true]) {
+    if (swap) data.splice(1399, 1);
+    const raw = encodeRows(data);
+    const changes = tableDelta(old, raw);
+    assert.equal(applyDelta(old, changes), raw);
+    const candidate = revisionText("fake", { inline: old, observation: true }, raw);
+    const hint = priceNotice(candidate, s => Math.ceil(s.length / 4));
+    assert.ok(hint?.includes("[1202] " + data[1202]));
+    assert.ok(hint.includes("[103] " + data[103]));
+  }
+});
+
+test("table revisions: unsafe or unpriceable fields yield a location, never a clipped value", async () => {
+  const { revisionText, priceNotice } = await import("../penro-revisions.js");
+  const wrap = inner => encodeRows(["0", "1", "2", `{"padding":"${"a".repeat(1200)}",${inner}}`, "4", "5"]);
+  const old = wrap('"n":-1');
+  for (const inner of ['"n":240.5000,"\\u006e":1', `"n":240.5000${"2".repeat(1100)}`]) {
+    const candidate = revisionText("fake", { inline: old, observation: true }, wrap(inner));
+    const hint = priceNotice(candidate, s => Math.ceil(s.length / 4));
+    assert.match(hint, /partial/i);
+    assert.match(hint, /omitted row: \[3\]/i);
+    assert.doesNotMatch(hint, /240[.]5000|-1/);
+  }
+});
+
+test("table revisions: a file observation requires the same canonical path and read window", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const send = (id, path, changed, offset = 1) => {
+    const rows = revisionRows(changed ? "240.5000" : "-12.875");
+    const lines = rows.map((text, i) => ({ number: offset + i, text }));
+    const meta = { path, offset, totalLines: lines.length + offset - 1, lines };
+    const body = lines.map(line => line.number + ": " + line.text).join("\n");
+    const raw = `<path>${path}</path>\n<type>file</type>\n<content>\n${body}\n\n(End of file - total ${meta.totalLines} lines)\n</content>`;
+    return revisionResult(x, id, raw, undefined, "read", { args: { file_path: "table.jsonl", offset }, meta });
+  };
+  await send("one", "/one/table.jsonl", false);
+  const ok = await send("two", "/one/table.jsonl", true);
+  assert.match(ok.view, /240[.]5000/);
+  assert.match(ok.view, /line 732/);
+  assert.doesNotMatch(ok.view, /Table delta/);
+  assert.doesNotMatch((await send("three", "/other/table.jsonl", false)).view, /observation|-12[.]875/i);
+  assert.doesNotMatch((await send("four", "/other/table.jsonl", true, 2)).view, /observation|240[.]5000/i);
+});
+
+test("table revisions: ordinary output never revives a deleted value or invents a new copy on repetition", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const data = revisionRows("-12.875");
+  await revisionResult(x, "src", encodeRows(data));
+  data.splice(731, 1);
+  const deleted = await revisionResult(x, "deleted", encodeRows(data));
+  assert.match(deleted.view, /previous observation/i);
+  assert.match(deleted.view, /fewer|shorter/i);
+  assert.doesNotMatch(deleted.view, /-12[.]875|Table delta/);
+  const repeated = await revisionResult(x, "repeat", encodeRows(data));
+  assert.doesNotMatch(repeated.view, /observation|Table delta/);
+});
+
+test("table revisions: trim by whole changed rows and never call a subset a complete delta", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const rows = revisionRows("0");
+  await revisionResult(x, "many-base", encodeRows(rows), tableV(1));
+  for (let i = 100; i <= 1100; i += 50) rows[i] = `{"n":${i}.5000,"pos":[0,-0,9007199254740993]}`;
+  const current = await revisionResult(x, "many-now", encodeRows(rows), tableV(2, { base: { revision: 1, callId: "many-base" } }));
+  assert.match(current.view, /partial/i);
+  assert.ok(current.view.includes(rows[100]));
+  assert.doesNotMatch(current.view, /predecessor unverified|Table delta /);
+  assert.ok(x.controller().estimate(current.view) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+  const page = await x.context({ action: "read", target: "many-now", column: encodeRows(rows).indexOf(rows[1100]), limit: 1 });
+  assert.ok(page.lines[0].text.startsWith(rows[1100]));
+});
+
+test("table revisions: successful terminal and NDJSON observations retain new rows and terminal status", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const send = (id, value, exitCode = 0) => revisionResult(x, id, revisionRows(value).join("\n") + "\n",
+    undefined, "pwsh", { args: { command: "export-table" }, value: { kind: "foreground", exitCode } });
+  await send("shell-before", "-0");
+  const current = await send("shell-after", "1.2500");
+  assert.match(current.view, /previous observation/i);
+  assert.ok(current.view.includes(revisionRows("1.2500")[731]));
+  assert.ok(current.view.endsWith("[exit code: 0]"));
+  const failed = await send("shell-failed", "-1.00", 1);
+  assert.doesNotMatch(failed.view, /observation/);
+  assert.ok(failed.view.endsWith("[exit code: 1]"));
+});
+
+test("table revisions: PTC compares one matching source only; mixed dispatches and changed inputs fail closed", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const call = (id, count, path, value) => revisionResult(x, id, encodeRows(revisionRows(value)), undefined,
+    "run_code", { args: { code: "inspect(await tools.table(...))" }, children: Array.from({ length: count }, () => ({ name: "table", arguments: { path } })) });
+  await call("one-ptc", 1, "a", "0");
+  assert.match((await call("two-ptc", 1, "a", "1.7500")).view, /1[.]7500/);
+  assert.doesNotMatch((await call("changed-ptc", 1, "b", "2.5000")).view, /observation/);
+  assert.doesNotMatch((await call("mixed-ptc", 2, "b", "4.5000")).view, /observation/);
+  assert.doesNotMatch((await call("after-ptc", 1, "b", "6.5000")).view, /observation/);
+});
+
+test("table revisions: invalid provenance, hidden prior, ambiguous numbers and cross-session data cannot compare", async t => {
+  const { revisionPlan } = await import("../penro-revisions.js");
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const name = "inspection", query = { path: "stable" };
+  const original = encodeRows(revisionRows("-1.125"));
+  await revisionResult(x, "obs", original, undefined, name, { args: query });
+  const callId = "reading", args = JSON.stringify(query);
+  const call = x.append("tool/call", { turn: 1, step: 2, name, callId, arguments: args });
+  const exec = { name, callId, arguments: query, agent: x.agent, signal: x.signal };
+  const result = { content: [block(encodeRows(revisionRows("2.375")))], isError: false };
+  assert.ok(revisionPlan(exec, result)?.request.observation);
+  for (const patch of [{ host: { id: "remote" } }, { parent: {} }, { rootCallId: "other" }, { signal: AbortSignal.abort() }])
+    assert.equal(revisionPlan({ ...exec, ...patch }, result), undefined);
+  const at = x.session.eventAt.bind(x.session);
+  const hide = t.mock.method(x.session, "eventAt", seq => {
+    const event = at(seq);
+    if (event.type === "tool/result") return { ...event, sourceEventSeqs: [call.seq] };
+    return event;
+  });
+  assert.equal(revisionPlan(exec, result), undefined);
+  hide.mock.restore();
+  const boundary = t.mock.method(x.session, "eventAt", seq => {
+    const e = at(seq);
+    return e.type === "tool/call" ? { ...e, data: { ...e.data, arguments: seq === call.seq
+      ? '{"key":9007199254740992}' : '{"key":9007199254740993}' } } : e;
+  });
+  assert.equal(revisionPlan(exec, result), undefined);
+  boundary.mock.restore();
+  for (const session of [{ inheritedEventCount: 1 }, { header: { origin: "subagent" } }])
+    assert.equal(revisionPlan({ ...exec, agent: { session } }, result), undefined);
+});
+
+test("table revisions: a failed or changed source must not roll back to an older suitable result", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const raw = value => encodeRows(revisionRows(value));
+  await revisionResult(x, "old", raw("0"), undefined, "bash", { value: { kind: "foreground", exitCode: 0 } });
+  await revisionResult(x, "failed", raw("10"), undefined, "bash", { value: { kind: "foreground", exitCode: 1 } });
+  const ok = await revisionResult(x, "after", raw("20.00"), undefined, "bash", { value: { kind: "foreground", exitCode: 0 } });
+  assert.doesNotMatch(ok.view, /previous observation|20[.]00/);
+});
+
+test("table revisions: literal insert, replace and delete round-trip without changing numeric spelling", async () => {
+  const { tableDelta, applyDelta } = await import("../penro-revisions.js");
+  const before = '[{"id":9007199254740993,"key":"a,]"}, {"v":-0,"u":"mm"}, [1,2]]';
+  for (const after of [before, before.replace("-0", "1.500e-3"), before.replace("[1,2]", "[1,2],3"),
+    before.replace(' {"v":-0,"u":"mm"},', ""), "[]", "[1,2,3]", '[1, {"k":1,"k":2}, 3]']) {
+    const delta = tableDelta(before, after);
+    assert.equal(applyDelta(before, delta), after);
+  }
+  assert.equal(tableDelta("not JSON", before), undefined);
+  assert.equal(tableDelta(before, "[1,]"), undefined);
+});
+
 test("hybrid: a promoted shell still has a terminal receipt after ingress without job events", async (t) => {
   const { collectJobs, toolEvidenceLine } = await import("../plan.js");
   const x = await setup(t);
