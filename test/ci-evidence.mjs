@@ -1,4 +1,5 @@
-// node test/ci-evidence.mjs <built DSH checkout> (verified on 0.3.0-rc.2).
+// node test/ci-evidence.mjs <built DSH checkout> or --installed (matching
+// DSH peers including agent-loop, agent-loop-testkit and native registry).
 // Production Agent Loop, native tool registry, memory session and a scripted
 // adapter. This deliberately uses no provider profile or network transport.
 import assert from "node:assert/strict";
@@ -10,14 +11,15 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 
 const checkout = process.argv[2];
-if (!checkout) throw Error("Usage: node test/ci-evidence.mjs <built DSH checkout>");
-const packages = resolve(checkout, "packages");
-const host = createRequire(join(packages, "core/agent-loop/package.json"));
+if (!checkout) throw Error("Usage: node test/ci-evidence.mjs <built DSH checkout> | --installed");
+const packages = checkout === "--installed" ? null : resolve(checkout, "packages");
+const host = createRequire(packages ? join(packages, "core/agent-loop/package.json") : import.meta.url);
 const load = name => import(pathToFileURL(host.resolve("@deepseek-ai/" + name)));
 const { Context } = await load("cordis");
 const { LlmAdapter, createUserMessage } = await load("dsh-llm");
-const { MemorySessionDataService } = await load("dsh-agent-loop-testkit");
-const { TokenMeter } = await import(pathToFileURL(join(packages, "llm/token-meter/lib/index.js")));
+const { MemorySessionDataService, mountAgentLoopTestHarness } = await load("dsh-agent-loop-testkit");
+const { TokenMeter } = packages ? await import(pathToFileURL(join(packages, "llm/token-meter/lib/index.js")))
+  : await load("dsh-token-meter");
 const record = '{"part":"base-anchor-479","y":-12.875,"id":9007199254740993,"units":"mm"}';
 const rail = '{"part":"rail","y":0,"id":98,"units":"mm"},'.repeat(850);
 
@@ -60,7 +62,8 @@ test("named geometry reaches a real loop once, without a recall call or a transi
   for (const service of [(await load("dsh-llm")).default, (await load("dsh-session-store")).default,
     MemorySessionDataService, (await load("dsh-session-projection")).default, (await load("dsh-system-prompt")).default,
     (await load("dsh-tools")).default, await load("dsh-tool-registry-native"), (await load("dsh-agent")).default,
-    TokenMeter, (await load("dsh-agent-loop")).default]) await ctx.plugin(service, {});
+    TokenMeter]) await ctx.plugin(service, {});
+  const harness = await mountAgentLoopTestHarness(ctx);
   const adapter = new OfflineAdapter(), errors = [];
   ctx.on("agent/error", ({ error }) => errors.push(error));
   ctx.effect(() => ctx.llm.registerAdapter(["mock"], adapter));
@@ -72,7 +75,7 @@ test("named geometry reaches a real loop once, without a recall call or a transi
   ctx.provide("toolResultPruner", { pruneSession() {} });
   const engine = new Engine(ctx, { auto: true });
   await engine.answeredRoute;
-  const agent = await ctx.agentLoop.create("evidence-loop", { provider: "mock", model: "offline" });
+  const agent = await harness.create("evidence-loop", { provider: "mock", model: "offline" });
   for (const text of ["Inspect the geometry", "Adjust base-anchor-479", "Check base-anchor-479 again"]) {
     agent.followup(createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } }));
     await agent.whenIdle();
