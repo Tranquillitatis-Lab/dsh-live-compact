@@ -11,37 +11,10 @@ import { captureOwnedToolResult, contentHash, pointerFor, PRUNE_MARKER, rawName,
 import { acquireExclusiveClaimChain, appendDecision, bumpSessionRawPinEpoch, canAdoptPreMetaRaw, claimSharedSessionOwner, clearSessionCutPending, dirSupportsHardlinks, inspectLinklessMarkers, isLiveInProcessPendingBackup, listShadowEntries, lookupStrandedWxi, readSessionRawPinSeq, recordSessionRawPin, recoverTimedOutShadowWorker, registerActiveShadowWorkerOwner, registerLivePendingBackup, releaseExclusiveClaim, resetShadowAccessState, rotateShadow, saveShadowTransaction, shadowAccessFused, shadowFileBody, shadowFileIdentity, shadowRawPinBusBuffer, unregisterActiveShadowWorkerOwner, unregisterLivePendingBackup, win32Tool, withShadowRoot, writeShadowFile } from "../shadow.js";
 import { fixture, runtime } from "./helpers/runtime.mjs";
 import { windowsAclCall } from "./helpers/windows-acl.mjs";
+import { recoveryClock } from "./helpers/recovery-clock.mjs";
 
 const provider = "commandcode";
 const model = "native-test-model";
-
-// Parallel tests can create siblings in tmpdir. Control only that directory’s
-// clock; never replace identities, links, the Shadow root or its children.
-function recoveryClock(t, root, id, changes = 0) {
-  const shared = fs.statSync(dirname(root), { bigint: true });
-  const { openSync, statSync, lstatSync } = fs;
-  const watch = { opens: 0, changes };
-  const clock = original => (path, options) => {
-    const entry = original(path, options);
-    if (entry?.dev === shared.dev && entry.ino === shared.ino)
-      entry.ctimeNs = shared.ctimeNs + BigInt(Math.min(watch.opens, watch.changes));
-    return entry;
-  };
-  const stat = t.mock.method(fs, "statSync", clock(statSync));
-  const lstat = t.mock.method(fs, "lstatSync", clock(lstatSync));
-  const open = t.mock.method(fs, "openSync", (path, ...args) => {
-    if (String(path).endsWith(rawName(id))) watch.opens++;
-    return openSync(path, ...args);
-  });
-  syncBuiltinESMExports();
-  watch.restore = () => {
-    open.mock.restore();
-    stat.mock.restore();
-    lstat.mock.restore();
-    syncBuiltinESMExports();
-  };
-  return watch;
-}
 
 // NTFS disallows moving the parent of an open file. Inject the same swap
 // after both handles close, before readRawToolResult checks the directory.
