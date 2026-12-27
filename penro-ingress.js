@@ -6,6 +6,7 @@ import { realpathSync } from "node:fs";
 import { paused } from "./penro-controls.js";
 import { archiveIngress } from "./penro-vault.js";
 import { validArchiveId } from "./penro-ids.js";
+import { jsonArrayEdges, jsonSample } from "./penro-structure-view.js";
 import { shadowDirectory } from "./shadow.js";
 import { backgroundJobReceipt, exitCodeOf } from "./plan.js";
 import {
@@ -35,13 +36,12 @@ function touchesVault(name, args) {
 
 function structured(text, lines) {
   if (!/^\s*[[{]/.test(text)) return;
-  const sample = (v) => JSON.stringify(v).slice(0, 500);
   const keys = (v) => Object.keys(v).slice(0, 32).join(", ").slice(0, 500);
   try {
     const obj = JSON.parse(text);
     if (Array.isArray(obj))
-      return `JSON array (${obj.length})\nFirst: ${sample(obj[0])}\nLast: ${sample(obj.at(-1))}`;
-    return `JSON object keys: ${keys(obj)}\nSample: ${text.trimStart().slice(0, 1000)}`;
+      return jsonArrayEdges(text, obj.length);
+    return `JSON object keys: ${keys(obj)}\nSample: ${jsonSample(text.trimStart(), 1000)}`;
   } catch {}
   const records = lines.filter((s) => s.trim());
   if (records.length < 2) return;
@@ -53,7 +53,7 @@ function structured(text, lines) {
       )
     )
       return;
-    return `NDJSON (${records.length} records) keys: ${keys(first)}\nFirst: ${records[0].slice(0, 700)}\nLast: ${records.at(-1).slice(0, 700)}`;
+    return `NDJSON (${records.length} records) keys: ${keys(first)}\nFirst: ${jsonSample(records[0], 700)}\nLast: ${jsonSample(records.at(-1), 700)}`;
   } catch {}
 }
 

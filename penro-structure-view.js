@@ -3,6 +3,49 @@
 
 const lex = /"(?:\\[\s\S]|[^"\\])*"|[{}\[\],:]|[^\s{}\[\],:"]+/g;
 
+// Call only on validated JSON. A clipped token can look like a different
+// number, or split an escape. Keep complete source tokens and mark the gap.
+export function jsonSample(text, limit) {
+  if (text.length <= limit) return text;
+  const mark = " … [partial]";
+  let end = 0;
+  // Bound lexing even if the first string is several megabytes. An open
+  // quote at the cut is a gap in the token stream, not another value.
+  for (const token of text.slice(0, limit + 1).matchAll(lex)) {
+    if (text.slice(end, token.index).trim()) break;
+    const next = token.index + token[0].length;
+    if (next + mark.length > limit) break;
+    end = next;
+  }
+  return text.slice(0, end) + mark;
+}
+
+// JSON.parse establishes validity and length, but Number and duplicate keys
+// cannot round-trip. Locate the two outer separators without storing tokens.
+export function jsonArrayEdges(text, length) {
+  if (!length) return "JSON array (0)";
+  const start = text.indexOf("[") + 1, end = text.lastIndexOf("]");
+  let firstEnd = end, lastStart = start, depth = 0, quoted = false;
+  let separators = length - 1;
+  for (let i = start; i < end && separators; i++) {
+    const c = text[i];
+    if (quoted && c === "\\") i++;
+    else if (c === '"') quoted = !quoted;
+    else if (!quoted) {
+      if (c === "[" || c === "{") depth++;
+      else if (c === "]" || c === "}") depth--;
+      else if (!depth && c === ",") {
+        if (firstEnd === end) firstEnd = i;
+        lastStart = i + 1;
+        separators--;
+      }
+    }
+  }
+  const first = jsonSample(text.slice(start, firstEnd).trim(), 500);
+  const last = jsonSample(text.slice(lastStart, end).trim(), 500);
+  return `JSON array (${length})\nFirst: ${first}\nLast: ${last}`;
+}
+
 function pretty(text) {
   if (/^@@(?:json-layout|literal-body) /.test(text)) return `@@literal-body ${JSON.stringify(text)}`;
   if (!/^\s*[\[{]/.test(text)) return text;

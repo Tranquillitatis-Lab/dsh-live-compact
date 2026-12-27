@@ -260,6 +260,57 @@ test("hybrid: a warm ingress worker cannot use a stale larger capacity", async t
   }
 });
 
+test("JSON samples accept nested commas, escaped quotes, empty and singleton arrays", async () => {
+  const { jsonArrayEdges, jsonSample } = await import("../penro-structure-view.js");
+  assert.equal(jsonArrayEdges("[ ]", 0), "JSON array (0)");
+  for (const field of ["a,]", 'a",[,]', "a\\", "🌉"]) {
+    const head = JSON.stringify({ field, points: [[1, 2], [3, 4]] });
+    const tail = "[1.200e3, -0]";
+    assert.ok(jsonArrayEdges(`[ ${head} ]`, 1).endsWith("Last: " + head));
+    assert.equal(jsonArrayEdges(` [ ${head},null,${tail} ] `, 3),
+      `JSON array (3)\nFirst: ${head}\nLast: ${tail}`);
+  }
+  const clipped = jsonSample(JSON.stringify({ id: "x".repeat(1000000) }), 500);
+  assert.equal(clipped, '{"id": … [partial]');
+});
+
+test("ingress JSON samples preserve numeric lexemes, duplicate keys and string escapes", async t => {
+  const x = await setup(t);
+  x.begin();
+  const first = '{"part":"base","id":9007199254740993,"y":0.123456789012345678901,"n":-0,"scale":1e400}';
+  const last = '{"z":3.50e-5,"z":1.00,"nested":["],{",{"unit":"\\u006dm"}]}';
+  const raw = `[ ${first},\n${' {"part":"rail"},'.repeat(4000)}\n ${last} ]`;
+  const view = (await ingress(x, "digits", raw)).content[0].text;
+  assert.ok(view.includes("First: " + first));
+  assert.ok(view.includes("Last: " + last));
+  assert.ok(view.includes("JSON array (4002)"));
+  const page = await x.context({ action: "read", target: "ingress:digits#L3" });
+  assert.equal(page.lines[0].text, " " + last + " ]");
+});
+
+test("ingress JSON clipping never invents a shorter number or splits a string", async t => {
+  const x = await setup(t);
+  x.begin();
+  const edge = limit => '{"a":"' + "x".repeat(limit - 20) + ',]","value":9007199254740993}';
+  const entry = n => edge(n) + "\n";
+  const block = '{"part":"rail"}';
+  for (const [id, raw] of [
+    ["arr", `[${edge(500)},${(block + ",").repeat(4000)}${edge(500)}]`],
+    ["obj", edge(1000).slice(0, -1) + ',"rest":"' + "r".repeat(110000) + '"}'],
+    ["nd", entry(700) + (block + "\n").repeat(4000) + edge(700)],
+  ]) {
+    const preview = (await ingress(x, id, raw)).content[0].text;
+    assert.match(preview, /partial/i, id);
+    assert.doesNotMatch(preview, /"value":9/, id);
+    assert.ok(preview.isWellFormed());
+  }
+  const quoted = JSON.stringify("🚀".repeat(500));
+  const text = `[${quoted},${(block + ",").repeat(4000)}-0]`;
+  const view = (await ingress(x, "quoted", text)).content[0].text;
+  assert.ok(view.isWellFormed());
+  assert.ok(view.includes("Last: -0"));
+});
+
 test("hybrid: ingress is reversible, session scoped, and fails open", async (t) => {
   const x = await setup(t);
   x.begin();
