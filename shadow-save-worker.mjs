@@ -33,6 +33,10 @@ function normalizeShadowBody(payload) {
 async function ingressTask(payload) {
   const { shadow, sessionKey: sid, cap, protection } = payload;
   if (!managed || shadow !== shadowDirectory() || cap !== shadowMaxBytes() || shadowAccessFused()) return false;
+  if (payload.operation === "ingress-evidence") {
+    const { findEvidence } = await import("./penro-evidence.js");
+    return findEvidence(payload);
+  }
   if (payload.operation === "ingress-metrics") {
     const { details } = payload;
     const recorded = appendDecision(shadow, { sid, ...details, kind: "ingress-offload" }, protection);
@@ -53,7 +57,7 @@ async function handle(id, payload) {
   if (!managed) registerSelfWorkerOwner();
   try {
     const normalized = normalizeShadowBody(payload);
-    const result = normalized.operation === "ingress" || normalized.operation === "ingress-metrics"
+    const result = ["ingress", "ingress-metrics", "ingress-evidence"].includes(normalized.operation)
       ? await ingressTask(normalized) : saveShadowTransaction(normalized);
     if (managed && result?.reason === "retry-main-thread-reclaim") {
       // Hold FIFO queue position until the parent completes its synchronous

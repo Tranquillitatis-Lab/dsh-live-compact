@@ -215,18 +215,36 @@ export function loadArchive(session, target, cap) {
   return { record, text };
 }
 
-// Resolve only the original result associated with the admitted preview.
-// A repeated ID quoting the same preview is not a second source.
-export function loadBoundIngress(session, event) {
-  const id = event.data.message.toolCallId;
-  const bound = { id: session.id, [inheritedEvent]: event };
-  const { text, record } = loadArchive(bound, "ingress:" + id, 256 * 1024);
-  if (event.seq - record.resultFrom > 64) denied();
-  for (let i = record.resultFrom; i < event.seq; i++) {
+// Pass only the binding to the worker, never a Session or a candidate body.
+// A later result quoting an earlier preview cannot reuse its proof.
+export function ingressProof(session, event, automatic) {
+  const message = event.data.message;
+  const id = message.toolCallId;
+  let from = Math.max(0, event.seq - 64);
+  let owner;
+  for (let i = event.seq - 1; i >= from; i--) {
     const previous = session.eventAt(i);
-    if (!previous || (previous.type === "tool/result" && previous.data.message.toolCallId === id)) denied();
+    if (previous?.seq !== i) denied();
+    if (!owner && previous.type === "assistant/message") owner = previous.data.message;
+    if (previous.type === "tool/result" && previous.data.message.toolCallId === id) {
+      from = i + 1;
+      break;
+    }
   }
-  return text;
+  if (automatic) {
+    const route = session.requestHeader()?.config;
+    if (!route?.provider || !route.model || owner?.source?.provider !== route.provider ||
+        owner.source.model !== route.model || !owner.content.some(b => b.type === "tool-call" && b.id === id)) denied();
+  }
+  const preview = message.content.filter(b => b.type === "text").map(b => b.text).join("\n");
+  return { target: "ingress:" + id, seq: event.seq, from, previewSha256: digest(preview) };
+}
+
+export function loadBoundIngress(sid, proof, budget) {
+  const { text, record } = loadArchive({ id: sid }, proof.target, budget);
+  if (!Number.isSafeInteger(record.resultFrom) || record.resultFrom < proof.from ||
+      record.resultFrom > proof.seq || record.previewSha256 !== proof.previewSha256) denied();
+  return { text, bytes: record.bytes };
 }
 
 function lookup(session, target, resultSeq) {

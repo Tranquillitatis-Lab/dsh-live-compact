@@ -5,6 +5,7 @@ import { resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
 import { paused } from "./penro-controls.js";
 import { archiveIngress } from "./penro-vault.js";
+import { activeSample } from "./penro-evidence.js";
 import { validArchiveId } from "./penro-ids.js";
 import { shadowDirectory } from "./shadow.js";
 import { backgroundJobReceipt, exitCodeOf } from "./plan.js";
@@ -168,6 +169,15 @@ export function prepareOffload(engine, exec, result, controller, settings) {
     ? backgroundJobReceipt(text, name) : undefined;
   const marker = receipt ? "\n" + receipt.marker : shellExitMarker(name, result, text);
   let body = (!result.isError && structured(text, lines)) || excerpt(lines);
+  // Protect an exact task reference even in a completely uniform table. The
+  // ordinary price gate below still sees the full cost of the replacement.
+  if (!result.isError && !agent.session.inheritedEventCount && policy.settings.preset !== "paper-v1") {
+    const sample = activeSample(agent.session, text, body);
+    if (sample) {
+      const next = body + "\nRequested record: " + sample;
+      if (controller.estimate(next) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS / 2) body = next;
+    }
+  }
   // Keep the terminal status last, even when the tail was clipped or summarized.
   if (marker) {
     const trimmed = body.trimEnd();

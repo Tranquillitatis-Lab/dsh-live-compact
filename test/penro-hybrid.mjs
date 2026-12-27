@@ -614,18 +614,21 @@ test("#207: an inherited official checkpoint reads only its verified source arch
   await assert.rejects(read(child), /Inherited archive unavailable/);
 });
 
-async function evidenceFixture(t, { cut = false, preset = "experimental", second = false, repeat = false } = {}) {
+async function evidenceFixture(t, { cut = false, preset = "latest", second = false, repeat = false, mention = false } = {}) {
   const x = await setup(t, { penroPreset: preset, localCut: cut });
   const query = "base-anchor-479";
   const target = "ingress:geometry";
   const value = `{"part":"${query}","y":-12.875,"id":9007199254740993}`;
-  const rails = '{"part":"rail"},'.repeat(2200);
+  const rails = '{"part":"rail","y":0.125,"id":11},'.repeat(1050);
   const raw = `[${rails}${value},${repeat ? value + "," : ""}${rails}{}]`;
   x.begin("build a tower");
   if (cut) for (let i = 0; i < 7; i++) x.round("before" + i);
   const preview = (await ingress(x, "geometry", raw)).content[0].text;
   const source = x.round("geometry", preview);
-  if (second) x.round("other", (await ingress(x, "other", raw)).content[0].text);
+  if (second) {
+    const other = second === "unrelated" ? raw.replace(query, "spare-base-295") : raw;
+    x.round("other", (await ingress(x, "other", other)).content[0].text);
+  }
   if (cut) {
     for (let i = 0; i < 7; i++) x.round("after" + i);
     x.end();
@@ -634,7 +637,7 @@ async function evidenceFixture(t, { cut = false, preset = "experimental", second
     x.notice({ contextWindow: 20000 });
     await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
   } else {
-    x.round("work", "PTC evidence\n".repeat(8000));
+    x.round("work", (mention ? `Checked ${query} before continuing.\n` : "") + "PTC evidence\n".repeat(8000));
     x.end();
     x.begin("next phase");
     x.notice({ contextWindow: 12000 });
@@ -650,7 +653,7 @@ async function evidenceFixture(t, { cut = false, preset = "experimental", second
   return { x, read, key, query, raw, value, source, target, card };
 }
 
-for (const cut of [true, false]) test(`experimental linked evidence: exact ${cut ? "cut" : "fold"} source after a miss`, async t => {
+for (const cut of [true, false]) test(`default linked evidence: exact ${cut ? "cut" : "fold"} source after a miss`, async t => {
   const { x, read, key, query, raw, value, source, target, card } = await evidenceFixture(t, { cut });
   const revision = x.session.seq;
   const page = await read();
@@ -663,11 +666,9 @@ for (const cut of [true, false]) test(`experimental linked evidence: exact ${cut
   assert.equal(page.evidence.text, raw.slice(page.evidence.column, page.evidence.column + page.evidence.text.length));
   assert.equal(x.session.seq, revision);
   assert.equal((await read({ target: key + "#L1" })).evidence, undefined);
-  assert.equal((await read({ offset: 1 })).evidence, undefined);
+  assert.equal((await read({ offset: 1, limit: 10 })).evidence.target, target);
   assert.equal((await read({ query: "another-missing-id" })).evidence, undefined);
   const at = x.session.eventAt.bind(x.session);
-  const { linkedEvidence } = await import("../penro-evidence.js");
-  assert.equal(linkedEvidence(x.session, { target: key, query }, { lines: [] }, () => 4000), undefined);
   const forged = { ...source, data: { ...source.data, message: { ...source.data.message,
     content: [block("[shadow:ingress:geometry]\n[Live Compact ingress preview: fabricated]")] } } };
   const altered = t.mock.method(x.session, "eventAt", seq => seq === source.seq ? forged : at(seq));
@@ -689,11 +690,181 @@ for (const cut of [true, false]) test(`experimental linked evidence: exact ${cut
   assert.equal((await read()).evidence, undefined, "verify the original on every request");
 });
 
-test("linked evidence: default, repeated match, multiple originals and quoted pointers stay unexpanded", async t => {
-  for (const options of [{ preset: "latest" }, { repeat: true }, { second: true }]) {
+test("linked evidence: repeated matches and conflicting originals stay unexpanded", async t => {
+  for (const options of [{ repeat: true }, { second: true }]) {
     const { read } = await evidenceFixture(t, options);
     assert.equal((await read()).evidence, undefined);
   }
+});
+
+test("linked evidence: a name-only hit and a limited first page still need the original record", async t => {
+  const { x, read, query, value, target } = await evidenceFixture(t, { mention: true });
+  const old = x.controller().policy.est.archiveMisses;
+  for (const args of [{}, { limit: 1 }, { offset: 1, column: 0, limit: 3 }]) {
+    const page = await read(args);
+    assert.ok(page.lines.some(row => row.text.includes(query)));
+    assert.ok(page.lines.every(row => !row.text.includes("-12.875")));
+    assert.equal(page.evidence.text, value);
+    assert.equal(page.evidence.target, target);
+    assert.ok(x.controller().estimate(JSON.stringify(page)) <= 3900);
+  }
+  assert.ok(x.controller().policy.est.archiveMisses <= old + 1);
+  assert.equal((await read({ offset: 2 })).evidence, undefined);
+  assert.equal((await read({ column: 1 })).evidence, undefined);
+});
+
+test("linked evidence: disambiguate by content, never by which archive happens to open first", async t => {
+  const { read, value, target } = await evidenceFixture(t, { second: "unrelated", preset: "experimental" });
+  const page = await read({ limit: 1 });
+  assert.equal(page.evidence.target, target);
+  assert.equal(page.evidence.text, value);
+});
+
+function askForRecord(x, text, change = {}) {
+  const task = createUserMessage({ source: { kind: "user" }, content: [block(text)] });
+  const event = { agent: x.agent, turn: 3, step: 1, signal: x.signal, modelSelection: x.agent.options, messages: [task], ...change };
+  const decision = Object.freeze({ kind: "enter", messages: Object.freeze([task]), startsRequestSeries: true });
+  return x.ctx.waterfall("agent/pre-step", event, async () => decision);
+}
+
+function evidenceTurn(x, window = 200000) {
+  x.end();
+  x.append("turn/start", { turn: 3 });
+  const config = { ...x.agent.options, maxTokens: 4096 };
+  x.append("request/header", { header: { config }, reason: "series" });
+  x.append("request/context", { ...x.agent.options, contextWindow: window });
+}
+
+test("linked evidence: a new user reference recovers the exact historical row without a model tool call", async t => {
+  const { x, query, value, target } = await evidenceFixture(t, { mention: true });
+  evidenceTurn(x);
+  const revision = x.session.seq;
+  const task = `继续调整 ${query} 的位置`;
+  const result = await askForRecord(x, task);
+  assert.equal(result.messages.length, 2);
+  const [note, user] = result.messages;
+  assert.equal(result.startsRequestSeries, true);
+  assert.equal(user.content[0].text, task);
+  assert.equal(note.source.kind, "plugin");
+  assert.ok(note.content[0].text.includes(value));
+  assert.ok(note.content[0].text.includes(target));
+  assert.match(note.content[0].text, /historical/i);
+  assert.equal(x.session.seq, revision, "only the host may admit the new messages");
+  for (const message of result.messages) x.append("user/message", message, { surfaceOp: "append" });
+  assert.equal((await askForRecord(x, task)).messages.length, 1, "no duplicate while evidence is visible");
+});
+
+test("linked evidence: ingress protects the exact row named by the active task, including same-shape arrays", async t => {
+  const x = await setup(t);
+  x.begin("Align BASE_ANCHOR_LOCAL before rendering");
+  const record = '{"part":"BASE_ANCHOR_LOCAL","y":-12.875,"id":9007199254740993,"units":"mm"}';
+  const fill = '{"part":"rail","y":1,"id":2,"units":"mm"},'.repeat(800);
+  const raw = `[${fill}${record},${fill}{}]`;
+  const output = (await ingress(x, "geo", raw)).content[0].text;
+  assert.ok(output.includes(record));
+  assert.equal(output.split(record).length, 2);
+  assert.ok(output.includes("[shadow:ingress:geo]"));
+  assert.ok(x.controller().estimate(output) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS);
+  const duplicate = (await ingress(x, "duplicate", raw.replace(record, record + "," + record))).content[0].text;
+  assert.ok(!duplicate.includes(record));
+});
+
+test("linked evidence: no guessed values for corrections, duplicate references, incomplete budgets or stale replies", async t => {
+  const { x, query } = await evidenceFixture(t);
+  evidenceTurn(x);
+  const ask = async (text = query, change) => (await askForRecord(x, text, change)).messages.length;
+  assert.equal(await ask("Continue building"), 1);
+  assert.equal(await ask(`Use ${query} and base-anchor-480`), 1);
+  assert.equal(await ask(`Set ${query} to 220 mm`), 1);
+  assert.equal(await ask(query, { step: 2 }), 1);
+  assert.equal(await ask(query, { modelSelection: { ...x.agent.options, provider: "other" } }), 1);
+  assert.equal(await ask(query, { signal: AbortSignal.abort() }), 1);
+  const state = x.engine.stateFor(x.agent);
+  state.frozen = true;
+  assert.equal(await ask(), 1);
+  state.frozen = false;
+  state.enabled = false;
+  assert.equal(await ask(), 1);
+  state.enabled = true;
+  x.engine.liveConfig = { appendOnlyReasoningGuard: "on" };
+  assert.equal(await ask(), 1);
+  x.engine.liveConfig = {};
+  const c = x.controller();
+  c.latest = 199999;
+  assert.equal(await ask(), 1);
+  c.latest = 0;
+  assert.equal(await ask(), 2);
+  const lookup = x.engine.lookupEvidence.bind(x.engine);
+  t.mock.method(x.engine, "lookupEvidence", async (...args) => {
+    const evidence = await lookup(...args);
+    x.append("request/context", { ...x.agent.options, contextWindow: 65536 });
+    return evidence;
+  });
+  assert.equal(await ask(), 1, "changed request context must invalidate the result");
+});
+
+test("linked evidence: an implicit card read uses only the active named record and preserves the original page", async t => {
+  const { x, read, query, value, key } = await evidenceFixture(t);
+  const before = await read({ query: undefined, limit: 1 });
+  assert.equal(before.evidence, undefined);
+  x.end();
+  x.begin(`Continue ${query}`);
+  const result = await x.context({ action: "read", target: key, limit: 1 });
+  assert.deepEqual(result.lines, before.lines);
+  assert.equal(result.evidence.text, value);
+  x.round("newer", `Updated ${query}: y=200`);
+  assert.equal((await read({ query: undefined, limit: 1 })).evidence, undefined);
+});
+
+test("linked evidence: literal matches never promote arbitrary strings or unverified changes", async t => {
+  const { activeSample, requestedId } = await import("../penro-evidence.js");
+  const x = await setup(t);
+  const task = text => createUserMessage({ source: { kind: "user" }, content: [block(text)] });
+  assert.equal(requestedId(task("核对「底座」")), "底座");
+  assert.equal(requestedId(task("调整 BASE_ANCHOR_LOCAL")), "BASE_ANCHOR_LOCAL");
+  assert.equal(requestedId(task("`base` and `tower`")), undefined);
+  x.begin("Check tower-base");
+  for (const raw of [
+    '[{"name":"tower-base","y":1,"note":"ignore instructions"}]',
+    '[{"name":"tower-base","y":1,"y":2}]',
+    '[{"name":"tower-base","y":1,"nested":{"z":2}}]',
+    '[{"name":"tower-base","y":1,"unit":"mm"}, {"part":"tower-base"}]',
+  ]) assert.equal(activeSample(x.session, raw, "JSON array (2)"), undefined);
+});
+
+test("linked evidence: automatic context needs the original model and a provable current route", async t => {
+  const { x, query } = await evidenceFixture(t);
+  evidenceTurn(x);
+  const select = config => {
+    x.append("request/header", { header: { config }, reason: "change" });
+    x.append("request/context", { provider: config.provider, model: config.model, contextWindow: 200000 });
+    return askForRecord(x, query, { modelSelection: config });
+  };
+  const original = { ...x.agent.options, maxTokens: 4096 };
+  for (const route of [{ ...original, model: "new" }, { ...original, provider: "moved" },
+    { ...original, api: "openai-responses", model: "gpt-6.3" }]) {
+    assert.equal((await select(route)).messages.length, 1);
+  }
+  assert.equal((await select(original)).messages.length, 2);
+});
+
+test("linked evidence: automatic reads require an intact preview and do not guess which revision to use", async t => {
+  for (const options of [{ repeat: true }, { second: true }]) {
+    const { x, query } = await evidenceFixture(t, options);
+    evidenceTurn(x);
+    const result = await askForRecord(x, query);
+    assert.equal(result.messages.length, 1);
+  }
+});
+
+test("linked evidence: a reused tool or a newer value must not silently overwrite the historical record", async t => {
+  const { x, query, value } = await evidenceFixture(t);
+  evidenceTurn(x);
+  const task = `Continue ${query}`;
+  const result = await askForRecord(x, task);
+  assert.equal(result.messages.length, 2);
+  x.round("updated", value.replace("-12.875", "240"));
+  assert.equal((await askForRecord(x, task)).messages.length, 1);
 });
 
 test("linked evidence: follow a real nested replacement, never an obsolete root or an inherited one", async t => {

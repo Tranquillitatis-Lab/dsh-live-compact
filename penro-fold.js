@@ -802,13 +802,12 @@ export class PenroSessionController {
         if (!origin) throw error;
         throw Error("Inherited archive unavailable: missing or unverifiable original, or invalid read range");
       }
-      if (!origin && this.policy.settings.preset === "experimental") {
-        const evidence = linkedEvidence(session, args, page, this.estimate);
+      if (!origin && !paused(this.state) && this.policy.settings.preset !== "paper-v1") {
+        const evidence = await linkedEvidence(this.engine, exec.agent, args, page, this.estimate, exec.signal);
+        exec.signal?.throwIfAborted();
         if (evidence) {
           page.evidence = evidence;
           this.recordReread(evidence.target);
-          this.log("recall", { target: args.target });
-          return page;
         }
       }
       if (this.policy.settings.preset === "latest") {

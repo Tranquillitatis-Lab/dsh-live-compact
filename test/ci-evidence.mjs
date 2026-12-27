@@ -1,0 +1,86 @@
+// node test/ci-evidence.mjs <built DSH checkout> (verified on 0.3.0-rc.2).
+// Production Agent Loop, native tool registry, memory session and a scripted
+// adapter. This deliberately uses no provider profile or network transport.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { pathToFileURL } from "node:url";
+
+const checkout = process.argv[2];
+if (!checkout) throw Error("Usage: node test/ci-evidence.mjs <built DSH checkout>");
+const packages = resolve(checkout, "packages");
+const host = createRequire(join(packages, "core/agent-loop/package.json"));
+const load = name => import(pathToFileURL(host.resolve("@deepseek-ai/" + name)));
+const { Context } = await load("cordis");
+const { LlmAdapter, createUserMessage } = await load("dsh-llm");
+const { MemorySessionDataService } = await load("dsh-agent-loop-testkit");
+const { TokenMeter } = await import(pathToFileURL(join(packages, "llm/token-meter/lib/index.js")));
+const record = '{"part":"base-anchor-479","y":-12.875,"id":9007199254740993,"units":"mm"}';
+const rail = '{"part":"rail","y":0,"id":98,"units":"mm"},'.repeat(850);
+
+class OfflineAdapter extends LlmAdapter {
+  seen = [];
+  async resolveModel(provider, model) {
+    return { provider, id: model, name: model, context: { contextWindow: 200000 }, defaultMaxTokens: 4096 };
+  }
+  async *stream({ messages }) {
+    assert.ok(Object.isFrozen(messages));
+    const text = messages.flatMap(m => m.content.map(b => b.text ?? ""));
+    this.seen.push({ record: text.some(s => s.includes(record)), preview: text.some(s => s.includes("[shadow:ingress:geometry]")) });
+    if (this.seen.length === 1) {
+      yield { type: "block-start", index: 0, blockType: "tool-call" };
+      yield { type: "tool-call-delta", index: 0, id: "geometry", name: "geometry", argumentsDelta: "{}" };
+      yield { type: "block-end", index: 0, block: { type: "tool-call", id: "geometry", name: "geometry", arguments: "{}" } };
+      yield { type: "finish", reason: { kind: "tool-calls" } };
+      return;
+    }
+    yield { type: "block-start", index: 0, blockType: "text" };
+    yield { type: "text-delta", index: 0, text: "OK" };
+    yield { type: "block-end", index: 0, block: { type: "text", text: "OK" } };
+    yield { type: "finish", reason: { kind: "stop" } };
+  }
+}
+
+test("named geometry reaches a real loop once, without a recall call or a transient prefix", async t => {
+  const root = mkdtempSync(join(tmpdir(), "lc-evidence-"));
+  const ctx = new Context();
+  const saved = process.env.SPINE_SHADOW_DIR;
+  process.env.SPINE_SHADOW_DIR = join(root, "shadow");
+  t.after(async () => {
+    try { await ctx.fiber.dispose(); } finally {
+      if (saved === undefined) delete process.env.SPINE_SHADOW_DIR;
+      else process.env.SPINE_SHADOW_DIR = saved;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  const { default: Engine } = await import("../index.js");
+  for (const service of [(await load("dsh-llm")).default, (await load("dsh-session-store")).default,
+    MemorySessionDataService, (await load("dsh-session-projection")).default, (await load("dsh-system-prompt")).default,
+    (await load("dsh-tools")).default, await load("dsh-tool-registry-native"), (await load("dsh-agent")).default,
+    TokenMeter, (await load("dsh-agent-loop")).default]) await ctx.plugin(service, {});
+  const adapter = new OfflineAdapter(), errors = [];
+  ctx.on("agent/error", ({ error }) => errors.push(error));
+  ctx.effect(() => ctx.llm.registerAdapter(["mock"], adapter));
+  ctx.effect(() => ctx.tools.register({
+    name: "geometry", description: "Test geometry", host: "independent", parameters: { type: "object", properties: {} },
+    output: { schema: { type: "string" }, render: (_, text) => [{ type: "text", text }] },
+    execute: async () => `[${rail}${record},${rail}{}]`,
+  }));
+  ctx.provide("toolResultPruner", { pruneSession() {} });
+  const engine = new Engine(ctx, { auto: true });
+  await engine.answeredRoute;
+  const agent = await ctx.agentLoop.create("evidence-loop", { provider: "mock", model: "offline" });
+  for (const text of ["Inspect the geometry", "Adjust base-anchor-479", "Check base-anchor-479 again"]) {
+    agent.followup(createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } }));
+    await agent.whenIdle();
+  }
+  assert.deepEqual(errors, []);
+  assert.ok(adapter.seen[1].preview);
+  assert.deepEqual(adapter.seen.map(r => r.record), [false, false, true, true]);
+  const events = agent.session.snapshotEvents();
+  assert.equal(events.filter(e => e.type === "tool/call").length, 1);
+  assert.equal(events.filter(e => e.data?.source?.plugin === "dsh-live-compact").length, 1);
+});

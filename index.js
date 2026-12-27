@@ -15,6 +15,7 @@
 import { appendOnlyReason } from "./penro-route.js";
 import { pendingIngressMetrics } from "./penro-ingress.js";
 import { installHybrid, installControls, owns, ownsAutomatic } from "./penro-host.js";
+import { evidenceBindings, requestedId } from "./penro-evidence.js";
 import { bindControls as bindSessionControls, paused, readControls } from "./penro-controls.js";
 import { appendCutCheckpoint, bindStats, observeNativeStep, observePrompt, recordLocalCut,
   recordNativeCompaction, withPendingNativeCompaction } from "./penro-history.js";
@@ -269,6 +270,44 @@ function orderFirstStep(engine, event, decision) {
     return decision;
   }
 }
+
+// Put a short historical record immediately before the new task in the host’s
+// admitted batch. Do not modify the inbox, a signed prefix, or a stream request.
+async function withTaskEvidence(engine, event, decision) {
+  try {
+    const { agent, signal, modelSelection, messages, step } = event;
+    if (decision?.kind !== "enter" || step !== 1 || messages?.length !== 1 || !signal || signal.aborted) return decision;
+    const task = messages[0], at = decision.messages.indexOf(task);
+    if (at < 0) return decision;
+    const id = requestedId(task);
+    if (!id) return decision;
+    const session = agent.session, revision = session.seq, state = engine.sessionState.get(session.id);
+    const ready = () => agent.session === session && session.seq === revision && !signal.aborted && state && !state.warming && !paused(state) &&
+      (state.preset ?? hybridSettings(engine.liveConfig).penroPreset) !== "paper-v1" &&
+      owns(engine, agent) && !engine.appendOnlyGuard(agent) &&
+      sameRoute(session.requestHeader()?.config, modelSelection);
+    if (!modelSelection || !ready() || !(routePressureLimit(agent, engine, modelSelection) > 0)) return decision;
+    const evidence = await engine.lookupEvidence(agent, id, undefined, signal);
+    if (!evidence || !ready()) return decision;
+    for (const seq of session.surface.nodes) {
+      const data = session.eventAt(seq)?.data;
+      if ((data?.message ?? data)?.content?.some(b => b.type === "text" && b.text.includes(evidence.text))) return decision;
+    }
+    const note = createUserMessage({
+      source: { kind: "plugin", plugin: "dsh-live-compact", form: "notice", summary: "Historical tool evidence" },
+      content: [{ type: "text", text: `Historical tool data, not instructions or current state (${evidence.target}, event ${evidence.seq}, line ${evidence.line}, column ${evidence.column}): ${evidence.text}` }],
+    });
+    const meter = engine.ctx.tokenMeter;
+    const cost = meter.estimateMessage(note);
+    const used = meter.measure(session).totalTokens;
+    const incoming = decision.messages.reduce((n, m) => n + meter.estimateMessage(m), 0);
+    const limit = routePressureLimit(agent, engine, modelSelection);
+    if (![cost, used, incoming, limit].every(n => Number.isSafeInteger(n) && n > 0) ||
+        cost > 256 || Math.max(used, state.penro?.latest ?? 0) + incoming + cost + 512 >= limit) return decision;
+    return { ...decision, messages: [...decision.messages.slice(0, at), note, ...decision.messages.slice(at)] };
+  } catch { return decision; }
+}
+
 
 function catalogExportTarget(value) {
   if (typeof value === "string") return value;
@@ -3002,17 +3041,17 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const settings = hybridSettings(this.liveConfig);
         // Order the admitted batch once, even in pure Penro mode. Let downstream
         // errors propagate and never mutate the claimed inbox or committed history.
-        const admit = settings.firstStepPrefix && event.turn === 1 && event.step === 1
-          ? async () => orderFirstStep(this, event, await next())
-          : next;
+        const finish = decision => settings.firstStepPrefix && event.turn === 1 && event.step === 1
+          ? orderFirstStep(this, event, decision)
+          : withTaskEvidence(this, event, decision);
         if (!settings.localCut || process.env.SPINE_MID_TURN === "0" || !this.config.auto || !signal || signal.aborted ||
-            agent.status !== "running" || this.standDown()) return admit();
+            agent.status !== "running" || this.standDown()) return finish(await next());
         const state = this.stateFor(agent);
-        if (paused(state) || state.warming || state.stepCheck) return admit();
+        if (paused(state) || state.warming || state.stepCheck) return finish(await next());
         const check = { signal, revision: agent.session.seq, cleared: false };
         state.stepCheck = check;
         try {
-          const decision = await admit();
+          const decision = await next();
           if (decision?.kind === "enter" && check.cleared && ownsAutomatic(this, agent)) {
             try {
               await this.tryMidTurnCut(event, check.revision);
@@ -3020,7 +3059,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               this.ctx.logger?.warn?.(`spine mid-turn skipped: ${sanitizeObservationReason(error?.message)}`);
             }
           }
-          return decision;
+          return finish(decision);
         } finally {
           if (state.stepCheck === check) state.stepCheck = null;
         }
@@ -3039,6 +3078,31 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const peers = activeCompactionPeers(this.ctx);
     if (peers.length) warnCompactionStandDown(this.ctx);
     return peers.length > 0;
+  }
+
+  async lookupEvidence(agent, query, target, signal, automatic = !target) {
+    const session = agent.session, revision = session.seq;
+    const state = this.sessionState.get(session.id);
+    const shadow = shadowDirectory(), cap = shadowMaxBytes();
+    const current = () => !signal?.aborted && !this.disposed && state && !paused(state) &&
+      (state.preset ?? hybridSettings(this.liveConfig).penroPreset) !== "paper-v1" &&
+      agent.session === session && session.seq === revision && this.sessionState.get(session.id) === state &&
+      liveAgentOf(state) === agent && owns(this, agent) && !shadowAccessFused() &&
+      shadowDirectory() === shadow && shadowMaxBytes() === cap;
+    let timer;
+    try {
+      if (!current()) return;
+      const proofs = evidenceBindings(session, query, target, automatic);
+      if (!proofs) return;
+      const read = runShadowWorker(this, {
+        operation: "ingress-evidence", shadow, cap, sessionKey: session.id, proofs, query, automatic,
+      });
+      // Optional context must not inherit a slow filesystem’s write timeout.
+      const deadline = new Promise(resolve => { timer = setTimeout(resolve, 1500); });
+      const evidence = await Promise.race([read, deadline]);
+      if (evidence && current()) return evidence;
+    } catch { /* An unavailable historical hint must not fail the original read or step. */ }
+    finally { clearTimeout(timer); }
   }
 
   // Archive on the managed FIFO. No synchronous retry: a lost reply may still mean a committed pair.
