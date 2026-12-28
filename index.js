@@ -2438,12 +2438,20 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
   return selectOrdinary();
 }
 
+// In Thunder the same selected nodes can produce either an attached prefix
+// or a compact request. Snapshot only the inputs to that decision.
+function thunderKey(state) {
+  if (process.env.SPINE_THUNDER !== "1") return;
+  const small = process.env.SPINE_THUNDER_MODEL === "27b";
+  return [small, small ? state.lastPrefixTokens : null, contentHash(state.lastPrefix || "")];
+}
+
 class DeferredPressureRange extends Error {}
 
 // Basic selects immutable surface nodes. Appending to the retained tail
 // changes session.seq but not the selected prefix or its projections.
 // Keep only a digest, never the header, tool definitions or endpoint.
-function pressureRangeKey(engine, agent, route, window, start, end) {
+function pressureRangeKey(engine, agent, route, window, start, end, thunder) {
   const { session } = agent;
   const generation = session.surface.contentGeneration;
   if (!Number.isSafeInteger(generation) || !route || !Number.isSafeInteger(window) || window <= 0) return;
@@ -2451,7 +2459,7 @@ function pressureRangeKey(engine, agent, route, window, start, end) {
     const header = session.requestHeader();
     if (!modelRoute(header?.config)) return;
     return contentHash(JSON.stringify([
-      start, end, generation, header.config, header.tools, session.toolHistory?.(),
+      start, end, generation, thunder, header.config, header.tools, session.toolHistory?.(),
       session.requestContext?.()?.contextWindow, engine.pressureBudget,
       route.provider, route.model, route.baseURL, window,
       engine.config.maxTokens, engine.config.minSummaryTokens, engine.config.headroomTokens,
@@ -5227,7 +5235,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!context.legacy && loneCheckpoint(session, start, end)) throw new LoneCheckpointCompactionError();
     const { state, retry } = context;
     if (retry && state.noShrink === retry.hold && Date.now() < retry.hold.until &&
-        retry.hold.key === pressureRangeKey(this, agent, retry.route, retry.window, start, end)) {
+        retry.hold.key === pressureRangeKey(this, agent, retry.route, retry.window, start, end, thunderKey(state))) {
       context.deferred = true;
       throw new DeferredPressureRange();
     }
@@ -7241,12 +7249,19 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     try {
       assertCompactionOwner(this, agent, session);
       let officialResult;
-      if (process.env.SPINE_THUNDER !== "1") {
-        const estimatedInputTokens = this.estimateOfficialSummaryInput(input.messages);
-        const windowLimit = await this.officialSummaryWindow(agent, signal);
-        const pressure = this.pressureContexts?.get(signal);
-        if (pressure) pressure.summaryWindow = windowLimit;
+      const pressure = this.pressureContexts?.get(signal);
+      const thunder = process.env.SPINE_THUNDER === "1";
+      let windowLimit;
+      if (!thunder || pressure?.state) {
+        windowLimit = await this.officialSummaryWindow(agent, signal);
         assertCompactionOwner(this, agent, session);
+        if (pressure) {
+          pressure.summaryWindow = windowLimit;
+          pressure.thunder = thunder ? thunderKey(state) : undefined;
+        }
+      }
+      if (!thunder) {
+        const estimatedInputTokens = this.estimateOfficialSummaryInput(input.messages);
         let slimmed = false;
         const preSlim = () => {
           if (!officialSaved || !existsSync(officialShadowFile)) {
@@ -7446,7 +7461,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     let result;
     const profile = await this.summaryProfile();
     assertOwner();
-    const attempt = pressure?.state && pressureRangeKey(this, agent, route, pressure.summaryWindow, pressure.start, pressure.end);
+    const attempt = pressure?.state && pressureRangeKey(this, agent, route, pressure.summaryWindow,
+      pressure.start, pressure.end, pressure.thunder);
     try {
       // Guard both stream entry points even when Basic owns the capacity check.
       // The instruction hook runs first, then pricing and the final owner check.
