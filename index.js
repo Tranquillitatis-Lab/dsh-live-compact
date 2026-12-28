@@ -7244,7 +7244,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       if (process.env.SPINE_THUNDER !== "1") {
         const estimatedInputTokens = this.estimateOfficialSummaryInput(input.messages);
         const windowLimit = await this.officialSummaryWindow(agent, signal);
-        const pressure = this.pressureContexts.get(signal);
+        const pressure = this.pressureContexts?.get(signal);
         if (pressure) pressure.summaryWindow = windowLimit;
         assertCompactionOwner(this, agent, session);
         let slimmed = false;
