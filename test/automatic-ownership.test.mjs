@@ -139,6 +139,127 @@ test("#190 foreign engines keep all automatic hooks, including overflow and swit
   assert.equal(calls.length, 0);
 });
 
+// Keep a large recent message outside the selected prefix. Appending small
+// tool results changes session.seq, but not the work sent for summarization.
+async function unchangedPrefix(t, config = {}) {
+  const caps = BasicCompactionEngine.Config.dict.maxPressureFailures ? { maxPressureFailures: 6, retainTail: true } : {};
+  const x = await setup(t, { auto: true, appendOnlyReasoningGuard: "on", retainTokens: 8192, ...caps, ...config });
+  const { agent, llm, session, engine, signal } = x;
+  const route = { ...reasoningRoute, maxTokens: 32000 };
+  agent.model = { current: () => undefined };
+  Object.assign(agent.options, route);
+  agent.status = "running";
+  agent.inbox = { nextStep: [], nextTurn: [] };
+  const context = { ...route, contextWindow: 146000 };
+  llm.resolveModelInfo = async () => ({ context });
+  const calls = [];
+  llm.stream = async function* (options) {
+    calls.push(options.maxTokens);
+    yield { type: "text-delta", index: 0, text: "test".repeat(11000) };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+  x.begin();
+  x.round("prior", "test".repeat(10000));
+  // 0.4 keeps tool replies unread until the next assistant answer. Give
+  // every host the same fully answered prefix before testing tail growth.
+  const pair = x.nextStep();
+  x.append("step/start", pair);
+  x.append("assistant/message", { ...pair, stream: [], message: createAssistantMessage({
+    source: route, content: [{ type: "text", text: "Noted." }],
+  }) }, { surfaceOp: "append" });
+  x.append("step/end", pair);
+  x.end();
+  x.begin("test".repeat(107000));
+  x.append("request/context", context);
+  const pressure = (trigger = "pressure") => engine.compactIfNeeded(agent, trigger, signal);
+  return { ...x, calls, pressure, route, context, starts: () =>
+    session.snapshotEvents().filter(event => event.type === "compaction/start").length };
+}
+
+test("no-shrink: a rejected prefix is not sent again on each step and the hold expires", async t => {
+  const x = await unchangedPrefix(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const before = x.session.surface.replaceGeneration;
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  for (let i = 1; i <= 4; i++) {
+    x.round("small-" + i, "test".repeat(1000));
+    assert.equal(await x.pressure(), null);
+  }
+  now += 29999;
+  assert.equal(await x.pressure(), null);
+  assert.equal(x.calls.length, 1);
+  assert.equal(x.starts(), 1, "no duplicate transaction or archive for the same rejected prefix");
+  assert.equal(x.session.surface.replaceGeneration, before);
+  const records = decisions().filter(row => row.reason === "pressure-no-shrink");
+  assert.equal(records.length, 1, "skips must not extend the original deadline");
+  assert.equal(records[0].retryNotBefore, new Date(now + 1).toISOString());
+  now++;
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  assert.equal(x.calls.length, 2);
+});
+
+test("no-shrink: newly eligible work can be summarized before the timeout", async t => {
+  const x = await unchangedPrefix(t);
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  x.round("enough-to-move-the-tail", "test".repeat(9000));
+  assert.ok(await x.pressure());
+  assert.equal(x.calls.length, 2);
+  assert.equal(x.session.surface.replaceGeneration, 1);
+});
+
+test("no-shrink: route, budget, content, and overflow can invalidate a hold", async t => {
+  for (const change of ["endpoint", "reserve", "window", "replace", "overflow", "model", "tools"]) await t.test(change, async t => {
+    const x = await unchangedPrefix(t);
+    let endpoint = "https://first.invalid";
+    x.engine.providerRoute = (_, target) => ({ ...target, baseURL: endpoint });
+    await assert.rejects(x.pressure(), /summary is not smaller/);
+    if (change === "endpoint") endpoint = "https://second.invalid";
+    if (change === "reserve") x.append("request/header", { header: { config: { ...x.route, maxTokens: 33000 } }, reason: "change" });
+    if (change === "window") x.llm.resolveModelInfo = async () => ({ context: { ...x.context, contextWindow: 145000 } });
+    if (change === "model") x.append("request/header", { header: { config: { ...x.route, model: "changed" } }, reason: "change" });
+    if (change === "tools") x.append("request/header", { header: { config: x.route, tools: [
+      { name: "status", description: "Read status", parameters: { type: "object", properties: {} } },
+    ] }, reason: "change" });
+    if (change === "replace") {
+      const seq = x.session.surface.nodes[0], event = x.session.eventAt(seq);
+      x.append(event.type, createUserMessage({ content: [{ type: "text", text: "updated" }], source: { kind: "user" } }),
+        { surfaceOp: { op: "replace", startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] });
+    }
+    await assert.rejects(x.pressure(change === "overflow" ? "context-overflow" : "pressure"), /summary is not smaller/);
+    assert.equal(x.calls.length, 2);
+  });
+});
+
+test("no-shrink: a provider error with identical wording still uses the transport backoff", async t => {
+  const x = await unchangedPrefix(t);
+  const failure = new Error("summary is not smaller than the shadowed content (from provider)");
+  let calls = 0;
+  x.llm.stream = async function* () { calls++; throw failure; };
+  await assert.rejects(x.pressure(), error => error === failure);
+  x.round("changed", "test".repeat(9000));
+  assert.equal(await x.pressure(), null);
+  assert.equal(calls, 1);
+  assert.equal(x.engine.stateFor(x.agent).officialPressureBackoff.consecutiveFailures, 1);
+});
+
+test("no-shrink: an aborted recheck cannot dispatch or extend the hold", async t => {
+  const x = await unchangedPrefix(t);
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  const controller = new AbortController();
+  const original = x.engine.officialSummaryWindow.bind(x.engine);
+  const read = t.mock.method(x.engine, "officialSummaryWindow", async (...args) => {
+    const window = await original(...args);
+    controller.abort();
+    return window;
+  });
+  await assert.rejects(x.engine.compactIfNeeded(x.agent, "pressure", controller.signal), /abort/i);
+  read.mock.restore();
+  assert.equal(await x.pressure(), null);
+  assert.equal(x.calls.length, 1);
+  assert.equal(x.starts(), 1);
+});
+
 test("#194 pressure alone adjusts the reserve while protected", async t => {
   const x = await fixture(t);
   for (const total of [69000, 84000, 105000, protectedLine - 1]) assert.equal(await x.pressure(total), null);

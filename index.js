@@ -641,6 +641,7 @@ function maintenanceState() {
     warming: false,
     localOnly: false,
     stepCheck: null,
+    noShrink: undefined,
     lastMidStepSeq: undefined,
     midTurnBudget: undefined,
     maintenanceJob: null,
@@ -2437,6 +2438,27 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
   return selectOrdinary();
 }
 
+class DeferredPressureRange extends Error {}
+
+// Basic selects immutable surface nodes. Appending to the retained tail
+// changes session.seq but not the selected prefix or its projections.
+// Keep only a digest, never the header, tool definitions or endpoint.
+function pressureRangeKey(engine, agent, route, window, start, end) {
+  const { session } = agent;
+  const generation = session.surface.contentGeneration;
+  if (!Number.isSafeInteger(generation) || !route || !Number.isSafeInteger(window) || window <= 0) return;
+  try {
+    const header = session.requestHeader();
+    if (!modelRoute(header?.config)) return;
+    return contentHash(JSON.stringify([
+      start, end, generation, header.config, header.tools, session.toolHistory?.(),
+      session.requestContext?.()?.contextWindow, engine.pressureBudget,
+      route.provider, route.model, route.baseURL, window,
+      engine.config.maxTokens, engine.config.minSummaryTokens, engine.config.headroomTokens,
+    ]));
+  } catch { /* Unverifiable inputs must not suppress work. */ }
+}
+
 class LoneCheckpointCompactionError extends Error {
   constructor() {
     super("compaction: only an existing checkpoint remains in the selected range");
@@ -2718,7 +2740,6 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   // here may live on `this` directly or one agent's card/prefix leaks into another.
   sessionState = new Map();
   officialSummaryFailures = new WeakMap();
-  officialPressureRequests = new WeakSet();
   pressureContexts = new WeakMap();
   // 会话级派生表桶，随会话状态一起建立与释放，不再常驻类级。
   sessionTables = new Map();
@@ -5102,23 +5123,23 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const target = requireBelowThreshold ? modelRoute(header?.config) : undefined;
     if (requireBelowThreshold && !target) throw new Error("spine: incomplete model switch target");
     const owned = this.ownedSignal(signal);
-    const context = { target, lastResult: null };
+    const context = (!target && this.pressureContexts.get(signal)) || { target, lastResult: null };
     this.pressureContexts.set(owned.signal, context);
-    if (this.officialPressureRequests.has(signal)) this.officialPressureRequests.add(owned.signal);
     try {
       owned.signal.throwIfAborted();
       return await super.compactPressure(agent, header, owned.signal, requireBelowThreshold, summaryPaused);
     } catch (error) {
       owned.signal.throwIfAborted();
       if (!requireBelowThreshold) {
-        if (error instanceof LoneCheckpointCompactionError) return context.lastResult;
+        // A deferred candidate must not increment the 0.4 host failure counter.
+        if (error instanceof DeferredPressureRange || error instanceof LoneCheckpointCompactionError)
+          return context.lastResult;
         throw error;
       }
       if (this.officialSummaryFailures.has(error) || !pressureExhausted(error)) throw error;
       return await this.checkSwitchBudget(agent, header, owned.signal, context, error);
     } finally {
       this.pressureContexts.delete(owned.signal);
-      this.officialPressureRequests.delete(owned.signal);
       owned.dispose?.();
     }
   }
@@ -5203,9 +5224,34 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const { session } = agent;
     const nodes = session.surface.nodes;
     context.retained = nodes[nodes.indexOf(end) + 1];
-    if (loneCheckpoint(session, start, end)) throw new LoneCheckpointCompactionError();
-    context.lastResult = await this.commitOfficialRegion(start, end, agent, signal, options);
-    return context.lastResult;
+    if (!context.legacy && loneCheckpoint(session, start, end)) throw new LoneCheckpointCompactionError();
+    const { state, retry } = context;
+    if (retry && state.noShrink === retry.hold && Date.now() < retry.hold.until &&
+        retry.hold.key === pressureRangeKey(this, agent, retry.route, retry.window, start, end)) {
+      context.deferred = true;
+      throw new DeferredPressureRange();
+    }
+    if (state) state.noShrink = undefined;
+    context.start = start;
+    context.end = end;
+    context.usableKey = context.summaryWindow = undefined;
+    try {
+      context.lastResult = await this.commitOfficialRegion(start, end, agent, signal, options);
+      return context.lastResult;
+    } catch (error) {
+      // The provider succeeded. Only Basic can reject the *framed* checkpoint
+      // for not shrinking; transport, capacity and lifecycle failures differ.
+      if (state && context.usableKey && noShrink(error) && !this.officialSummaryFailures.has(error) &&
+          !signal.aborted && !state.retired && ownsCompaction(this, agent, session)) {
+        const until = Date.now() + PRESSURE_SUMMARY_RETRY_MS;
+        state.noShrink = { key: context.usableKey, until };
+        try {
+          this.recordDecision(state, { phase: "official-compaction", trigger: "pressure", result: "deferred",
+            reason: "pressure-no-shrink", retryNotBefore: new Date(until).toISOString() });
+        } catch { /* Preserve the original host error. */ }
+      }
+      throw error;
+    }
   }
 
   async checkSwitchBudget(agent, header, signal, context, error) {
@@ -5347,6 +5393,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       [original]: { value: this[original] ?? this },
       config: { value: config },
       adjustedPressure: { value: config !== this.config },
+      pressureBudget: { value: [window, reserve] },
       ctx: { value: Object.create(this.ctx, { llm: { value: scoped } }) },
     });
   }
@@ -5373,12 +5420,25 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     state.localOnly = false;
     this.ensurePruneGuard();
     const owned = this.ownedSignal(signal);
-    if (target) this.officialPressureRequests.add(owned.signal);
+    // 0.2.0 enters compactRegion directly; later hosts also enter compactPressure.
+    const pressure = target && { state, lastResult: null, legacy: typeof super.compactPressure !== "function" };
+    if (pressure) this.pressureContexts.set(owned.signal, pressure);
     this.pinLiveAgent(state, agent);
     try {
       const receiver = modelRoute(target)
         ? await this.protectedPressureReceiver(agent, target, owned.signal, state) : this;
       if (!receiver || !ownsCompaction(this, agent, session)) return null;
+      const hold = state.noShrink;
+      if (pressure && hold && Date.now() < hold.until) {
+        // Resolve before Basic selects a range, never yield between selection
+        // and its transaction. A new range is still eligible immediately.
+        const window = await this.officialSummaryWindow(agent, owned.signal);
+        const answered = this.answeredRoute == null ? undefined : (await this.answeredRoute).stateOf(session);
+        owned.signal.throwIfAborted();
+        if (state.retired || !ownsCompaction(this, agent, session)) return null;
+        const selected = receiver.summaryRoute(agent, owned.signal, answered);
+        pressure.retry = { hold, window, route: receiver.pressureSummaryRoute(agent, selected, answered) };
+      }
       const result = await super.compactIfNeeded.call(receiver, agent, trigger, owned.signal);
       if (result !== null && target) {
         try {
@@ -5389,10 +5449,11 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       state.reportedPressureConfigError = undefined;
       // Authorize only this exact pre-step after a successful host no-op.
       const check = state.stepCheck;
-      if (check && check.signal === signal && target?.provider && target.model && result === null &&
+      if (!pressure?.deferred && check && check.signal === signal && target?.provider && target.model && result === null &&
           session.surface.replaceGeneration === generation && !owned.signal.aborted) check.cleared = true;
       return result;
     } catch (error) {
+      if (error instanceof DeferredPressureRange) return null;
       const failure = this.officialSummaryFailures.get(error);
       if (target?.provider && target.model && Number.isSafeInteger(generation) && !owned.signal.aborted &&
           failure && session.surface.replaceGeneration === generation) {
@@ -5443,7 +5504,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       }
       throw error;
     } finally {
-      this.officialPressureRequests.delete(owned.signal);
+      this.pressureContexts.delete(owned.signal);
       this.unpinLiveAgent(state);
       owned.dispose?.();
     }
@@ -7183,6 +7244,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       if (process.env.SPINE_THUNDER !== "1") {
         const estimatedInputTokens = this.estimateOfficialSummaryInput(input.messages);
         const windowLimit = await this.officialSummaryWindow(agent, signal);
+        const pressure = this.pressureContexts.get(signal);
+        if (pressure) pressure.summaryWindow = windowLimit;
         assertCompactionOwner(this, agent, session);
         let slimmed = false;
         const preSlim = () => {
@@ -7378,11 +7441,12 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const selected = this.summaryRoute(agent, signal, answered);
     // On a switch we only need failure identity. Ordinary pressure also
     // needs the effective endpoint for the next backoff decision.
-    const route = this.pressureContexts.get(signal)?.target ??
-      (this.officialPressureRequests.has(signal) ? this.pressureSummaryRoute(agent, selected, answered) : null);
+    const pressure = this.pressureContexts.get(signal);
+    const route = pressure?.target ?? (pressure?.state ? this.pressureSummaryRoute(agent, selected, answered) : null);
     let result;
     const profile = await this.summaryProfile();
     assertOwner();
+    const attempt = pressure?.state && pressureRangeKey(this, agent, route, pressure.summaryWindow, pressure.start, pressure.end);
     try {
       // Guard both stream entry points even when Basic owns the capacity check.
       // The instruction hook runs first, then pricing and the final owner check.
@@ -7424,6 +7488,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
     // A pressure check that returned null did not necessarily attempt a summary.
     const state = this.stateFor(agent);
+    if (pressure) pressure.usableKey = attempt;
     if (state.officialPressureBackoff) state.officialPressureBackoff.consecutiveFailures = 0;
     this.recordDecision(state, { phase: "official-summary", result: "usable" });
     return result;
