@@ -31,6 +31,8 @@ def peers(version):
     modules += """ptc-runtime ptc-runtime-node sandbox sandbox-policy fs subprocess
         subprocess-local http-proxy session-persistence session-persistence-jsonl
         session-format-catalog""".split()
+    if version == "0.3.0-rc.4":
+        modules += ["agent-loop", "tool-registry-native"]
     if version == "0.2.2-rc.1":
         modules += ["tool-executor-ptc", "working-directory"]
     if version == "0.2.0-rc.2":
@@ -100,6 +102,8 @@ def check(root, version):
     run(package, NPM, "run", "test:release124")
     run(package, NPM, "run", "test:release131")
     run(package, NPM, "run", "test:release133")
+    if version == "0.3.0-rc.4":
+        run(package, NPM, "run", "test:evidence")
     if version.startswith(("0.3.", "0.4.")):
         if version in ("0.3.0-rc.5", "0.4.0-alpha.1", "0.4.0-rc.1"):
             run(package, "node", "test/ci-dock.mjs", version)

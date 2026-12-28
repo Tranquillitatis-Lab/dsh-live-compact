@@ -499,22 +499,37 @@ test("revoking the route declaration during a pending L2 commit leaves the origi
 test("#194 protected ingress archives only when the preview avoids the adjusted pressure line", async t => {
   // Before RC the adjusted headroom binds at 113900; on RC the 80% ratio binds at 209600.
   const line = usesWindowPressure() ? 209600 : 113900;
-  const cases = new Set([67000, 112000, line - 4001, line - 4000, line - 801, line - 800]);
+  const preview = 650;
+  const cases = new Set([67000, 112000, line - 4001, line - 4000, line - 801, line - 800,
+    line - preview - 1, line - preview]);
   for (const used of cases) await t.test(String(used), async t => {
     const x = await nearPressure(t, { input: used, window: 262000, route: { ...guarded, maxTokens: 128000 },
       config: { headroomTokens: undefined, appendOnlyReasoningGuard: "on" } });
     const measure = x.meter.measure.bind(x.meter);
     t.mock.method(x.meter, "measure", (...args) => ({ ...measure(...args), totalTokens: used }));
-    t.mock.method(x.controller(), "estimate", text => text === buildLog ? 4000 : 800);
+    t.mock.method(x.controller(), "estimate", text => text === buildLog ? 4000 : preview);
     // An expected re-read makes ordinary cost-based offload unattractive.
     t.mock.method(x.controller().policy, "getOffloadPrior", () => 1);
     const pressure = t.mock.method(x.engine, "avoidsGuardedPressure");
     const result = await x.ingress();
     assert.equal(pressure.mock.callCount(), 1);
-    const crosses = used + 4000 >= line && used + 800 < line;
+    assert.equal(pressure.mock.calls[0].arguments[3], preview);
+    const crosses = used + 4000 >= line && used + preview < line;
     assert.equal(pressure.mock.calls[0].result, crosses);
     if (!crosses) assert.equal(result.content, undefined);
     else assert.match(result.content[0].text, /shadow:ingress:build/);
     assert.equal(x.engine.stateFor(x.agent).ingressOffloadCount ?? 0, crosses ? 1 : 0);
   });
+});
+
+test("#194 protected pressure cannot override the modern preview limit", async t => {
+  const used = (usesWindowPressure() ? 209600 : 113900) - 801;
+  const x = await nearPressure(t, { input: used, window: 262000, route: { ...guarded, maxTokens: 128000 },
+    config: { headroomTokens: undefined, appendOnlyReasoningGuard: "on" } });
+  // Even the compact excerpt is too expensive, though 800 would avoid pressure.
+  t.mock.method(x.controller(), "estimate", text => text === buildLog ? 4000 : 800);
+  const pressure = t.mock.method(x.engine, "avoidsGuardedPressure");
+  assert.equal((await x.ingress()).content, undefined);
+  assert.equal(pressure.mock.callCount(), 0);
+  assert.equal(x.engine.stateFor(x.agent).ingressOffloadCount ?? 0, 0);
 });

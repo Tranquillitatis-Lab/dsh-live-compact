@@ -1,6 +1,8 @@
 // Rebuild display counters from the session log, never the process-wide Shadow totals.
 // Replay never holds on to raw messages or feeds historical data to the policy.
 import { validArchiveId } from "./penro-ids.js";
+import { terminalStatus } from "./penro-tables.js";
+import { backgroundJobReceipt } from "./plan.js";
 
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const totals = ["ingressOffloadCount", "ingressSavedTokens", "localCutCount", "cutSavedTokens",
@@ -211,7 +213,9 @@ function ingressReceipt(event, estimate) {
   const message = event.data?.message, id = message?.toolCallId;
   const text = message?.content?.[0]?.text;
   if (event.surfaceOp !== "append" || typeof text !== "string" || !validArchiveId("ingress", id)) return;
-  const tail = text.slice(-2048);
+  // Cover the entire 650-token preview (four characters per token on the
+  // host meter), including repeated call IDs and the final shell receipt.
+  const tail = text.slice(-8192);
   const prefix = "\n[shadow:ingress:" + id + "]\n[Live Compact ingress preview: ";
   const index = tail.lastIndexOf(prefix);
   if (index < 0) return;
@@ -219,14 +223,22 @@ function ingressReceipt(event, estimate) {
   const match = /^\d+ lines \/ ~(\d+) tokens \((\d+) saved\)\. Verbatim output archived as /.exec(footer);
   const link = `ingress:${id} — call live_compact_context {"action":"read","target":"ingress:${id}"`;
   if (!match || !footer.slice(match[0].length).startsWith(link)) return;
-  const [receipt, marker, hintLine, extra] = footer.split("\n", 4);
-  if (!receipt.endsWith(" for omitted lines.]") || extra !== undefined) return;
-  if (marker && !/^\[(?:exit code: -?\d+|still running after \d+ms; moved to background job [\w.:-]+)\]$/.test(marker)) return;
-  if (hintLine && hintLine !== "[hint: description omitted; include a short summary next time]") return;
+  const [receipt, ...suffix] = footer.split("\n");
+  if (!receipt.endsWith(" for omitted lines.]")) return;
+  // Reuse ingress's parsers, but require the entire suffix to match. A
+  // valid status after unrelated text is not a generated receipt.
+  const marker = suffix.join("\n");
+  if (marker && terminalStatus("\n" + marker)?.marker !== marker &&
+      backgroundJobReceipt(marker)?.marker !== marker) return;
   const original = Number(match[1]), hint = Number(match[2]);
   if (!positive(original) || !positive(hint) || hint > original) return;
-  // Ingress prices the finished preview, including its own savings line.
-  const cost = estimate({ role: "user", content: [{ type: "text", text }] });
+  // Modern receipts agree with the full block price. Paper (and legacy)
+  // priced only the preview text, including its final savings digits. The
+  // session's current preset need not be the one that wrote this receipt.
+  const { content } = message;
+  let cost = estimate({ role: "user", content });
+  if (original - cost !== hint && content.length > 1 && content.slice(1).every(b => b.type !== "text"))
+    cost = estimate({ role: "user", content: [content[0]] });
   return positive(cost) && cost < original ? original - cost : hint;
 }
 

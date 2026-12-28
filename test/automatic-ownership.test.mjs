@@ -139,6 +139,292 @@ test("#190 foreign engines keep all automatic hooks, including overflow and swit
   assert.equal(calls.length, 0);
 });
 
+// Keep a large recent message outside the selected prefix. Appending small
+// tool results changes session.seq, but not the work sent for summarization.
+async function unchangedPrefix(t, config = {}) {
+  const caps = BasicCompactionEngine.Config.dict.maxPressureFailures ? { maxPressureFailures: 6, retainTail: true } : {};
+  const x = await setup(t, { auto: true, appendOnlyReasoningGuard: "on", retainTokens: 8192, ...caps, ...config });
+  const { agent, llm, session, engine, signal } = x;
+  const route = { ...reasoningRoute, maxTokens: 32000 };
+  agent.model = { current: () => undefined };
+  Object.assign(agent.options, route);
+  agent.status = "running";
+  agent.inbox = { nextStep: [], nextTurn: [] };
+  const context = { ...route, contextWindow: 146000 };
+  llm.resolveModelInfo = async () => ({ context });
+  const calls = [];
+  llm.stream = async function* (options) {
+    calls.push(options.maxTokens);
+    yield { type: "text-delta", index: 0, text: "test".repeat(11000) };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+  x.begin();
+  x.round("prior", "test".repeat(10000));
+  // 0.4 keeps tool replies unread until the next assistant answer. Give
+  // every host the same fully answered prefix before testing tail growth.
+  const pair = x.nextStep();
+  x.append("step/start", pair);
+  x.append("assistant/message", { ...pair, stream: [], message: createAssistantMessage({
+    source: route, content: [{ type: "text", text: "Noted." }],
+  }) }, { surfaceOp: "append" });
+  x.append("step/end", pair);
+  x.end();
+  x.begin("test".repeat(107000));
+  x.append("request/context", context);
+  const pressure = (trigger = "pressure") => engine.compactIfNeeded(agent, trigger, signal);
+  return { ...x, calls, pressure, route, context, starts: () =>
+    session.snapshotEvents().filter(event => event.type === "compaction/start").length };
+}
+
+test("no-shrink: a rejected prefix is not sent again on each step and the hold expires", async t => {
+  const x = await unchangedPrefix(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const before = x.session.surface.replaceGeneration;
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  for (let i = 1; i <= 4; i++) {
+    x.round("small-" + i, "test".repeat(1000));
+    assert.equal(await x.pressure(), null);
+  }
+  now += 29999;
+  assert.equal(await x.pressure(), null);
+  assert.equal(x.calls.length, 1);
+  assert.equal(x.starts(), 1, "no duplicate transaction or archive for the same rejected prefix");
+  assert.equal(x.session.surface.replaceGeneration, before);
+  const records = decisions().filter(row => row.reason === "pressure-no-shrink");
+  assert.equal(records.length, 1, "skips must not extend the original deadline");
+  assert.equal(records[0].retryNotBefore, new Date(now + 1).toISOString());
+  now++;
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  assert.equal(x.calls.length, 2);
+});
+
+test("no-shrink: newly eligible work can be summarized before the timeout", async t => {
+  const x = await unchangedPrefix(t);
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  x.round("enough-to-move-the-tail", "test".repeat(9000));
+  assert.ok(await x.pressure());
+  assert.equal(x.calls.length, 2);
+  assert.equal(x.session.surface.replaceGeneration, 1);
+});
+
+test("no-shrink: route, budget, content, and overflow can invalidate a hold", async t => {
+  for (const change of ["endpoint", "reserve", "window", "replace", "overflow", "model", "tools"]) await t.test(change, async t => {
+    const x = await unchangedPrefix(t);
+    let endpoint = "https://first.invalid";
+    x.engine.providerRoute = (_, target) => ({ ...target, baseURL: endpoint });
+    await assert.rejects(x.pressure(), /summary is not smaller/);
+    if (change === "endpoint") endpoint = "https://second.invalid";
+    if (change === "reserve") x.append("request/header", { header: { config: { ...x.route, maxTokens: 33000 } }, reason: "change" });
+    if (change === "window") x.llm.resolveModelInfo = async () => ({ context: { ...x.context, contextWindow: 145000 } });
+    if (change === "model") x.append("request/header", { header: { config: { ...x.route, model: "changed" } }, reason: "change" });
+    if (change === "tools") x.append("request/header", { header: { config: x.route, tools: [
+      { name: "status", description: "Read status", parameters: { type: "object", properties: {} } },
+    ] }, reason: "change" });
+    if (change === "replace") {
+      const seq = x.session.surface.nodes[0], event = x.session.eventAt(seq);
+      x.append(event.type, createUserMessage({ content: [{ type: "text", text: "updated" }], source: { kind: "user" } }),
+        { surfaceOp: { op: "replace", startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] });
+    }
+    await assert.rejects(x.pressure(change === "overflow" ? "context-overflow" : "pressure"), /summary is not smaller/);
+    assert.equal(x.calls.length, 2);
+  });
+});
+
+test("no-shrink: a provider error with identical wording still uses the transport backoff", async t => {
+  const x = await unchangedPrefix(t);
+  const failure = new Error("summary is not smaller than the shadowed content (from provider)");
+  let calls = 0;
+  x.llm.stream = async function* () { calls++; throw failure; };
+  await assert.rejects(x.pressure(), error => error === failure);
+  x.round("changed", "test".repeat(9000));
+  assert.equal(await x.pressure(), null);
+  assert.equal(calls, 1);
+  assert.equal(x.engine.stateFor(x.agent).officialPressureBackoff.consecutiveFailures, 1);
+});
+
+test("no-shrink: an aborted recheck cannot dispatch or extend the hold", async t => {
+  const x = await unchangedPrefix(t);
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  const controller = new AbortController();
+  const original = x.engine.officialSummaryWindow.bind(x.engine);
+  const read = t.mock.method(x.engine, "officialSummaryWindow", async (...args) => {
+    const window = await original(...args);
+    controller.abort();
+    return window;
+  });
+  await assert.rejects(x.engine.compactIfNeeded(x.agent, "pressure", controller.signal), /abort/i);
+  read.mock.restore();
+  assert.equal(await x.pressure(), null);
+  assert.equal(x.calls.length, 1);
+  assert.equal(x.starts(), 1);
+});
+
+test("#199 protected pressure uses only the prepared request that survived model lookup", async t => {
+  for (const change of ["stable", "reserve", "in-place", "cleared", "budget", "away and back", "content", "replace",
+    "sequence", "guard", "ownership", "route", "pending switch", "abort"]) await t.test(change, async t => {
+    const x = await fixture(t, { appendOnlyReasoningGuard: "auto" });
+    const { engine, agent, session, llm } = x;
+    const state = engine.stateFor(agent);
+    const prepare = (maxTokens = reasoningRoute.maxTokens) => engine.appendOnlyGuard(agent, {
+      ...reasoningRoute, maxTokens, contextWindow: 262000,
+      messages: [{ role: "assistant", content: [{ type: "thinking", signature: "fixture" }] }],
+    });
+    assert.ok(prepare());
+    const controller = new AbortController();
+    const info = Promise.withResolvers();
+    const resolve = t.mock.method(llm, "resolveModelInfo", () => info.promise);
+    const pending = engine.protectedPressureReceiver(agent, session.requestHeader().config, controller.signal, state);
+    assert.equal(resolve.mock.callCount(), 1);
+    if (change === "reserve") prepare(140000);
+    if (change === "in-place") state.guardedRequest.maxTokens = 140000;
+    if (change === "cleared") delete state.guardedRequest.maxTokens;
+    if (change === "budget") state.guardedRequest.messageBudgetTokens = 122000;
+    if (change === "away and back") { prepare(140000); prepare(); }
+    if (change === "content") x.round("appended");
+    if (change === "replace") {
+      const seq = session.surface.nodes[0], event = session.eventAt(seq);
+      x.append(event.type, event.data, { surfaceOp: { op: "replace", startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] });
+    }
+    if (change === "sequence") x.append("request/context", { ...reasoningRoute, contextWindow: 262000 });
+    if (change === "guard") t.mock.method(engine, "appendOnlyGuard", () => false);
+    if (change === "ownership") agent.ctx = { compaction: {} };
+    if (change === "route") x.append("request/header", { header: { config: mini }, reason: "change" });
+    if (change === "pending switch") agent.model = { current: () => mini };
+    if (change === "abort") controller.abort();
+    info.resolve({ context: { contextWindow: 262000 } });
+    if (change === "abort") return assert.rejects(pending, /abort/i);
+    const receiver = await pending;
+    if (change === "stable") {
+      assert.equal(receiver.adjustedPressure, true);
+      assert.equal(receiver.config.headroomTokens, adjustedRoom);
+      assert.deepEqual(receiver.pressureBudget, [262000, 128000]);
+      assert.equal(decisions().find(row => row.result === "adjusted")?.thresholdTokens, protectedLine);
+      return;
+    }
+    if (["ownership", "route", "pending switch"].includes(change)) assert.equal(receiver, null);
+    else assert.ok(receiver === engine, "stale pressure must fall back to the host");
+    assert.equal(decisions().some(row => row.result === "adjusted"), false);
+  });
+});
+
+test("#199 protected pressure rechecks the receiver after asynchronous no-shrink lookup", async t => {
+  for (const change of ["stable", "reserve", "in-place", "reprepared", "budget", "content", "replace",
+    "session", "ownership", "pending switch", "abort"]) await t.test(change, async t => {
+    const x = await fixture(t);
+    const { engine, agent, session } = x;
+    const state = engine.stateFor(agent);
+    const prepare = maxTokens => engine.appendOnlyGuard(agent, { ...reasoningRoute, contextWindow: 262000, maxTokens });
+    assert.ok(prepare(128000));
+    state.noShrink = { key: "prior", until: Date.now() + 60000 };
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    t.mock.method(engine, "officialSummaryWindow", async () => {
+      entered.resolve();
+      return resume.promise;
+    });
+    const receivers = [];
+    t.mock.method(BasicCompactionEngine.prototype, "compactIfNeeded", async function () {
+      receivers.push(this);
+      return null;
+    });
+    const controller = new AbortController();
+    const pending = engine.compactIfNeeded(agent, "pressure", controller.signal);
+    await entered.promise;
+    assert.equal(state.guardedRequest.maxTokens, 128000);
+    assert.equal(receivers.length, 0);
+    if (change === "reserve") prepare(140000);
+    if (change === "in-place") state.guardedRequest.maxTokens = 140000;
+    if (change === "reprepared") prepare(128000);
+    if (change === "budget") state.guardedRequest.messageBudgetTokens = 122000;
+    if (change === "content") x.round("during-window");
+    if (change === "replace") {
+      const seq = session.surface.nodes[0], event = session.eventAt(seq);
+      x.append(event.type, event.data, { surfaceOp: { op: "replace", startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] });
+    }
+    if (change === "session") agent.session = { id: session.id };
+    if (change === "ownership") agent.ctx = { compaction: {} };
+    if (change === "pending switch") agent.model = { current: () => mini };
+    if (change === "abort") controller.abort();
+    resume.resolve(262000);
+    if (change === "abort") await assert.rejects(pending, /abort/i);
+    else assert.equal(await pending, null);
+    assert.equal(decisions().some(row => row.result === "adjusted"), change === "stable");
+    if (["session", "ownership", "pending switch", "abort"].includes(change)) assert.equal(receivers.length, 0);
+    else {
+      assert.equal(receivers.length, 1);
+      if (change === "stable") assert.deepEqual(receivers[0].pressureBudget, [262000, 128000]);
+      else assert.ok(receivers[0] === engine, "stale headroom must fall back to ordinary host pressure");
+    }
+  });
+});
+
+for (const [change, window, reserve] of [
+  ["default reserve", 262000, 140000], ["context window", 225000, 128000], ["pending switch", 262000, 128000],
+]) {
+  test("#199 no prepared request: recheck " + change + " on same-route retry", async t => {
+    const route = { provider: reasoningRoute.provider, model: reasoningRoute.model };
+    const x = await fixture(t, {}, route);
+    const { agent, engine, llm } = x;
+    const state = engine.stateFor(agent);
+    assert.ok(!state.guardedRequest);
+    state.noShrink = { key: "prior", until: Date.now() + 60000 };
+    let lookups = 0;
+    llm.resolveModelInfo = async (provider, model) => {
+      assert.deepEqual({ provider, model }, route);
+      if (++lookups === 1) return { context: { contextWindow: 262000 }, defaultMaxTokens: 128000 };
+      if (change === "pending switch") agent.model = { current: () => mini };
+      return { context: { contextWindow: window }, defaultMaxTokens: reserve };
+    };
+    const receivers = [];
+    t.mock.method(BasicCompactionEngine.prototype, "compactIfNeeded", async function () {
+      receivers.push(this);
+      return null;
+    });
+    assert.equal(await x.pressure(baseLine), null);
+    assert.equal(lookups, 2);
+    if (change === "pending switch") assert.equal(receivers.length, 0);
+    else {
+      assert.equal(receivers.length, 1);
+      const [receiver] = receivers;
+      if (receiver.adjustedPressure) {
+        assert.deepEqual(receiver.pressureBudget, [window, reserve]);
+        const minimum = windowPressure ? 21846 : 16384;
+        assert.equal(receiver.config.headroomTokens, Math.max(minimum, Math.floor((window - reserve) * 0.15)));
+      } else assert.ok(receiver === engine);
+    }
+  });
+}
+
+test("#199 an already pending switch without preparation keeps the host's own policy", async t => {
+  const x = await fixture(t);
+  x.agent.model = { current: () => mini };
+  assert.ok(!x.engine.stateFor(x.agent).guardedRequest);
+  const receivers = [];
+  t.mock.method(BasicCompactionEngine.prototype, "compactIfNeeded", async function () {
+    receivers.push(this);
+    return null;
+  });
+  assert.equal(await x.pressure(baseLine), null);
+  assert.equal(receivers.length, 1);
+  assert.ok(receivers[0] === x.engine);
+  assert.ok(!decisions().some(row => row.result === "adjusted"));
+});
+
+test("#199 a changed prepared reserve resumes ordinary host pressure at its original threshold", async t => {
+  const x = await fixture(t);
+  const prepare = maxTokens => x.engine.appendOnlyGuard(x.agent, { ...reasoningRoute, contextWindow: 262000, maxTokens });
+  prepare(128000);
+  const resolve = x.llm.resolveModelInfo;
+  x.llm.resolveModelInfo = async (...args) => {
+    x.llm.resolveModelInfo = resolve;
+    prepare(140000);
+    return resolve(...args);
+  };
+  assert.ok(await x.pressure(baseLine));
+  assert.equal(x.calls.length, 1);
+  assert.equal(decisions().some(row => row.result === "adjusted"), false);
+});
+
 test("#194 pressure alone adjusts the reserve while protected", async t => {
   const x = await fixture(t);
   for (const total of [69000, 84000, 105000, protectedLine - 1]) assert.equal(await x.pressure(total), null);
@@ -691,3 +977,29 @@ if (BasicCompactionEngine.Config.dict.minSummaryTokens) {
     });
   });
 }
+
+test("#237 no-shrink hold follows effective limits on the same dedicated summary endpoint", async t => {
+  const minimum = BasicCompactionEngine.Config.dict.minSummaryTokens;
+  const policies = (minimum ? ["large", "small", "minimum"] : ["large", "small"]).map((model, i) => ({
+    ...policy, provider: "fixture", model, maxTokens: i ? 1024 : 8192,
+    ...(minimum ? { minSummaryTokens: i === 2 ? 512 : 256 } : {}),
+  }));
+  const x = await unchangedPrefix(t, { modelPolicies: policies });
+  let active = 0;
+  x.agent.model.current = () => ({ provider: "fixture", model: policies[active].model });
+  for (active = 0; active < policies.length; active++) {
+    await assert.rejects(x.pressure(), /summary is not smaller/);
+    assert.equal(await x.pressure(), null, "an identical policy still defers");
+    assert.equal(x.starts(), active + 1);
+  }
+  if (!minimum) {
+    // Older Basic schemas lack the minimum. Exercise the resolved route
+    // boundary directly while keeping the maximum fixed.
+    active = 1;
+    const resolve = x.engine.summaryRoute.bind(x.engine);
+    x.engine.summaryRoute = (...args) => ({ ...resolve(...args), minSummaryTokens: 256 });
+    await assert.rejects(x.pressure(), /summary is not smaller/);
+    assert.equal(await x.pressure(), null);
+  }
+  assert.deepEqual(x.calls, [8192, 1024, 1024]);
+});

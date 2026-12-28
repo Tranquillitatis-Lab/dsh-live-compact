@@ -4,6 +4,8 @@ import { recordHybridStats, shadowDirectory } from "./shadow.js";
 import { randomUUID } from "node:crypto";
 import { archiveBatch, loadArchive, readArchive } from "./penro-vault.js";
 import { inheritedSource } from "./penro-inheritance.js";
+import { linkedEvidence } from "./penro-evidence.js";
+import { retainedTables } from "./penro-tables.js";
 import { archiveTarget, validArchiveId } from "./penro-ids.js";
 import { fidelityContract, resolvePreset } from "./penro-presets.js";
 import { collectReadTargets, failedCalls, ptcDispatches, readTargets } from "./penro-read-targets.js";
@@ -149,14 +151,14 @@ function groupsOf(controller, session, measurement = controller.measure(session)
       id: groupId(kind, start),
       kind,
       settled,
-      complete: settled && pairing.before(session, start),
+      complete: settled && !protectedPrefix && pairing.before(session, start),
       tokens,
       seqs,
       messages,
       tool: calls(message).length > 0,
     };
     if (kind === "user") group.genuineUser = pairing.genuineUser ? pairing.genuineUser(session, start) : true;
-    if (protectedPrefix || i - 1 <= systemBoundary || seqs.includes(lastTodo)) group.complete = false;
+    if (i - 1 <= systemBoundary || seqs.includes(lastTodo)) group.complete = false;
     result.push(group);
   }
   return result;
@@ -887,6 +889,10 @@ export class PenroSessionController {
         this.detachedRepeatStep = this.steps;
       } else this.afterStep();
     }
+    if (this.policy.settings.preset !== "paper-v1") {
+      const tables = retainedTables(session, measurement, this.contextWindow);
+      for (const group of groups) if (group.seqs.some(seq => tables.has(seq))) group.foldable = false;
+    }
     this.grant = null;
     this.requestSeq = session.seq;
     this.requestStep = this.steps;
@@ -932,6 +938,7 @@ export class PenroSessionController {
     if (prior?.retryStep != null && (!retry || prior.retry)) return;
     if (!retry && (!decision.shouldNotify || !allowUrgent || (decision.urgent ? repeatSpent : quiet))) return;
     const allowed = new Set(retry ? decision.authorizedIds.filter((id) => prior.spans.has(id)) : decision.authorizedIds);
+    for (const group of groups) if (group.foldable === false) allowed.delete(group.id);
     const eligible = groups.filter((g) => g.complete && g.kind !== "user" && allowed.has(g.id));
     if (!eligible.length) return;
     if (retry && (eligible.length !== prior.spans.size ||
@@ -961,10 +968,14 @@ export class PenroSessionController {
           ? "Call run_code alone with only await tools.live_compact_context({action:'fold',changes:[{start_id,end_id,text}]}). Use tools.live_compact_context({action:'find',queries:[...]}) to inspect groups."
           : "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
         editScope === unrestricted ?
-          "r=work; x=summary. Each listed entry is a separate surface block. For A..B pass {\"start_id\":\"A\",\"end_id\":\"B\"}. For a single ID omit end_id. Never span across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind. Use text:null to delete an obsolete entry. To reconcile non-adjacent summaries, delete the earlier entry and put the reconciled text in the later entry in the same call." :
+          "r=work; x=summary. " + (this.policy.settings.preset === "paper-v1" ? "" :
+            "Select one contiguous block per kind in listed order, not numeric ID order.\n") +
+            "Each listed entry is a separate surface block. For A..B pass {\"start_id\":\"A\",\"end_id\":\"B\"}. For a single ID omit end_id. Never span across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind. Use text:null to delete an obsolete entry. To reconcile non-adjacent summaries, delete the earlier entry and put the reconciled text in the later entry in the same call." :
           "r=work; x=summary. Stay within one listed entry. For A..B pass {\"start_id\":\"A\",\"end_id\":\"B\"}. Use text:null to delete an obsolete entry.",
         editScope === unrestricted && this.policy.settings.preset === "experimental" &&
           "For one summary only: correction:true appends a factual correction at the tail and preserves the original; override:true explicitly permits a non-shrinking in-place rewrite. Use only one mode per change.",
+        this.policy.settings.preset !== "paper-v1" &&
+          "Keep numeric parameters, dimensions, coordinates, units and constraints verbatim.",
         this.tier.fidelityContract ? fidelityContract : "Preserve constraints, verbatim task codebooks/schemas/mappings, decisions, evidence, failures and next actions; never fabricate missing definitions.",
       ].filter(Boolean).join("\n");
       const entries = shown.map(({ first, last, tokens }) => {
@@ -1059,6 +1070,15 @@ export class PenroSessionController {
         throw Error("Inherited archive unavailable: missing or unverifiable original, or invalid read range");
       }
       if (attachment !== this.session) return page;
+      if (!origin && !paused(this.state) && this.policy.settings.preset !== "paper-v1") {
+        const evidence = await linkedEvidence(this.engine, exec.agent, args, page, this.estimate, exec.signal);
+        exec.signal?.throwIfAborted();
+        if (attachment !== this.session) return page;
+        if (evidence) {
+          page.evidence = evidence;
+          this.recordReread(evidence.target);
+        }
+      }
       if (this.policy.settings.preset === "latest") {
         if (source?.startsWith("ingress:")) this.recordReread(source);
         else if (source) this.recordArchiveMiss(source);

@@ -11,6 +11,7 @@ import { basename, dirname, join, parse, resolve } from "node:path";
 import {
   acquireExclusiveClaimChain,
   claimSharedSessionOwner,
+  registerShadowParticipant,
   clearLinklessMarker,
   clearStrandedWxi,
   directoryIdentity,
@@ -1106,6 +1107,7 @@ function captureOwnedToolResultLocked(options) {
   const { dir, access = {}, root } = options;
   const owner = join(dir, "owner");
   if (!isShadowRootOwned()) {
+    registerShadowParticipant(dir);
     // Under a non-exclusive shared guard, run captureToolResult BEFORE touching
     // owner so a contending EEXIST loser never overwrites the winner's session
     // PID, and serialize dead-owner takeover via an exclusive per-inode claim.

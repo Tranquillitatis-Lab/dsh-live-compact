@@ -99,14 +99,14 @@ function visibleIndex(session) {
   return rows.join("\n") || "No visible Live Compact checkpoints.";
 }
 
-function readPrivate(root, dir, path) {
+function readPrivate(root, dir, path, cap = Infinity) {
   for (const folder of [root, dir]) {
     if (!fs.lstatSync(folder).isDirectory()) denied();
     tightenShadow(folder, "dir");
   }
   const parent = directoryIdentity(dir);
   const entry = fs.lstatSync(path);
-  if (!entry.isFile() || entry.nlink !== 1 || entry.size > shadowMaxBytes()) denied();
+  if (!entry.isFile() || entry.nlink !== 1 || entry.size > Math.min(cap, shadowMaxBytes())) denied();
   tightenShadow(path, "file");
   const fd = fs.openSync(
     path,
@@ -198,9 +198,9 @@ function commitArchiveBatch(session, items, getProtection, verify) {
 // or any part of its log after the fork. This marker is not a tool argument.
 const inheritedEvent = Symbol("inherited event");
 
-export function loadArchive(session, target) {
+export function loadArchive(session, target, cap) {
   const { root, dir, sid, file, meta } = location(session, target);
-  const record = JSON.parse(readPrivate(root, dir, meta));
+  const record = JSON.parse(readPrivate(root, dir, meta, cap));
   if (record.sid !== sid || record.target !== target) denied();
   const event = session[inheritedEvent];
   if (event && target.startsWith("ingress:")) {
@@ -210,9 +210,34 @@ export function loadArchive(session, target) {
     if (!Number.isSafeInteger(record.resultFrom) || record.resultFrom < 0 || record.resultFrom > event.seq ||
         record.previewSha256 !== digest(preview)) denied();
   }
-  const text = readPrivate(root, dir, file);
+  const text = readPrivate(root, dir, file, cap);
   if (record.bytes !== Buffer.byteLength(text) || record.sha256 !== digest(text)) denied();
   return { record, text };
+}
+
+// Pass only the binding to the worker, never a Session or a candidate body.
+// A later result quoting an earlier preview cannot reuse its proof.
+export function ingressProof(session, event) {
+  const message = event.data.message;
+  const id = message.toolCallId;
+  let from = Math.max(0, event.seq - 64);
+  for (let i = event.seq - 1; i >= from; i--) {
+    const previous = session.eventAt(i);
+    if (previous?.seq !== i) denied();
+    if (previous.type === "tool/result" && previous.data.message.toolCallId === id) {
+      from = i + 1;
+      break;
+    }
+  }
+  const preview = message.content.filter(b => b.type === "text").map(b => b.text).join("\n");
+  return { target: "ingress:" + id, seq: event.seq, from, previewSha256: digest(preview) };
+}
+
+export function loadBoundIngress(sid, proof, budget) {
+  const { text, record } = loadArchive({ id: sid }, proof.target, budget);
+  if (!Number.isSafeInteger(record.resultFrom) || record.resultFrom < proof.from ||
+      record.resultFrom > proof.seq || record.previewSha256 !== proof.previewSha256) denied();
+  return { text, bytes: record.bytes };
 }
 
 function lookup(session, target, resultSeq) {
@@ -298,6 +323,20 @@ function lookup(session, target, resultSeq) {
   return { text: raw.text, source: "raw:" + event.seq };
 }
 
+// query is a line filter. Do not seek the normal page to the match: existing
+// readers concatenate lines using nextOffset/nextColumn. Add a separate,
+// bounded source slice on the first page of a clipped matching line.
+function matchWindow(line, number, query) {
+  const matchColumn = line.indexOf(query);
+  let column = Math.max(0, matchColumn - 128);
+  let end = Math.min(line.length, matchColumn + query.length + 192);
+  // All archive columns are zero-based UTF-16 offsets.
+  if (column && /[\uDC00-\uDFFF]/.test(line[column])) column--;
+  if (end < line.length && /[\uD800-\uDBFF]/.test(line[end - 1])) end++;
+  return { line: number, column, matchColumn, text: line.slice(column, end),
+    more: line.indexOf(query, matchColumn + 1) >= 0 };
+}
+
 export function readArchive(session, args, estimate, origin, onContent) {
   if (origin) {
     if (origin.target !== args.target) denied();
@@ -336,10 +375,27 @@ export function readArchive(session, args, estimate, origin, onContent) {
         result.lines.pop();
         break;
       }
-      while (!fits() && row.text.length) row.text = row.text.slice(0, Math.floor(row.text.length / 2));
-      if (!row.text.isWellFormed()) row.text = row.text.slice(0, -1);
+      const trimPage = () => {
+        while (row.text) {
+          if (!row.text.isWellFormed()) row.text = row.text.slice(0, -1);
+          result.nextColumn = start + row.text.length;
+          if (fits()) break;
+          row.text = row.text.slice(0, Math.floor(row.text.length / 2));
+        }
+      };
+      trimPage();
       if (!row.text) denied();
-      result.nextColumn = start + row.text.length;
+      if (query && !start && !row.text.includes(query)) {
+        const original = row.text;
+        result.hit = matchWindow(lines[i], row.line, query);
+        trimPage();
+        if (!row.text) {
+          // A hint must never prevent ordinary paging.
+          delete result.hit;
+          row.text = original;
+          result.nextColumn = original.length;
+        }
+      }
       break;
     }
   }

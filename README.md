@@ -13,6 +13,11 @@
 
 > 使用官方 **OpenAI Codex CLI / Desktop**、**Pi** 或 **Antigravity (`agy`)**？推荐同源插件：[codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact) · [pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact) · [agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact)
 
+## v1.3.5 更新摘要（2026-12-28）
+
+- 工具预览保留原始数值和可核验的表格变化。长行查询可直接查看命中片段，分叉翻页时只增量扫描并逐页核实来源。
+- 修复残留轮转锁下的容量阻塞。同一段压力摘要未缩短时，暂停重复请求 30 秒。详见 [变更记录](CHANGELOG.md)。
+
 ## v1.3.4 更新摘要（2026-12-27）
 
 - 插件列表新增叠层图标。Web 面板可查看单个子代理的压缩统计，并分别显示本会话首步、直属子代理首步和原生压缩后首步的缓存读取。
@@ -35,28 +40,40 @@
 - **L3 宿主 LLM 识别与缓存门禁加固（`#181/#182`、`#185`、`#170/#173`）**：修复 Profile 独立 `dsh-llm` 副本导致 L3 静默跳过的问题并新增 `l3SinceAttach` 诊断计数；修复 `priceOpening` 返回 `null` 时绕过 `maxRewriteRatio` 门禁的问题；入站归档按操作语义兼容 `dsh-ops` 直接与 PTC 纯读。
 - **设置页重构与 Web 面板体验升级（`#171/#189`、`#183/#184`、`#172`、`#186`）**：全新 4 分组设置页支持接管预设与无状态 Responses 路由可视化配置；历史冷会话显示只读「待恢复」并异步恢复统计；复用宿主菜单材质、精简按钮并将禁用开关归入高级设置。
 
-## v1.3.0 · 双模型前后端 52 题 & 论文对齐实测（arXiv:2612.27532）
+## v1.3.5 · 原生 1M 论文 §4.2 基准全量实测（arXiv:2612.27532 · DeepSeek-V4.1-Flash · 306/306 双赛道全胜）
+
+对齐 **`arXiv:2612.27532` §4.2 Table 3**，DeepSeek Harness + **DeepSeek-V4.1-Flash**（原生 `1,000K` 上下文窗口、`maxTokens=16,384`）完成双赛道完整 `306/306` 同窗配对实测（`React-8` 16 阶段官方 Playwright + Vitest 实测打分 + `LongDS-145` 290 轮独立零温裁判 `GLM-5.3 Flash (temp=0)` XML 终判）：
+
+- **React-8 SWE 连续 8 阶段全线碾压原版**：8 阶平均连续得分 **`26.76% → 98.08%（+71.32 pp）`**，8 阶段全线高分零衰减（`98.10% / 97.62% / 97.14% / 99.05% / 99.05% / 98.57% / 98.57% / 96.51%` vs 原版 `0% / 0% / 82.38% / 97.14% / 0% / 0% / 11.52% / 23.07%`）；峰值上下文压降 **`793.2K → 626.5K（−21.0%）`**，KV 缓存命中率 **`97.94% → 99.18%（+1.24 pp）`**，**`0` 次 `max-tokens` 截断、`0` 次原生大压缩**（原版在 `750K` 高噪上下文下共 `6` 阶写爆 `16K` 输出上限断尾；即便仅看双方均跑通的 `S3/S4`，`v1.3.5` 依然在 `S3` 领先 `+14.76 pp`、输入少 `-28.4%`、快 `11.3` 分钟，在 `S4` 领先 `+1.91 pp`、峰值低 `296K`）。
+- **LongDS-145 准确率、总输入、墙钟耗时三杀原版**：准确率 **`60/145 (41.38%) → 62/145 (42.76%, +1.38 pp)`**（终盘 `movies 6 → 8/34`）；总输入 **`299.59M → 189.73M（−36.67%，狂省 1.10 亿 Token）`**；端到端墙钟 **`5,839.7s → 4,866.3s（−16.67%，快 16.2 分钟）`**；全集 `L1=135 / L2=103 / L3=0`，彻底根治 `v1.3.2` 的 `L3=208` 重入风暴（较旧版直省 **`−96.3%`** 输入）。
+
+![DSH Live Compact v1.3.5 原生 1M 论文 §4.2 基准全量实测](docs/benchmark-dsh-v135-ds41flash-1m.png)
+
+<details>
+<summary>历史版本基准归档：v1.3.0 双模型前后端 52 题（未缓存 −49.0% / 0 原生）&amp; 论文 §4.1 128K 三模型 618 轮</summary>
+
+### v1.3.0 · 双模型前后端 52 题 & 论文对齐实测（arXiv:2612.27532）
 
 - **前后端双模型 52 题（HY4 Flash + GLM-5.3 Flash，1,334 项）**：整题通过率 **`42/52 → 45/52（+3 题）`**、检查项 **`1,315 → 1,323/1,334（99.18%，+8 项）`**（后端 **`12/12 · 552/552` 满贯**）；总输入 **`-13.40%`**（`144.28M → 124.95M`），未缓存输入较原版 **`-49.01%`**、较 `v1.2.0` 再降 **`-28.95%`**（HY4 **`-60.43%`**），KV 缓存命中率 **`90.61% → 94.47%（+3.86 pp）`**，原生有损大压缩 **`12 → 0 次`**；GLM-5.3 较 `v1.2.0` 快 **`-9.07%`**，HY4 前端较原版快 **`-11.80%`**。
 - **论文对齐三模型 618 轮全量完赛（`arXiv:2612.27532` §4.1，128K 强压窗口）**：三模型 LongDS 合计准确率 **`134 → 141/282（+2.48 pp）`**、总输入 **`-6.2%`**、全线提速 **`-11.1%`**、原生大压缩 **`23 → 4（-82.6%）`**（**STEP-5** **`53 → 61/94（+8.51 pp，`kaggle` 16→26）`**、总输入 **`-9.8%`**、耗时 **`-22.5%`**、原生 **`6 → 0`**；**GLM-5.3** **`37 → 41/94（+4.26 pp）`**、总输入 **`-11.1%`**、耗时 **`-8.3%`**；**DeepSeek-V4.1-Flash** `44 → 39/94`、KV **`+1.46 pp`**、耗时 **`-5.0%`**、原生 **`11 → 2`**，同期后端 6 题 **`5/6 (273/276) → 6/6 (276/276)` 满分**且 KV **`+8.36 pp`**）；Multi-step SWE 三模型双方均未过严格 `1.0` 二值通关门禁（`0/9`），`v1.3.0` 将三模型合计原生大压缩压降 **`101 → 26 次（-74.3%）`**（GLM `31→4`、STEP-5 `36→12`、DS-V4.1 `34→10` 且峰值从 `123.6K` 稳压至 `105.0K`）。
 
-![DSH Live Compact v1.3.0 双模型前后端 52 题全量实测对比](docs/benchmark-dsh-v130-fe-be.png)
-
 ![DSH Live Compact v1.3.0 论文对齐长程基准实测](docs/benchmark-dsh-v130-paper-swe-longds.png)
+
+</details>
 
 ## 安装
 
 **方式一：DSH 应用内直接添加（桌面端 / Web 网页端推荐）**
 
-左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.3.4` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；检测到 `penro-loop`、`billion-context`、`dsh-lcm` 或 `dsh-compaction-weave` 正在加载或运行时，Live Compact 自动让位）。
+左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.3.5` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；检测到 `penro-loop`、`billion-context`、`dsh-lcm` 或 `dsh-compaction-weave` 正在加载或运行时，Live Compact 自动让位）。
 
 **方式二：命令行安装**
 
 `headless` 和 `web` 是独立的 profile，按需运行对应命令。两端都用就各装一次。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.3.4
-dsh plugin --profile web add dsh-live-compact@1.3.4
+dsh plugin --profile headless add dsh-live-compact@1.3.5
+dsh plugin --profile web add dsh-live-compact@1.3.5
 ```
 
 支持 DSH `>=0.2.0-rc.2 <0.3.0-0 || 0.2.2-rc.1 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <=0.4.0`。
@@ -68,7 +85,7 @@ dsh plugin --profile web add dsh-live-compact@1.3.4
 **全局 CLI（可选）** 可查看版本、用 `stats` 和 `stats --review` 检查小切、用 `economics` 分析用量，或用 `repair-v4` 修复旧会话。
 
 ```sh
-npm install -g dsh-live-compact@1.3.4
+npm install -g dsh-live-compact@1.3.5
 dsh-live-compact --version
 ```
 
@@ -247,6 +264,13 @@ statelessResponsesRoutes:
 **2026-12-22** · [四模型前后端 416 场全矩阵实测报告](docs/benchmark-dsh-1.2.0.md) · [结构化数据](docs/benchmark-dsh-1.2.0.json) · [小切开关建议](#localcut)
 
 <details>
+<summary>历史版本实测归档 · v1.3.0（双模型前后端 52 题）</summary>
+
+![DSH Live Compact v1.3.0 双模型前后端 52 题全量实测对比](docs/benchmark-dsh-v130-fe-be.png)
+
+</details>
+
+<details>
 <summary>历史版本实测归档 · v1.2.0（四模型 416 场全矩阵对照，含 DeepSeek-V4.1-Flash）</summary>
 
 ### DeepSeek-V4.1-Flash 双基准
@@ -293,6 +317,10 @@ Billion Context 关闭了宿主兜底，仍会调用自己的 `compress`。两�
 2. 轮中和轮末继续使用本地小切。按实测变化修正用量和相应工作池的累计租金，本地卡片不计入模型摘要输出。卡片里的 `[shadow:cut:…]` 和工具调用编号可用来取回备份。这两层无需增加模型请求。
 3. Penro 判定折叠划算或窗口紧张时，模型请求末尾才附加临时 `<live_compact_notice>`。模型可单独调用 `live_compact_context`，以 `fold` 合并已完成阶段，或继续回答。折叠会消耗模型回合。原文先存入 Shadow，再把摘要和 `<penro_directory>` 写入会话。
 
+**数值表和修订。** `latest` 和 `experimental` 在 650 个估算 token 的预览预算内优先保留可逐行核验的 JSON、嵌套数组和 NDJSON，无需在后续提问中点名。范围为从 0 起算的闭区间，`{{i}}` 代表行下标，`{{rows:0}}` 等标记指向对应的嵌套表。若只有一行的键或宽度不同，样本可附该行原文及回读行列。完整表示放不下时，窗口允许就保留原结果，否则标明缺口并提供原文指针。小切和阶段折叠优先保留最近的数值工具组，累计不超过窗口的 1/8 和 24,000 个估算 token。
+
+同一来源的可核验变化按表轮流展示本次行、字段、短向量和上下文，最多 256 个估算 token。`Partial` 表示仅列出部分变化，缺少字段只表示本次未返回。普通观测不推断版本关系。工具可在 `output.presentationMeta` 返回 `liveCompact.table`，声明 `{ version: 1, id, revision, base: { revision, callId }, dependsOn }`（首版省略 `base`，依赖可选）。只有前版、依赖和原文都通过核验才给出完整差量，按原数组下标从后往前应用。各版原文可独立回读。
+
 ### 如何选择折叠范围
 
 阶段折叠提醒使用当前会话计量与有效输入基线中的较大值，避免追加消息后沿用旧的窗口余量。准备写入的小切备份若超过回读字节上限，将在轮转前停止并保留原段。
@@ -306,6 +334,8 @@ Billion Context 关闭了宿主兜底，仍会调用自己的 `compress`。两�
 ### 回读原文和分层目录
 
 工具用 `find` 按字面搜索已完成组，最多 8 个查询、20 条匹配。工具调用编号优先返回入口归档的完整原文。用 `read` 回读当前会话的 `ingress:<callId>`、`cut:<compactionId>`、工具调用编号、`fold:<foldId>#L12-L40` 或 `fold:<foldId>:catalog`。可传 `query`，默认从第 1 行读 160 行。长行续读时把返回的 `nextOffset` 和 `nextColumn` 分别作为 `offset` 和 `column`。备份受本地保留容量限制，不在工作目录建立链接。归档内容来自工具或历史消息，请当作数据阅读。
+
+长行匹配落在首段之外时，预算允许会附 `hit`，含原文片段、行号 `line`、起始列 `column`、命中列 `matchColumn` 和是否还有匹配 `more`。行从 1 起算，列为从 0 起算的 UTF-16 偏移。可见 `cut:` 或 `fold:` 首屏若能唯一核实入站来源，可附历史 `evidence.rows` 或查询命中的 `evidence.text` 及原文位置。顺序拼接只用 `lines`，历史值须与当前结果区分。
 
 同一会话多个工具结果复用一个调用编号时，裸编号会报歧义，并列出最近 8 个 `编号#S事件序号` 候选（可接 `#L2-L8`）。若两次输出都很长，第一份归档保留，第二份原文留在当前上下文。明确指定序号后，只在预览与该次入站备份匹配时展开全文；否则返回该步仍可见的工具文本或已核对的原始文件。旧备份没有预览绑定时可单独按 `ingress:<id>` 查验。
 
@@ -380,7 +410,7 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 各自宿主实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| 0.2.2-rc.1 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <=0.4.0`，headless / 网页端 / 桌面端) | `v1.3.4` | 默认融合动态归档、本地小切和阶段折叠，支持 `repair-v4` 修复旧会话 | `dsh plugin --profile headless add dsh-live-compact@1.3.4` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
+| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| 0.2.2-rc.1 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <=0.4.0`，headless / 网页端 / 桌面端) | `v1.3.5` | 默认融合动态归档、本地小切和阶段折叠，支持 `repair-v4` 修复旧会话 | `dsh plugin --profile headless add dsh-live-compact@1.3.5` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
 | **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.3.0` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 0.1.8 历史实测，整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 
 > DSH 每组含四模型的 80 场前端构建和 24 场后端排障。Pi 使用三模型 WebUniverse 固定 20 题，每组连续运行并持久化会话。任务集和会话方式不同，绝对通过率不宜跨宿主比较。
@@ -753,6 +783,8 @@ Windows 下归档目录较深时，恢复写入标记的完整路径可能达到
 
 同一会话的上下文未被替换、摘要路由和端点未变时，官方压力摘要连续失败到第 3 次会输出一次 WARN，提醒再次请求可能重复发送大量上下文。可在 `spine-decisions.jsonl` 按 `reason=pressure-summary-backoff` 查看连续失败次数 `consecutiveFailures` 和最早可再试时间 `retryNotBefore`（UTC）。成功生成可用摘要后重新计数。30 秒等待按实际摘要模型和端点计算。切换对话模型后若仍共用同一专用摘要路由，剩余等待时间继续生效，到点不会主动发送请求。实际用量请以提供方的用量记录为准。
 
+普通压力摘要加上检查点后未缩短时，保留原文并记录 `reason=pressure-no-shrink`。30 秒内仍重新选段，只有范围、内容、工具、路由和预算都不变才跳过重复请求。手动压缩、切换模型检查和真实溢出恢复不受影响。
+
 设置界面中的数值留空或重置会清除显式覆盖。优先级是：**显式配置 > 有效环境变量 > 默认值**；空串、纯空白和非数字环境变量视为未配置，显式 `0` 仍对允许零值的字段有效。未配置的数值显示「留空继承」，具体默认值见对应说明。
 
 插件小切参数在每次轮后维护开始时取得本引擎的一致快照，保存后下一次维护生效，多个引擎互不覆盖。官方大压缩参数沿用宿主的构造时快照，保存后需要重建引擎或会话。宿主支持的 `retainRatio`、`maxTokens`、摘要模型路由、`modelPolicies`、溢出重试等配置继续由宿主校验并保留；`retainRatio` 与 `retainTokens` 互斥。
@@ -779,6 +811,8 @@ Windows 下归档目录较深时，恢复写入标记的完整路径可能达到
 ```
 
 ## 备份目录与旧版共存
+
+若决策日志停写，请在 `spine-maintenance.jsonl` 查找 `decision-write-blocked`。记录包含原因、已用字节、待写字节、容量上限和锁状态，持续受阻时按分钟限频。遇到已确认死亡的轮转锁，插件保留原锁，在独立互斥保护下回收已退出的其他会话备份。无法确认归属或存在待提交标记时保留文件。
 
 DSH-TUI 先不要装。本包已补预设压缩隔离组的接管；TUI 仍需适配 `spine-checkpoint` 的局部卡片显示，两仓联合验收后再开放支持。
 

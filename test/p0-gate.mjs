@@ -769,8 +769,8 @@ check("p0-15 importing index never resolves shadow-search.js", () => {
   assert.equal(/shadow-search/.test(resolved), false);
 });
 
-check("p0-15 package version is 1.3.4", () => {
-  assert.equal(packageJson.version, "1.3.4");
+check("p0-15 package version is 1.3.5", () => {
+  assert.equal(packageJson.version, "1.3.5");
 });
 
 check("p0-15 README drops obsolete backup limits", () => {
