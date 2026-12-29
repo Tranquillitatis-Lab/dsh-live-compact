@@ -1,21 +1,22 @@
 /** 设置系统 */
 
-/** 用户可调项。默认值与 1.1.1 的行为完全一致：不配置就一切照旧。 */
+/** 静态兼容默认值。运行时由可用窗口决定未配置的起切和停切线。 */
 export const DEFAULTS = Object.freeze({
-  minTokens: 20000, // 轮后小切的起点
+  minTokens: 20000, // 兼容旧版读取接口，运行时默认随可用窗口调整
   keepRounds: 3, // 原处保留的最近已结束工具轮数
   keepRoundTokens: 32000, // 云端收尾停止线
   pointerTokens: 0, // 0 = 跟随 chunkMax
   chunkMin: 1000, // 不够这一刀就不切
   turnEndMinGain: 0, // 轮末净减下限，未显式设置时另用缓存倍率保护
   chunkMax: 32000, // 一刀上限，等于卡片轨道
-  bigGate: 650000, // 绝对停切线
+  bigGate: 650000, // 兼容旧版读取接口，运行时默认跟随可用窗口
   cooldownMs: 0, // 0 = 只用 seq 一次性跳过
 });
 
 /** 旧的环境变量仍然有效，但只作为 config 缺席时的兜底。 */
 export const ENV = Object.freeze({
   minTokens: "SPINE_MIN_TOKENS",
+  bigGate: "SPINE_BIG_GATE",
   keepRounds: "SPINE_KEEP_ROUNDS",
   keepRoundTokens: "SPINE_KEEP_ROUND_TOKENS",
   pointerTokens: "SPINE_POINTER_TOKENS",
@@ -53,6 +54,7 @@ const ENGINE_ENV = Object.freeze({
 });
 export const HYBRID_DEFAULTS = Object.freeze({
   penroPreset: "latest", activeWorkHysteresis: 2,
+  penroUsableWindow: 0, billingMode: "auto",
   firstStepPrefix: false, showStatusPill: true,
   localCut: true, ingressOffload: true, ingressMinTokens: 0, stageFold: true, foldConservatism: "auto",
   responsesCompactionRoutes: Object.freeze([]),
@@ -80,16 +82,37 @@ export function routeSettings(config = {}, env = process.env) {
   };
 }
 
+function cutOverrides(config, env) {
+  const value = key => [finite(config?.[key]), finite(env?.[ENV[key]])].find(n => Number.isSafeInteger(n) && n > 0);
+  const minTokens = value("minTokens"), bigGate = value("bigGate");
+  return { minTokens, bigGate, minTokensExplicit: minTokens != null, bigGateExplicit: bigGate != null };
+}
+
+export function cutSettings(config = {}, env = process.env) {
+  const { minTokens, bigGate, ...flags } = cutOverrides(config, env);
+  return { ...readSettings(config, env), ...flags,
+    minTokens: minTokens ?? DEFAULTS.minTokens, bigGate: bigGate ?? DEFAULTS.bigGate };
+}
+
 export function hybridSettings(config = {}, env = process.env) {
+  const { minTokensExplicit, bigGateExplicit } = cutOverrides(config, env);
+  const window = finite(config.penroUsableWindow) ?? finite(env?.SPINE_PENRO_USABLE_WINDOW) ?? finite(env?.PENRO_USABLE_WINDOW);
+  const billing = plain(config.billingMode) ?? env?.SPINE_BILLING_MODE;
   const floor = finite(config.ingressMinTokens) ?? finite(env?.SPINE_INGRESS_MIN_TOKENS);
   const mode = plain(config.foldConservatism);
   const preset = plain(config.penroPreset) ?? env?.SPINE_PENRO_PRESET ?? env?.PENRO_PRESET;
   const hysteresis = finite(config.activeWorkHysteresis) ?? finite(env?.SPINE_ACTIVE_WORK_HYSTERESIS);
   return {
+    minTokensExplicit, bigGateExplicit,
+    penroUsableWindow: Number.isSafeInteger(window) && window >= 4096 ? window : HYBRID_DEFAULTS.penroUsableWindow,
+    billingMode: ["auto", "metered", "local", "flat"].includes(billing) ? billing : HYBRID_DEFAULTS.billingMode,
     penroPreset: ["paper-v1", "experimental"].includes(preset) ? preset : HYBRID_DEFAULTS.penroPreset,
     activeWorkHysteresis: hysteresis > 0 ? hysteresis : HYBRID_DEFAULTS.activeWorkHysteresis,
     showStatusPill: bool(config.showStatusPill, undefined, HYBRID_DEFAULTS.showStatusPill),
-    firstStepPrefix: bool(config.firstStepPrefix, env?.SPINE_FIRST_STEP_PREFIX, HYBRID_DEFAULTS.firstStepPrefix),
+    // One setting for both boundaries. Accept a compact-only trial config
+    // when no canonical value was saved; an explicit false always wins.
+    firstStepPrefix: bool(plain(config.firstStepPrefix) ?? config.compactPrefix,
+      env?.SPINE_FIRST_STEP_PREFIX ?? env?.SPINE_COMPACT_PREFIX, HYBRID_DEFAULTS.firstStepPrefix),
     localCut: bool(config.localCut, env?.SPINE_LOCAL_CUT, true),
     ingressOffload: bool(config.ingressOffload, env?.SPINE_INGRESS_OFFLOAD, true),
     ingressMinTokens: Number.isSafeInteger(floor) && floor >= 0 ? floor : HYBRID_DEFAULTS.ingressMinTokens,
@@ -99,7 +122,7 @@ export function hybridSettings(config = {}, env = process.env) {
 }
 
 const PLUGIN_KEYS = new Set([
-  ...Object.keys(HYBRID_DEFAULTS), "takeoverPresets", "forceCurrentModel", "engineMode",
+  ...Object.keys(HYBRID_DEFAULTS), "compactPrefix", "takeoverPresets", "forceCurrentModel", "engineMode",
   "appendOnlyReasoningGuard", "statelessResponsesRoutes", "presetEngines", "summaryProfile", "implicitHeadroomTokens", ...Object.keys(DEFAULTS),
 ]);
 
@@ -255,14 +278,18 @@ export function configSchema(z, stockSchema) {
       .hidden().volatile(),
     implicitHeadroomTokens: z.boolean().hidden().volatile(),
     showStatusPill: z.boolean().description("显示输入栏压缩状态。关闭后停止轮询，不影响压缩和命令。").volatile(),
-    firstStepPrefix: z.boolean().description("首轮前缀优化（默认关闭）。新会话和独立子代理优先写入工作区指令和技能目录，会改变首轮消息的保存顺序。").volatile(),
-    localCut: z.boolean().description("启用本地确定性小切。默认 true（三层融合）适合前端调试、高频命令和测试循环，默认从 20K token 起在本地修剪旧工具轮，无需模型摘要。跨多轮重构、排障或调研需要保留更多原文时，设为 false（原生 Penro Loop），停用轮中和轮末小切，保留动态归档和阶段折叠。").volatile(),
+    firstStepPrefix: z.boolean().description("前缀缓存优化（默认关闭）。新会话和独立子代理首轮优先写入共享指令，旧会话在下次原生大压缩后自动尝试复用已核实的指令和技能目录，不改写已有记录。").volatile(),
+    localCut: z.boolean().description("启用本地确定性小切。默认 true（三层融合）适合前端调试、高频命令和测试循环，默认按可用窗口大小在本地修剪旧工具轮，无需模型摘要。跨多轮重构、排障或调研需要保留更多原文时，设为 false（原生 Penro Loop），停用轮中和轮末小切，保留动态归档和阶段折叠。").volatile(),
     ingressOffload: z.boolean().description("在工具结果进入上下文前归档大型文本。").volatile(),
     ingressMinTokens: count(0).description("工具结果动态归档的附加下限；0（默认）表示完全由 Penro 信息流缓存经济学动态计算。").volatile(),
     responsesCompactionRoutes: z.array(z.object({
       provider: z.string().required(), model: z.string().required(), compactThreshold: count(1024).required(),
     })).default(undefined).description("支持原生压缩的 Responses 路由和触发阈值（token）。仅填已确认支持 context_management 的路由；默认不额外请求服务端压缩。").volatile(),
     stageFold: z.boolean().description("允许按缓存收益提示折叠已完成阶段。").volatile(),
+    penroUsableWindow: z.union([z.const(0), count(4096)])
+      .description("Penro 可用窗口上限。留空或 0 自动跟随宿主，正整数至少 4096。").volatile(),
+    billingMode: z.union(["auto", "metered", "local", "flat"].map(value => z.const(value)))
+      .description("计费模式。自动识别、按量、本地或包月。本地和包月仅在窗口压力下压缩。").volatile(),
     penroPreset: z.union(["latest", "vnext", "paper-v1", "experimental"].map(value => z.const(value)))
       .description("Penro 策略。默认 latest（别名 vnext），可选择 paper-v1 或 experimental。").volatile(),
     activeWorkHysteresis: z.number().min(Number.MIN_VALUE)
@@ -270,7 +297,7 @@ export function configSchema(z, stockSchema) {
     foldConservatism: z.union([z.const("auto"), z.const("light"), z.const("standard"), z.number().min(Number.MIN_VALUE)])
       .description("折叠策略 auto、light、standard 或正数倍率。").volatile(),
     minTokens: count(1)
-      .description("轮后小切的起点，上下文到这个 token 数才切一刀。")
+      .description("轮后小切的起点，留空时按可用窗口和阶段折叠状态计算。")
       .volatile(),
     keepRounds: count(1)
       .description("最近几个已结束的工具轮留在原文，至少 1 轮，默认 3。")
@@ -291,7 +318,7 @@ export function configSchema(z, stockSchema) {
       .description("一刀的最大量，和卡片轨道同为 32000。")
       .volatile(),
     bigGate: count(1)
-      .description("绝对停切线，超过就不再做小切，交给官方大压缩。")
+      .description("小切停止线，留空时跟随 Penro 可用窗口。")
       .volatile(),
     cooldownMs: count(0)
       .description("官方压缩之后跳过小切的时间窗；0 = 只按事件序号跳过一次。")

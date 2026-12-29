@@ -14,6 +14,7 @@ import {
   withShadowRoot,
   ensureShadowDir,
 } from "./shadow.js";
+import { replacementKind } from "./penro-history.js";
 import { readRawToolResult } from "./raw.js";
 import { archiveTarget, validArchiveId, validId } from "./penro-ids.js";
 
@@ -54,7 +55,12 @@ function summaryBlocksText(blocks) {
 
 // A generated footer follows the model output, which can quote older markers.
 // Legacy summaries may have a single bare pointer without a footer.
-function officialIndexTarget(blocks) {
+function officialIndexTarget(data) {
+  if (Object.hasOwn(data, "officialBackup")) {
+    const target = data.officialBackup;
+    return typeof target === "string" && /^official:\d+-[a-f0-9]{8}$/.test(target) ? target : undefined;
+  }
+  const blocks = data.summary;
   let footer, bare, ambiguous = false;
   const pattern = /\[shadow:(official:\d+-[a-f0-9]{8})\](\r?\n\[Live Compact official backup:)?/g;
   for (const [, id, attached] of summaryBlocksText(blocks).matchAll(pattern)) {
@@ -81,15 +87,12 @@ function visibleIndex(session) {
         /^cut-[0-9]+-[a-f0-9]{8}[.]txt$/.test(source.backupName))
       target = "cut:" + source.compactionId;
     else {
-      const refs = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : [seq - 1];
-      for (const refSeq of refs) {
-        const ref = Number.isSafeInteger(refSeq) && refSeq >= 0 ? session.eventAt(refSeq) : null;
-        if (ref?.type !== "compaction/summary") continue;
-        const backup = officialIndexTarget(ref.data?.summary);
-        if (backup && !seenOfficial.has(backup)) {
-          seenOfficial.add(backup);
-          rows.push(`x${String(seq).padStart(6, "0")} Official compaction backup → ${backup}`);
-        }
+      const ref = seq > 0 && source?.kind === "compact-checkpoint" ? session.eventAt(seq - 1) : undefined;
+      if (event.seq !== seq || ref?.seq !== seq - 1 || replacementKind(event, ref) !== "native") continue;
+      const backup = officialIndexTarget(ref.data);
+      if (backup && !seenOfficial.has(backup)) {
+        seenOfficial.add(backup);
+        rows.push(`x${String(seq).padStart(6, "0")} Official compaction backup → ${backup}`);
       }
       continue;
     }
@@ -258,7 +261,8 @@ function lookup(session, target, resultSeq) {
     if (!/^\d+-[a-f0-9]{8}$/.test(id)) denied();
     const marker = `[shadow:official:${id}]`;
     const authorized = events.some(
-      (e) => e.type === "compaction/summary" && summaryBlocksText(e.data?.summary).includes(marker),
+      (e) => e.type === "compaction/summary" && e.data && (Object.hasOwn(e.data, "officialBackup")
+        ? e.data.officialBackup === target : summaryBlocksText(e.data.summary).includes(marker)),
     );
     if (!authorized) denied();
     const body = readPrivate(root, dir, join(dir, `official-${id}.txt`));
@@ -367,6 +371,7 @@ export function readArchive(session, args, estimate, origin, onContent) {
       break;
     }
     const start = i === offset - 1 ? column : 0;
+    if (start && /[\uDC00-\uDFFF]/.test(lines[i][start]) && /[\uD800-\uDBFF]/.test(lines[i][start - 1])) denied();
     const row = { line: i + 1, text: lines[i].slice(start, start + 16000) };
     result.lines.push(row);
     if (start + row.text.length < lines[i].length || !fits()) {
@@ -386,14 +391,12 @@ export function readArchive(session, args, estimate, origin, onContent) {
       trimPage();
       if (!row.text) denied();
       if (query && !start && !row.text.includes(query)) {
-        const original = row.text;
-        result.hit = matchWindow(lines[i], row.line, query);
-        trimPage();
-        if (!row.text) {
-          // A hint must never prevent ordinary paging.
-          delete result.hit;
-          row.text = original;
-          result.nextColumn = original.length;
+        // The hint may spend only the budget left by the sequential page.
+        const hit = result.hit = matchWindow(lines[i], row.line, query);
+        if (!fits()) {
+          hit.column = hit.matchColumn;
+          hit.text = query;
+          if (!fits() || !query.isWellFormed()) delete result.hit;
         }
       }
       break;

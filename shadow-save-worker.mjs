@@ -1,7 +1,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import {
-  appendDecision, attachShadowAccessFuse, attachShadowRawPinBus, recordHybridStats, registerSelfWorkerOwner,
-  saveShadowTransaction, shadowAccessFused, shadowDirectory, shadowFileIdentity, shadowMaxBytes, unregisterSelfWorkerOwner,
+  appendDecisionResult, attachShadowAccessFuse, attachShadowRawPinBus, recordHybridStats, registerSelfWorkerOwner,
+  saveShadowTransaction, shadowAccessFused, shadowDirectory, shadowFileStamp, shadowMaxBytes, unregisterSelfWorkerOwner,
 } from "./shadow.js";
 
 const managed = workerData?.spineWorker === 1;
@@ -39,7 +39,7 @@ async function ingressTask(payload) {
   }
   if (payload.operation === "ingress-metrics") {
     const { details } = payload;
-    const recorded = appendDecision(shadow, { sid, ...details, kind: "ingress-offload" }, protection);
+    const recorded = appendDecisionResult(shadow, { sid, ...details, kind: "ingress-offload" });
     recordHybridStats(shadow, "ingressOffloadCount", details.ingressSavedTokens);
     return recorded;
   }
@@ -48,12 +48,30 @@ async function ingressTask(payload) {
   if (!target.startsWith("ingress:")) return false;
   const text = typeof body === "string" ? body : body.toString("utf8");
   const pair = archiveIngress({ id: sid }, { target, body: text, extra }, () => protection);
-  if (pair) return { ...pair, fileId: shadowFileIdentity(pair.file), metaId: shadowFileIdentity(pair.meta) };
+  if (!pair) return;
+  const file = shadowFileStamp(pair.file), meta = shadowFileStamp(pair.meta);
+  if (!file || !meta || file.size !== Buffer.byteLength(text) || !meta.size) return;
+  return { ...pair, fileId: file.identity, size: file.size, mtimeNs: file.mtimeNs,
+    metaId: meta.identity, metaSize: meta.size, metaMtimeNs: meta.mtimeNs };
 }
 
 let reclaimGate = null;
 
 async function handle(id, payload) {
+  // A receipt is independent of a raw Shadow transaction. Never substitute
+  // a raw save, reclaim storage or expose a directory name on failure.
+  if (managed && payload?.operation === "prefix-receipt") {
+    try {
+      const { shadow, sessionKey, receipt } = payload;
+      if (shadow !== shadowDirectory() || shadowAccessFused()) throw Error("Shadow receipt unavailable");
+      const { saveRecord } = await import("./penro-session-file.js");
+      saveRecord(sessionKey, receipt, true);
+      parentPort.postMessage({ id, ok: true });
+    } catch {
+      parentPort.postMessage({ id, ok: false, error: { code: "EPREFIX", message: "Prefix receipt unavailable" } });
+    }
+    return;
+  }
   if (!managed) registerSelfWorkerOwner();
   try {
     if (managed && payload.operation === "table-change") {

@@ -135,23 +135,28 @@ test("the clean-install lock declares the real regression modules and matches re
   assert.equal(typeof loader.Group, "function");
   assert.equal(typeof include.default, "function");
   assert.ok(manifest.scripts["test:gate"].includes("npm run test:metadata133"));
+  assert.ok(manifest.scripts["test:gate"].includes("test/economics-regimes-and-246.test.mjs"));
+  assert.ok(manifest.files.includes("README.en.md"));
   assert.ok(!manifest.scripts["test:release133"].includes("release-metadata"),
     "packed-package CI must not require source-only workflow files");
 });
 
 test("public installation examples match this release and omit private fixture routes (#16, #17)", () => {
-  const readme = read("README.md");
-  const currentRow = readme.split("\n").find((line) => line.startsWith("| **DSH Live Compact**"));
-  assert.ok(currentRow?.includes("`v" + manifest.version + "`"), "current version table");
-  assert.ok(currentRow.includes("dsh-live-compact@" + manifest.version));
-  const installation = readme.match(/^## 安装\n([\s\S]*?)(?=^## |$(?![\s\S]))/m)?.[1];
-  assert.ok(installation?.includes("dsh-live-compact@" + manifest.version), "current installation section");
-  for (const match of installation.matchAll(/dsh-live-compact@(\d+\.\d+\.\d+)/g)) {
-    assert.equal(match[1], manifest.version, "current README installation version");
+  const install = "dsh plugin --profile web add dsh-live-compact";
+  for (const [path, heading] of [["README.md", "安装"], ["README.en.md", "Installation"]]) {
+    const readme = read(path).replaceAll("\r\n", "\n");
+    assert.ok(readme.split("\n", 1)[0].endsWith(" v" + manifest.version), path + " current title");
+    const row = readme.split("\n").find(line => line.startsWith("| **DSH Live Compact**"));
+    assert.ok(row?.includes("`v" + manifest.version + "`"), path + " current version table");
+    assert.ok(row.includes("`" + install + "`"), path + " family installation command");
+    const section = readme.split(/^## /m).find(part => part.startsWith(heading + "\n"));
+    assert.ok(section?.split("\n").includes(install), path + " unpinned web installation command");
+    assert.doesNotMatch(readme, /\bdsh-live-compact@/, path + " must not pin the package");
   }
+  assert.equal(read("CHANGELOG.md").match(/^## (\S+)/m)?.[1], manifest.version, "latest changelog version");
   const privateRoute = ["gpt", "6.3", "astra"].join("-");
   const localPrefix = ["", "Users", ""].join("/");
-  for (const path of ["README.md", "test/automatic-ownership.test.mjs", ".github/workflows/publish.yml",
+  for (const path of ["README.md", "README.en.md", "test/automatic-ownership.test.mjs", ".github/workflows/publish.yml",
     "package.json", "package-lock.json", "test/ci.py"]) {
     const text = read(path);
     assert.ok(!text.includes(privateRoute), "private route in " + path);

@@ -6,6 +6,8 @@ import * as compact from "dsh-live-compact/engine";
 import { outerCall, setup } from "./helpers/hybrid.mjs";
 
 const route = { provider: "openai-responses", model: "gpt-6.3" };
+// Keep the synthetic history below the host handoff to official compaction.
+const contextWindow = 80_000;
 
 // Synthetic opaque item, not credentials or a live model response.
 function source(blocks) {
@@ -18,7 +20,7 @@ async function fixture(t, config = {}) {
   const x = await setup(t, { appendOnlyReasoningGuard: "auto", ...config });
   Object.assign(x.agent.options, route);
   x.begin("original request");
-  x.append("request/context", { ...route, contextWindow: 40000 });
+  x.append("request/context", { ...route, contextWindow });
   const old = x.round("earlier", "private prefix evidence\n".repeat(1300));
   const pair = x.nextStep();
   x.append("step/start", pair);
@@ -32,7 +34,7 @@ async function fixture(t, config = {}) {
   const keepThroughSeq = x.session.surface.nodes.at(-1);
   const prefix = structuredClone(x.session.deriveMessages());
   const send = (extra = {}) => x.notice({
-    ...route, contextWindow: 40000, messages: x.session.deriveMessages(), ...extra,
+    ...route, contextWindow, messages: x.session.deriveMessages(), ...extra,
   });
   const verify = () => {
     const sent = send();
@@ -47,6 +49,17 @@ async function fixture(t, config = {}) {
     return remove;
   };
   return { ...x, keepThroughSeq, old, opaque, send, verify, bind };
+}
+
+// L2 hands off above the usable window; reach L3 pressure with fresh work
+// instead of assuming the original, pre-cut token count is still current.
+function refill(x) {
+  for (let i = 0; i < 25; i++) {
+    const room = contextWindow - x.meter.measure(x.session).totalTokens;
+    if (room < 750) break;
+    x.round("refill" + i, "log\n".repeat(Math.min(3200, room - 500)));
+  }
+  x.capture();
 }
 
 function work(x) {
@@ -88,6 +101,7 @@ async function foldCase(t, confirm) {
   const x = await fixture(t);
   work(x);
   x.begin("continue");
+  refill(x);
   for (let i = 0; i < 3; i++) x.round("tail" + i, "ok");
   x.remove = x.bind(confirm && (scope => confirm(scope, x)));
   const sent = x.send();
@@ -262,6 +276,7 @@ test("one session can cut, reauthorize, then fold without touching replay", asyn
   assert.equal(await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true }), true);
   assert.equal(x.engine.historyEditScope(x.agent, undefined, "cut"), null);
   x.begin("continue after the local cut");
+  refill(x);
   for (let i = 0; i < 3; i++) x.round("tail" + i, "ok");
   x.verify();
   const [start_id] = x.controller().grant.decision.authorizedWorkIds;
@@ -292,6 +307,40 @@ test("a confirmed suffix cannot authorize a forged L2 span or survive a freeze",
   assert.equal(current(), null);
 });
 
+for (const extra of [{ store: true }, { conversation: "chain" }, { continuation_id: "prior" }]) {
+  test(`a confirmed suffix cannot override a remembered ${Object.keys(extra)[0]}`, async t => {
+    const x = await fixture(t);
+    x.bind();
+    x.send(extra);
+    assert.equal(x.engine.historyEditScope(x.agent, undefined, "cut"), null);
+    x.send();
+    assert.equal(x.engine.historyEditScope(x.agent, undefined, "fold"), null);
+    assert.equal(x.engine.stateFor(x.agent).guardReason, "continuation");
+  });
+}
+
+test("a registered boundary that denies editing cannot use the local pressure fallback", async t => {
+  const x = await setup(t, { billingMode: "local", stageFold: false });
+  Object.assign(x.agent.options, { ...route, api: "responses" });
+  x.begin();
+  for (let i = 0; i < 14; i++) x.round("block" + i);
+  x.end();
+  x.capture();
+  const total = x.meter.measure(x.session).totalTokens;
+  x.engine.liveConfig = { ...x.engine.liveConfig, penroUsableWindow: total + 3000 };
+  const remove = compact.registerReplayBoundary(x.agent, route, () => null);
+  t.after(remove);
+  x.notice({ messages: x.session.deriveMessages() });
+  const finish = () => x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
+  const state = x.engine.stateFor(x.agent);
+  assert.equal(state.guardReason, "responses");
+  await finish();
+  assert.equal(state.localCutCount ?? 0, 0);
+  remove();
+  await finish();
+  assert.equal(state.localCutCount, 1);
+});
+
 test("only the active engine and matching prepared request can acquire a boundary", async t => {
   const x = await fixture(t);
   const y = await setup(t);
@@ -299,10 +348,8 @@ test("only the active engine and matching prepared request can acquire a boundar
   const current = () => x.engine.historyEditScope(x.agent, undefined, "cut");
   assert.equal(x.engine.historyEditScope(x.agent, { ...route, sessionId: x.session.id,
     messages: x.session.deriveMessages() }, "request"), null);
-  for (const extra of [{ store: true }, { conversation: "continuation" }, { api: "anthropic-messages" }]) {
-    x.send(extra);
-    assert.equal(current(), null);
-  }
+  x.send({ api: "anthropic-messages" });
+  assert.equal(current(), null);
   x.send();
   assert.ok(current());
   const ctx = x.agent.ctx;
@@ -338,7 +385,7 @@ for (const mode of ["batch", "correction", "override"]) {
 async function dispatch(x, overrides = {}) {
   const responseId = "resp_" + x.session.seq;
   const messages = x.session.deriveMessages();
-  const request = Object.freeze(markAgentLoopRequest({ ...route, messages, sessionId: x.session.id, contextWindow: 40000 }));
+  const request = Object.freeze(markAgentLoopRequest({ ...route, messages, sessionId: x.session.id, contextWindow }));
   const state = source([{ type: "tool-call" }]).replayState;
   Object.assign(state.response, { responseId, stopReason: "toolUse" });
   const payload = { model: route.model, stream: true, store: false, input: [
@@ -366,6 +413,7 @@ async function dispatch(x, overrides = {}) {
   };
   const original = models.streamSimple;
   const prepared = {
+    simulateDispatch: true,
     config: route, registration: { provider: { id: route.provider }, adapter: { snapshot: { models } } },
     async *dispatch(options) {
       assert.equal(options, request, "do not append a transient reminder");
@@ -399,6 +447,7 @@ test("automatic Responses receipt: no registration, L2, durable L3, next request
   assert.ok(cut.surfaceOp.startSeq > x.opaque.seq);
   x.begin("continue");
   await dispatch(x);
+  refill(x);
   x.round("after-cut", "ok");
   const prompt = x.contexts.get("live-compact-replay");
   const text = prompt.text({ session: x.session, scope: x.agent });

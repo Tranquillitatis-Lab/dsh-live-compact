@@ -251,14 +251,14 @@ function harness({ roster, writable = true, accept = true, defaults: defaultOver
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 29);
+  assert.equal(ui.fields().length, 31);
   const floor = ui.fields().find(field => field.id === "live-compact-turnEndMinGain");
   assert.equal(floor.numeric, true);
   assert.equal(floor.text, "");
-  for (const name of ["showStatusPill", "firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "statelessResponsesRoutes", "responsesCompactionRoutes", "maxOverflowRetries"]) {
+  for (const name of ["showStatusPill", "firstStepPrefix", "penroUsableWindow", "billingMode", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "statelessResponsesRoutes", "responsesCompactionRoutes", "maxOverflowRetries"]) {
     assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
   }
-  assert.equal(ui.fields().find(field => field.id === "live-compact-firstStepPrefix").label, "首轮前缀优化");
+  assert.equal(ui.fields().find(field => field.id === "live-compact-firstStepPrefix").label, "前缀缓存优化");
   assert.equal(selectOf(ui, "takeoverPresets").props.value, "");
   assert.equal(textContent(selectOf(ui, "takeoverPresets").children[0]), "继承 · 全部预设");
   assert.equal(ui.fields().find(field => field.id === "live-compact-takeoverPresets").disabled, false);
@@ -397,8 +397,8 @@ test("forceCurrentModel is a boolean opt-in with validation and reset", async ()
 test("localCut scenario guidance follows its field in both locales", () => {
   const ui = harness();
   for (const [locale, hybrid, pure] of [
-    ["zh", /20K.*高频调试/, /排障.*关闭.*原文/],
-    ["en", /20K.*frequent tests/, /Turn off.*detail.*investigations/],
+    ["zh", /可用窗口.*高频调试/, /排障.*关闭.*原文/],
+    ["en", /available window.*frequent tests/, /Turn off.*detail.*investigations/],
   ]) {
     const hint = ui.nodes("p", locale).find(node => node.props.id === selectOf(ui, "localCut").props["aria-describedby"]);
     assert.match(textContent(hint), hybrid);
@@ -663,7 +663,7 @@ test("inheritance labels and previews follow composition values rather than hard
   ui.dispose();
 });
 
-for (const [name, choices] of Object.entries({ engineMode: ["auto", "cloud", "local"], appendOnlyReasoningGuard: ["auto", "on", "off"] })) {
+for (const [name, choices] of Object.entries({ billingMode: ["auto", "metered", "local", "flat"], engineMode: ["auto", "cloud", "local"], appendOnlyReasoningGuard: ["auto", "on", "off"] })) {
   test(`${name} uses a native enum select and preserves explicit auto and reset`, async () => {
     const ui = harness();
     assert.deepEqual(Array.from(selectOf(ui, name).children, option => option.props.value), ["", ...choices]);
@@ -861,8 +861,8 @@ test("bundle and component pages have one edit session and display the saved pre
   assert.equal(row.options.key, "dsh-live-compact#compaction-spine");
   assert.equal(row.component, ui.entries.get(ui.entry.name).component);
   assert.equal(row.options.inject().hooks.liveCompact, ui.face.hooks.liveCompact);
-  assert.equal(ui.fields().length, 29);
-  assert.equal(new Set(ui.fields().map(f => f.id)).size, 29);
+  assert.equal(ui.fields().length, 31);
+  assert.equal(new Set(ui.fields().map(f => f.id)).size, 31);
   assert.deepEqual(ui.writes, []);
   assert.equal(changeText(ui), "");
   const select = () => ui.nodes("select").find(n => n.props.id === "live-compact-firstStepPrefix");
@@ -889,7 +889,7 @@ test("bundle and component pages have one edit session and display the saved pre
 test("a legacy component entry survives a missing bundle slot, and both depend on the form", () => {
   const old = harness({ bundleSlot: false });
   assert.deepEqual([...old.entries.keys()], ["plugins.row.config"]);
-  assert.equal(old.fields().length, 29);
+  assert.equal(old.fields().length, 31);
   old.dispose();
   const absent = harness({ served: false });
   assert.equal(absent.entries.size, 0);
@@ -938,8 +938,8 @@ test("the first-step control is visible by default and other sections flag inval
 test("settings preview distinguishes a pending draft, a failed save and the saved value", async () => {
   const ui = harness({ selectedSlot: "plugins.bundle.config", accept: false });
   const banner = () => textContent(ui.render().children[0]).replace(/\s+/g, " ");
-  assert.deepEqual(ui.fields().slice(0, 7).map(f => f.id.replace("live-compact-", "")),
-    ["engineMode", "takeoverPresets", "showStatusPill", "localCut", "appendOnlyReasoningGuard", "statelessResponsesRoutes", "firstStepPrefix"]);
+  assert.deepEqual(ui.fields().slice(0, 8).map(f => f.id.replace("live-compact-", "")),
+    ["engineMode", "billingMode", "takeoverPresets", "showStatusPill", "localCut", "appendOnlyReasoningGuard", "statelessResponsesRoutes", "firstStepPrefix"]);
   assert.doesNotMatch(banner(), /首轮前缀/);
   assert.match(banner(), /入站归档 · 开启/);
   assert.doesNotMatch(banner(), /有未保存的改动/);
@@ -997,6 +997,11 @@ test("bilingual search spans sections and never drops or commits a hidden draft"
   change(searchBox(ui), "  PREFIX  ");
   assert.deepEqual(visible(ui), ["basic"]);
   assert.deepEqual(ui.fields().map(f => f.id), ["live-compact-firstStepPrefix"]);
+  for (const query of ["前缀缓存优化", "首轮前缀优化", "大压缩前缀复用", "compactPrefix",
+                       "First-step prefix optimization", "Reuse prefix after compaction"]) {
+    change(searchBox(ui), query);
+    assert.deepEqual(ui.fields().map(f => f.id), ["live-compact-firstStepPrefix"]);
+  }
   change(searchBox(ui), "折叠");
   assert.deepEqual(visible(ui), ["archive"]);
   change(searchBox(ui), "cut threshold");
@@ -1348,4 +1353,19 @@ test("building the dock preserves bundle line endings and blank lines", async (t
       }
     }
   }
+});
+
+test("a compact-only trial setting appears as inherited without saving a second toggle", async () => {
+  const ui = harness({ user: { compactPrefix: true } });
+  const field = () => selectOf(ui, "firstStepPrefix");
+  assert.equal(field().props.value, "");
+  assert.match(textContent(field().children[0]), /继承 · 开启/);
+  assert.deepEqual(ui.writes, []);
+  change(field(), "false");
+  await ui.save();
+  assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: ["firstStepPrefix"], value: false }]);
+  ui.dispose();
+  const forced = harness({ user: { compactPrefix: true }, base: { firstStepPrefix: false } });
+  assert.match(textContent(selectOf(forced, "firstStepPrefix").children[0]), /继承 · 关闭/);
+  forced.dispose();
 });

@@ -15,12 +15,13 @@ const { PiAiAdapter } = await load("llm/llm-pi-ai/lib/types/adapter.js");
 const { resolveProfiles } = await load("llm/llm-pi-ai/lib/types/config.js");
 const { RuntimeContextProjection } = await load("core/agent-loop/lib/types/runtime-context.js");
 const route = { provider: "local-proof", model: "gpt-6.3" };
+const contextWindow = 80_000;
 const url = "http://127.0.0.1:1/v1";
 
 async function installLlm(ctx) {
   await ctx.plugin(LlmRuntime);
   const profiles = resolveProfiles({ [route.provider]: {
-    baseURL: url, api: "openai-responses", models: [{ id: route.model, contextWindow: 40000, reasoning: true }],
+    baseURL: url, api: "openai-responses", models: [{ id: route.model, contextWindow, reasoning: true }],
   } });
   ctx.llm.registerAdapter([route.provider], new PiAiAdapter({
     profiles: () => profiles,
@@ -98,7 +99,7 @@ async function exerciseSuffix(t, native) {
   const checkpoint = { type: "compaction", id: "cmp_mixed", encrypted_content: "mixed-window" };
   Object.assign(x.agent.options, route);
   x.begin("initial job");
-  x.append("request/context", { ...route, contextWindow: 40000 });
+  x.append("request/context", { ...route, contextWindow });
   const projection = new RuntimeContextProjection(x.ctx, x.session);
   let n = 0, prefix, fold = false, negative = false, seen = 0;
   const checks = [];
@@ -150,12 +151,19 @@ async function exerciseSuffix(t, native) {
   x.capture();
   const measure = () => x.meter.measure(x.session).totalTokens;
   const beforeCut = measure();
+  assert.ok(beforeCut < contextWindow);
   assert.equal(await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true }), true);
   const afterCut = measure();
   assert.ok(afterCut < beforeCut);
   const cut = x.session.snapshotEvents().find(e => e.data?.source?.kind === "spine-checkpoint");
   x.begin("continue");
-  await step("tail after L2");
+  // Rebuild pressure with new exchanges after the local cut and its cooldown.
+  let additional = 0;
+  while (measure() < contextWindow - 750 && additional < 25) {
+    await step("log\n".repeat(Math.min(3200, contextWindow - measure() - 500)));
+    additional++;
+  }
+  assert.ok(additional > 0 && measure() < contextWindow);
   const beforeFold = measure();
   fold = true;
   const result = await step("folded", true);
@@ -169,7 +177,7 @@ async function exerciseSuffix(t, native) {
   assert.equal(checks.at(-1), false);
   if (native) assert.equal(checks[1], false);
   assert.ok(checks.slice(native ? 2 : 1, -1).every(Boolean));
-  assert.equal(seen, native ? 20 : 19);
+  assert.equal(seen, (native ? 19 : 18) + additional);
   const archives = [];
   for (const target of ["cut:" + cut.data.source.compactionId, result.folded[0]]) {
     const page = await x.context({ action: "read", target });
@@ -196,7 +204,7 @@ test("dense reasoning: replay the last native checkpoint and keep the tool pair 
   let x = await setup(t, config, undefined, undefined, undefined, undefined, installLlm);
   Object.assign(x.agent.options, route);
   x.begin("Keep every original on disk");
-  x.append("request/context", { ...route, contextWindow: 40000 });
+  x.append("request/context", { ...route, contextWindow });
   const sent = [], audit = [];
   const observe = () => {
     const record = x.engine.recordDecision.bind(x.engine);
@@ -255,7 +263,7 @@ for (const transport of ["HTTP 400", "response.failed"]) {
     let x = await setup(t, config, undefined, undefined, undefined, undefined, installLlm);
     Object.assign(x.agent.options, route);
     x.begin("Reject only the first checkpoint");
-    x.append("request/context", { ...route, contextWindow: 40000 });
+    x.append("request/context", { ...route, contextWindow });
     const sent = [];
     const marker = n => ({ type: "compaction", id: "cmp_" + n, encrypted_content: "synthetic-" + n });
     t.mock.method(globalThis, "fetch", async (address, init) => {

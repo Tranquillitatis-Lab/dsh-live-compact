@@ -1,3 +1,5 @@
+import { continuation, hasContinuation } from "./penro-route.js";
+
 // Adapter-owned permission for one immutable prefix and one editable suffix.
 // This opt-in is a host API, never a prompt, tool argument or session setting.
 const bindings = new WeakMap();
@@ -37,16 +39,10 @@ export function bindObservedRequest(agent, options, confirm) {
   return () => bindings.get(agent) === binding;
 }
 
-function noContinuation(route) {
-  return (route?.store == null || route.store === false) && route?.previous_response_id == null &&
-    route?.previousResponseId == null && route?.conversation == null && route?.conversationId == null &&
-    route?.conversation_id == null;
-}
-
 function matches(binding, route) {
   const api = route?.api ?? route?.adapter?.id ?? route?.adapter ?? route?.apiType;
   return route?.provider === binding.provider && route.model === binding.model &&
-    (api == null || responses.has(api)) && noContinuation(route);
+    (api == null || responses.has(api)) && !continuation(route);
 }
 
 const only = (value, fields) => Object.keys(value).every(key => fields.includes(key));
@@ -90,9 +86,9 @@ function validate(binding, agent, options, operation, { engine, active, automati
   const seq = session.seq;
   const currentRoute = () => {
     const selected = selection();
-    return active() && agent.session === session && binding.session.deref() === session &&
+    return active() && agent.session === session && binding.session.deref() === session && !hasContinuation(session) &&
       matches(binding, session.requestHeader()?.config) && matches(binding, session.requestContext()) &&
-      matches(binding, selected ?? agent.options) && noContinuation(agent.options);
+      matches(binding, selected ?? agent.options) && !continuation(agent.options);
   };
   if (!currentRoute() || !Number.isSafeInteger(generation) || !Number.isSafeInteger(seq) || !Array.isArray(nodes)) return null;
   if (options && (operation !== "request" || !preparedReplayMatches(agent, options, binding))) return null;

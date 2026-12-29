@@ -82,7 +82,7 @@ export async function setup(t, config = {}, restored, shadow, toolConfig, plugin
       return this.streamWithRegistration(o);
     },
     streamWithRegistration(o, prepared) {
-      return ctx.waterfall("llm/stream", o, () => prepared ? prepared.dispatch(o) : o);
+      return ctx.waterfall("llm/stream", o, () => prepared?.simulateDispatch ? prepared.dispatch(o) : o);
     },
   };
   if (!installLlm) ctx.provide("llm", llm);
