@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { createUserMessage } from "@deepseek-ai/dsh-llm";
+import { createAssistantMessage, createSystemMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
 import { buildSessionHeader } from "@deepseek-ai/dsh-session";
 import { Session } from "@deepseek-ai/dsh-session-store";
 import { ArraySessionData } from "@deepseek-ai/dsh-session-data";
+import Loader, { EntryTree, Group } from "@deepseek-ai/cordis-plugin-loader";
+import { STOCK_ENGINE } from "../adapter.js";
+import { installPresetGate } from "../gate.js";
 import { hybridSettings, engineConfig } from "../settings.js";
+import { controlStatus } from "../penro-controls.js";
+import { PenroSessionController } from "../penro-fold.js";
 import { validateV4 } from "../repair-v4.js";
 import { setup, outerCall, persist } from "./helpers/hybrid.mjs";
 
@@ -41,6 +46,48 @@ function preStep(x, decision, patch = {}) {
   });
 }
 
+for (const early of [true, false])
+test("#252 firstStepPrefix reaches the next isolated session with " + (early ? "early" : "late") + " takeover", async t => {
+  const { ctx, agent, signal } = await setup(t);
+  await ctx.plugin(Loader).await();
+  ctx.loader.builtins.group = { apply: Group, inject: ["loader"] };
+  ctx.loader.internal = { import: name => name === "dsh-live-compact" ? import("../shell.js") : import(name) };
+  const tree = new EntryTree(ctx);
+  t.after(() => tree.root.stop());
+  const mount = async firstStepPrefix => {
+    const gate = ctx.plugin(owner => installPresetGate(owner, { firstStepPrefix, retainTokens: 4096 }));
+    await gate.await();
+    await new Promise(resolve => setImmediate(resolve));
+    await tree.await();
+    return gate;
+  };
+  let first;
+  if (early) first = await mount(false);
+  await tree.root.update([{ id: "preset", name: "cordis:group", group: true, isolate: { compaction: true },
+    config: [{ id: "basic", name: STOCK_ENGINE, config: { retainTokens: 8192 } }] }]);
+  await tree.await();
+  const group = tree.store.preset.subgroup;
+  if (!early) first = await mount(false);
+  const key = group.ctx[Symbol.for("cordis.isolate")].compaction;
+  const engine = group.ctx.reflect.store[key].value;
+  assert.equal(group.data[0].name, "dsh-live-compact");
+  const run = id => {
+    const session = Session.fromData(new ArraySessionData({
+      header: buildSessionHeader(id), events: [], inheritedEventCount: 0,
+    }, ctx.sessionData), { mode: "create" });
+    const current = { ...agent, ctx: group.ctx, session };
+    engine.stateFor(current, { created: true });
+    return preStep({ ctx, agent: current, signal }, batch);
+  };
+  assert.equal(await run("preset-before"), batch);
+  await first.dispose();
+  await mount(true);
+  assert.equal(group.ctx.reflect.store[key].value, engine);
+  assert.equal(group.data[0].config.retainTokens, 8192);
+  assert.equal(group.data[0].config.firstStepPrefix, true);
+  assert.deepEqual((await run("preset-after")).messages, [rules, skills, task, runtime, time]);
+});
+
 test("first step: opt-in moves only existing messages, including an independent relay", async (t) => {
   const x = await setup(t, { firstStepPrefix: true, localCut: false });
   assert.equal("firstStepPrefix" in x.engine.config, false);
@@ -59,6 +106,148 @@ test("first step: opt-in moves only existing messages, including an independent 
   const early = await preStep(x, enter(task, rules, runtime, skills));
   assert.deepEqual([...early.messages, time], (await preStep(x, batch)).messages);
   assert.equal(x.session.seq, before);
+});
+
+test("first step: check the live controls again after pre-step listeners finish", async t => {
+  const x = await setup(t, { firstStepPrefix: true, localCut: false });
+  const state = x.engine.stateFor(x.agent);
+  state.frozen = true;
+  assert.equal(await preStep(x, batch), batch);
+  state.frozen = false;
+  for (const [object, key, value] of [
+    [state, "frozen", true], [state, "enabled", false], [x.engine.liveConfig, "firstStepPrefix", false],
+  ]) {
+    const original = object[key];
+    assert.equal(await preStep(x, async () => {
+      await Promise.resolve();
+      object[key] = value;
+      return batch;
+    }), batch);
+    object[key] = original;
+    assert.deepEqual((await preStep(x, batch)).messages, [rules, skills, task, runtime, time]);
+  }
+});
+
+function status(x, dock = true) {
+  const controller = x.controller() ?? new PenroSessionController(x.engine, x.engine.stateFor(x.agent)).configure(x.agent);
+  return controlStatus(x.engine, x.agent, controller, { dock });
+}
+
+// setup() uses a detached Session. Publish its committed events as the host would.
+function publish(x, type, data, options) {
+  x.ctx.emit("session/event", x.session, x.append(type, data, options));
+}
+
+async function request(x, turn, step, input, blocks, usage) {
+  const at = { turn, step }, append = { surfaceOp: "append" };
+  if (step === 1) publish(x, "turn/start", { turn });
+  const decision = await preStep(x, enter(input, ...blocks), { ...at, messages: [input] });
+  publish(x, "step/start", at);
+  if (turn === 1 && step === 1)
+    publish(x, "system/message", { ...at, message: createSystemMessage("Test system prompt") }, append);
+  for (const item of decision.messages) publish(x, "user/message", item, append);
+  if (!x.session.requestHeader())
+    publish(x, "request/header", { header: { config: x.agent.options }, reason: "initial" });
+  x.notice({ messages: x.session.deriveMessages(), signal: x.signal });
+  publish(x, "assistant/message", {
+    ...at, stream: [], usage,
+    message: createAssistantMessage({ source: x.agent.options, content: [{ type: "text", text: "ok" }] }),
+  }, append);
+  publish(x, "step/end", at);
+  return decision.messages;
+}
+
+test("first step: do not transfer an admitted batch to a reopened session with the same id", async t => {
+  const x = await setup(t, { firstStepPrefix: true, localCut: false });
+  const original = x.agent.session;
+  const reopened = {
+    id: original.id, header: original.header, inheritedEventCount: 0,
+    surface: { nodes: [] }, requestHeader: () => undefined,
+  };
+  try {
+    assert.equal(await preStep(x, async () => {
+      await Promise.resolve();
+      x.agent.session = reopened;
+      return batch;
+    }), batch);
+  } finally {
+    x.agent.session = original;
+  }
+  assert.deepEqual((await preStep(x, batch)).messages, [rules, skills, task, runtime, time]);
+});
+
+test("first step: a new agent can take over the same session while the previous callback is pending", async t => {
+  const x = await setup(t, { firstStepPrefix: true, localCut: false });
+  const successor = { ...x.agent };
+  const result = await preStep(x, async () => {
+    await Promise.resolve();
+    x.engine.stateFor(successor, { created: true });
+    return batch;
+  });
+  assert.equal(result, batch);
+  // Looking up the outgoing agent must not bind it back to the session.
+  const next = await preStep(x, batch, { agent: successor });
+  assert.deepEqual(next.messages, [rules, skills, task, runtime, time]);
+});
+
+test("first step: restoring under a disabled preset preserves actual zero reads in the dock only", async t => {
+  const x = await setup(t, { firstStepPrefix: true, localCut: false, stageFold: false });
+  await request(x, 1, 1, task, [rules, runtime, skills, time], { inputTokens: 12157, cacheReadTokens: 0 });
+  await request(x, 1, 2, message("user"), [], { inputTokens: 423, cacheReadTokens: 61706 });
+  const reopened = await setup(t, { firstStepPrefix: false, localCut: false, stageFold: false }, {
+    header: x.session.header, events: [...x.session.snapshotEvents()], inheritedEventCount: 0,
+  });
+  const dock = await status(reopened);
+  assert.equal(dock.firstStepPrefixEnabled, false);
+  assert.deepEqual(dock.firstStepPrefix, { state: "observed", instructions: true, skills: true,
+    cacheReadTokens: 0, measuredPromptTokens: 12157 });
+  assert.deepEqual([dock.cacheReadTokens, dock.measuredPromptTokens], [61706, 74286]);
+  const slash = await status(reopened, false);
+  assert.equal("firstStepPrefix" in slash || "firstStepPrefixEnabled" in slash, false);
+});
+
+test("first step: dock keeps the first request separate from later usage, including after restore", async t => {
+  const config = { firstStepPrefix: true, localCut: false, stageFold: false };
+  const x = await setup(t, config);
+  const admitted = await request(x, 1, 1, task, [rules, runtime, skills, time],
+    { inputTokens: 60, cacheReadTokens: 120, cacheWriteTokens: 20, outputTokens: 7 });
+  assert.deepEqual(admitted, [rules, skills, task, runtime, time]);
+  const first = (await status(x)).firstStepPrefix;
+  assert.deepEqual(first, { state: "observed", instructions: true, skills: true,
+    cacheReadTokens: 120, measuredPromptTokens: 200 });
+  assert.equal("firstStepPrefix" in await status(x, false), false);
+  await request(x, 1, 2, message("user"), [], { inputTokens: 100, cacheReadTokens: 0, outputTokens: 8 });
+  publish(x, "turn/end", { turn: 1, reason: { kind: "completed" } });
+  await request(x, 2, 1, message("user"), [], { inputTokens: 50, cacheReadTokens: 350, outputTokens: 9 });
+  publish(x, "turn/end", { turn: 2, reason: { kind: "completed" } });
+  const later = await status(x);
+  assert.equal(later.measuredPromptTokens, 700);
+  assert.deepEqual(later.firstStepPrefix, first);
+  const reopened = await setup(t, config, {
+    header: x.session.header, events: [...x.session.snapshotEvents()], inheritedEventCount: 0,
+  });
+  assert.deepEqual((await status(reopened)).firstStepPrefix, first);
+});
+
+test("first step: independent relay can have an observed prefix without reported cache reads", async t => {
+  const x = await setup(t, { firstStepPrefix: true, localCut: false });
+  assert.deepEqual(await request(x, 1, 1, relay, [skills], { inputTokens: 90, outputTokens: 4 }), [skills, relay]);
+  const first = (await status(x)).firstStepPrefix;
+  assert.deepEqual(first, { state: "observed", instructions: false, skills: true,
+    cacheReadTokens: null, measuredPromptTokens: null });
+});
+
+test("first step: the switch alone does not credit an unmodified request with cache hits", async t => {
+  const x = await setup(t, { firstStepPrefix: true, localCut: false });
+  const invocation = message("skill-invocation");
+  const admitted = await request(x, 1, 1, task, [rules, invocation],
+    { inputTokens: 20, cacheReadTokens: 80, outputTokens: 3 });
+  assert.deepEqual(admitted, [task, rules, invocation]);
+  const dock = await status(x);
+  assert.equal(dock.cacheReadTokens, 80);
+  x.engine.liveConfig = { firstStepPrefix: false };
+  assert.equal("firstStepPrefix" in await status(x), false);
+  assert.equal(dock.firstStepPrefix?.state, "absent");
 });
 
 test("first step: the default preserves DSH order, both stable blocks are optional", async (t) => {

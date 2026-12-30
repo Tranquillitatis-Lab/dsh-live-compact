@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { entryOf, rootContext } from "../adapter.js";
+import { agentLoopMarkers, entryOf, rootContext } from "../adapter.js";
 
 const entryKey = Symbol.for("cordis.entry");
 const rootKey = Symbol.for("cordis.root");
@@ -90,6 +90,23 @@ function desktopFixture(t, layout = "official") {
   return { root, resources, profile, bundled, probe };
 }
 
+test("unavailable or partial host markers never mix two identities", t => {
+  const { profile, bundled } = desktopFixture(t, "empty");
+  writePackage(bundled, "dsh-llm", "export const isAgentLoopRequest = () => true;");
+  const manifestPath = join(bundled, "package.json");
+  writeFileSync(manifestPath, "{}");
+  const fallback = { isAgentLoopRequest: () => false, markAgentLoopRequest: request => request };
+  const warnings = [];
+  const logger = { warn: line => warnings.push(line) };
+  const resolve = packages => agentLoopMarkers(packages, fallback, logger);
+  assert.equal(resolve(undefined), fallback);
+  assert.equal(resolve({ resolution: { profileDir: profile }, packageOf: () => undefined }), fallback);
+  assert.equal(warnings.length, 0);
+  assert.equal(resolve({ resolution: { profileDir: profile }, packageOf: () => ({ manifestPath }) }), fallback);
+  assert.equal(resolve({ resolution: { profileDir: profile }, packageOf() { throw Error("lookup failed"); } }), fallback);
+  assert.equal(warnings.length, 2);
+});
+
 test("Desktop can load the host's ESM packages when the profile has no peers", (t) => {
   const { probe } = desktopFixture(t);
   assert.deepEqual(probe(`
@@ -125,6 +142,35 @@ test("Desktop falls back to flat app.asar root manifest when dsh/ is absent and 
     const expected = (await host()).modules;
     return modules.map((module, index) => module === expected[index] && module.source);
   `), ["host:dsh-compaction-basic", "host:dsh-compaction", "host:dsh-llm", "host:schemastery"]);
+});
+
+test("pressure accounting follows the same desktop Basic peer as the engine", (t) => {
+  const { bundled, profile, probe } = desktopFixture(t);
+  const manifest = (root, version) => {
+    const dir = join(root, "node_modules", "@deepseek-ai", "dsh-compaction-basic");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({
+      type: "module", version, exports: { ".": "./index.js", "./package.json": "./package.json" },
+    }));
+  };
+  manifest(profile, "0.4.0-alpha.1");
+  manifest(bundled, "0.4.0-rc.1");
+  const check = "return adapter.usesWindowPressure();";
+  assert.equal(probe(check), true);
+  assert.equal(probe(check, false), false);
+  for (const version of ["0.4.0", "0.4.1-alpha.1", "0.4.1-alpha.2", "0.4.1", "0.4.2-alpha.1",
+    "0.4.2", "0.4.10-beta.1", "0.4.12-rc.2+build.1"]) {
+    manifest(bundled, version);
+    assert.equal(probe(check), true, version);
+  }
+  for (const version of ["0.3.0", "0.4.0-rc.0", "0.5.0-alpha.1", "0.5.0"]) {
+    manifest(bundled, version);
+    assert.equal(probe(check), false, version);
+  }
+  manifest(profile, "0.4.0-rc.1");
+  manifest(bundled, "0.4.0-alpha.1");
+  assert.equal(probe(check), false);
+  assert.equal(probe(check, false), true);
 });
 
 test("Desktop prefers official app.asar/dsh/package.json when both layouts exist (#83)", (t) => {

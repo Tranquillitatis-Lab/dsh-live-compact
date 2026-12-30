@@ -1,3 +1,4 @@
+import { classC } from "./helpers/local-addresses.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,7 +13,7 @@ const user = (tokens = 20) => ({ type: "user", tokens, checkpoint: false });
 assert.deepEqual(resolveEngine({ baseURL: "https://api.deepseek.com" }), { engine: "cloud", source: "address" });
 assert.deepEqual(resolveEngine({ provider: "deepseek", baseURL: "http://127.0.0.1:8080" }), { engine: "local", source: "address" });
 assert.equal(resolveEngine({ baseURL: "http://[::1]:9" }).engine, "local");
-assert.equal(resolveEngine({ baseURL: "http://192.168.1.2" }).engine, "local");
+assert.equal(resolveEngine({ baseURL: `http://${classC}` }).engine, "local");
 assert.equal(resolveEngine({ baseURL: "http://100.64.1.2" }).engine, "local");
 assert.equal(resolveEngine({ baseURL: "" }).source, "unknown");
 assert.equal(resolveEngine({ baseURL: "not a url" }).engine, "local");
@@ -141,7 +142,7 @@ assert.equal(missed.matches.length, 0);
 rmSync(dir, { recursive: true, force: true });
 
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-assert.equal(pkg.version, "1.3.1");
+assert.equal(pkg.version, "1.4.1");
 const indexSource = readFileSync(new URL("../index.js", import.meta.url), "utf8");
 assert.equal(indexSource.includes("<compacted-summary>"), false);
 assert.equal(indexSource.includes("spine-checkpoint"), true);

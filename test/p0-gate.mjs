@@ -42,7 +42,7 @@ import {
   writeShadowOwner,
 } from "../shadow.js";
 import { windowsAclCall } from "./helpers/windows-acl.mjs";
-import { DEFAULTS, readSettings } from "../settings.js";
+import { DEFAULTS, configSnapshot, readSettings } from "../settings.js";
 import shellEntry from "../shell.js";
 
 const failures = [];
@@ -715,20 +715,20 @@ check("p0-15 source has no SPINE_MAX_TOKENS", () => {
   }
 });
 
-check("p0-15 bigGate stays 650000 with SPINE_MAX_TOKENS=1", () => {
+check("p0-15 adaptive bigGate ignores SPINE_MAX_TOKENS=1", () => {
   const output = execFileSync(process.execPath, [
     "--input-type=module",
     "--eval",
-    `import Engine, { BIG_GATE } from "dsh-live-compact/engine";
-     import { DEFAULTS } from "./settings.js";
+    `import Engine, { BIG_GATE, effectiveCutSettings } from "dsh-live-compact/engine";
+     import { DEFAULTS, cutSettings } from "./settings.js";
      if (typeof Engine !== "function" || BIG_GATE !== DEFAULTS.bigGate) throw new Error("engine export contract");
-     process.stdout.write(String(BIG_GATE));`,
+     process.stdout.write(String(effectiveCutSettings(cutSettings(), 838860, 16000, true).bigGate));`,
   ], {
     cwd: packageRoot,
     encoding: "utf8",
     env: { ...process.env, SPINE_MAX_TOKENS: "1" },
   });
-  assert.equal(output, "650000");
+  assert.equal(output, "838860");
 });
 
 check("p0-15 package does not call shadow search", () => {
@@ -769,8 +769,8 @@ check("p0-15 importing index never resolves shadow-search.js", () => {
   assert.equal(/shadow-search/.test(resolved), false);
 });
 
-check("p0-15 package version is 1.3.1", () => {
-  assert.equal(packageJson.version, "1.3.1");
+check("p0-15 package version is 1.4.1", () => {
+  assert.equal(packageJson.version, "1.4.1");
 });
 
 check("p0-15 README drops obsolete backup limits", () => {
@@ -846,6 +846,14 @@ check("p0-17 config beats env beats default", () => {
   assert.equal(readSettings({}, {}).pointerTokens, DEFAULTS.chunkMax);
   assert.equal(readSettings({ chunkMax: 40000 }, {}).pointerTokens, 40000);
   assert.equal(readSettings({ chunkMax: 40000, pointerTokens: 7000 }, {}).pointerTokens, 7000);
+});
+
+check("p0-17 optional policy arrays preserve absence and explicit empty resets", () => {
+  const absent = configSnapshot(shellEntry.Config({}));
+  for (const key of ["modelPolicies", "statelessResponsesRoutes", "presetEngines"]) {
+    assert.equal(Object.hasOwn(absent, key), false, key);
+    assert.deepEqual(configSnapshot(shellEntry.Config({ [key]: [] }))[key], [], key);
+  }
 });
 
 if (failures.length) {

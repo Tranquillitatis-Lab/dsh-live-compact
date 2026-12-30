@@ -59,6 +59,9 @@ test("#158 a synthetic read identifies the bridge early, preserving L1 and L2", 
   const result = await x.tools.ctx.waterfall("tools/post-execute", exec,
     { content: [{ type: "text", text: "large payload\n".repeat(18000) }] }, () => ({ kind: "accept" }));
   assert.match(result.content[0].text, /shadow:ingress:agy-mcp-log/);
+  // The initial 3K route forced an L3 invitation. Give L2 a real budget
+  // on the next request, preserving the bridge identity.
+  assert.deepEqual(x.notice({ ...route, contextWindow: 160000 }).messages, []);
   for (let i = 0; i < 13; i++) x.round("follow-up" + i);
   x.end();
   x.capture();
@@ -92,3 +95,68 @@ test("#158 switching between two bridge routes does not re-arm either notice", a
   assert.ok(x.notice({ ...route, provider: "native" }).messages.length);
   for (const options of [route, second]) assert.deepEqual(x.notice(options).messages, []);
 });
+
+test("ordinary agy-mcp tool execution suppresses the very first L3 notice while keeping L1/L2 and native routes", async t => {
+  const x = await setup(t);
+  Object.assign(x.agent.options, route);
+  x.begin();
+  for (let i = 0; i < 4; i++) x.round("log" + i, "reference evidence\n".repeat(1000));
+  const exec = { agent: x.agent, name: "bash", arguments: { command: "pwd" }, callId: "agy-mcp-first-tool", signal: x.signal };
+  const result = await x.tools.ctx.waterfall("tools/post-execute", exec,
+    { content: [{ type: "text", text: "ok" }] }, () => ({ kind: "accept" }));
+  assert.equal(result.kind, "accept");
+  x.end();
+  x.begin("continue");
+  assert.deepEqual(x.notice(route).messages, []);
+  const bigExec = { agent: x.agent, name: "bash", arguments: { command: "cat" }, callId: "agy-mcp-big", signal: x.signal };
+  const offloaded = await x.tools.ctx.waterfall("tools/post-execute", bigExec,
+    { content: [{ type: "text", text: "large payload\n".repeat(18000) }] }, () => ({ kind: "accept" }));
+  assert.match(offloaded.content[0].text, /shadow:ingress:agy-mcp-big/);
+  assert.ok(x.notice({ ...route, provider: "native" }).messages.length);
+});
+
+test("vetoed agy-mcp tool call still suppresses the first L3 notice on that route", async t => {
+  const x = await setup(t);
+  Object.assign(x.agent.options, route);
+  x.begin();
+  for (let i = 0; i < 4; i++) x.round("log" + i, "reference evidence\n".repeat(1000));
+  const exec = { agent: x.agent, name: "bash", arguments: { command: "rm" }, callId: "agy-mcp-vetoed", signal: x.signal };
+  const result = await x.tools.ctx.waterfall("tools/post-execute", exec,
+    { content: [{ type: "text", text: "denied" }] }, () => ({ kind: "deny", reason: "policy" }));
+  assert.equal(result.kind, "deny");
+  x.end();
+  x.begin("continue");
+  assert.deepEqual(x.notice(route).messages, []);
+  assert.ok(x.notice({ ...route, provider: "native" }).messages.length);
+});
+
+test("mirrored agytc tool calls suppress the first L3 notice on resumed sessions without tainting a switched route", async t => {
+  const x = await setup(t);
+  Object.assign(x.agent.options, route);
+  x.begin();
+  x.append("request/context", { ...route });
+  for (let i = 0; i < 4; i++) x.round("agytc-resume-" + i, "reference evidence\n".repeat(1000));
+  x.end();
+  x.begin("resumed turn");
+  // Even before a new request/context event lands, a different route must not be tainted.
+  assert.ok(x.notice({ ...route, provider: "native", model: "native-model" }).messages.length);
+  // The antigravity route itself IS suppressed before any live_compact_context call.
+  assert.deepEqual(x.notice(route).messages, []);
+  // After switching to native with a new request/context boundary, native still gets notices.
+  x.append("request/context", { provider: "native", model: "native-model", contextWindow: 3000 });
+  assert.ok(x.notice({ ...route, provider: "native", model: "native-model" }).messages.length);
+});
+
+for (const origin of [null, route, { provider: route.provider }]) {
+  test("#211 unverified or different segment cannot disable the effective route " + JSON.stringify(origin), async t => {
+    const x = await setup(t);
+    Object.assign(x.agent.options, route);
+    x.begin();
+    if (origin) x.append("request/context", origin);
+    for (let i = 0; i < 4; i++) x.round("agytc-previous-" + i, "reference evidence\n".repeat(1000));
+    x.end();
+    Object.assign(x.agent.options, { provider: "native", model: "native-model" });
+    x.begin("continue");
+    assert.ok(x.notice({ provider: undefined, model: undefined, contextWindow: 3000 }).messages.length);
+  });
+}

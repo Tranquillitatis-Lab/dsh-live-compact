@@ -383,6 +383,7 @@ test("a successful mid-turn cut requires both step spacing and fresh growth", as
 
 test("a long tool turn stays bounded and a new turn receives its own budget", async t => {
   const env = setup(t, { tokens: 90000 });
+  env.agent.options.contextWindow = 1000000;
   env.engine.prestepWaitTimeoutMs = 15000;
   const { f, run, h } = env;
   await run();
@@ -409,6 +410,7 @@ test("a long tool turn stays bounded and a new turn receives its own budget", as
 
 test("mid-turn rewrite budget limits repeated high-volume tool steps before the cut cap", async t => {
   const env = setup(t, { tokens: 90000 });
+  env.agent.options.contextWindow = 1000000;
   const { f, run, h } = env;
   await run();
   for (let step = 9; step <= 36; step += 4) await moreSteps(env, step, 4, 6800);
@@ -844,6 +846,43 @@ for (const trigger of ["mid-turn", "turn-end"]) {
       await other.runTurnStoppingMaintenance(agent, controller.signal, 2);
       assert.ok(decisions(h).some(row => row.phase === "engine" && row.trigger === "turn-end"));
     }
+  });
+}
+
+test("a completed mid-turn inspection without a legal span settles both reservations", async t => {
+  const { h, f, agent, engine, controller, run } = setup(t);
+  const other = h.engine({}, "cloud").engine;
+  engine.standDown = other.standDown = () => false;
+  for (const [, result] of f.rounds.slice(0, -3)) f.prices.set(result, 20);
+  setTotal(f, 52000);
+  const revision = f.session.seq;
+  await run();
+  assert.equal(f.summaries().length, 0);
+  assert.ok(decisions(h).some(row => row.reason === "no-legal-span"));
+  await other.tryMidTurnCut({ agent, signal: controller.signal, step: 9, turn: 2 }, revision);
+  assert.equal(other.stateFor(agent).midTurnBudget, undefined, "duplicate must not consume cooldown");
+  await other.runDriverMaintenance(agent, controller.signal, 2, revision - 1);
+  assert.equal(decisions(h).filter(row => row.phase === "engine").length, 1);
+});
+
+for (const failure of ["summary", "storage", "abort"]) {
+  test("another engine can retry the same mid-turn step after " + failure, async t => {
+    const { h, f, agent, engine, controller, run } = setup(t);
+    const other = h.engine({}, "cloud").engine;
+    engine.standDown = other.standDown = () => false;
+    const revision = f.session.seq;
+    const attempt = t.mock.method(engine, failure === "storage" ? "commitSelectedSpan" : "summarize", async () => {
+      if (failure === "abort") controller.abort();
+      if (failure === "storage") throw Object.assign(new Error("raw backup unreadable before cut"), { retryable: true });
+      throw new Error("fixture refusal");
+    });
+    await run();
+    await Promise.allSettled([...engine.pendingCuts]);
+    assert.equal(attempt.mock.callCount(), 1);
+    assert.equal(f.session.seq, revision);
+    assert.equal(f.summaries().length, 0);
+    await other.tryMidTurnCut({ agent, signal: new AbortController().signal, step: 9, turn: 2 }, revision);
+    assert.equal(f.summaries().length, 1, h.warnings.join("\n"));
   });
 }
 

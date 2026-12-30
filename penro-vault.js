@@ -13,7 +13,11 @@ import {
   shadowFileIdentity,
   withShadowRoot,
   ensureShadowDir,
+  shadowBatchWriteCount,
+  writeShadowFile,
+  shadowFileStamp,
 } from "./shadow.js";
+import { replacementKind } from "./penro-history.js";
 import { readRawToolResult } from "./raw.js";
 import { archiveTarget, validArchiveId, validId } from "./penro-ids.js";
 
@@ -45,10 +49,36 @@ function location(session, target) {
   };
 }
 
+function summaryBlocksText(blocks) {
+  if (!Array.isArray(blocks)) return "";
+  return blocks
+    .map((block) => (typeof block === "string" ? block : typeof block?.text === "string" ? block.text : ""))
+    .join("\n");
+}
+
+// A generated footer follows the model output, which can quote older markers.
+// Legacy summaries may have a single bare pointer without a footer.
+function officialIndexTarget(data) {
+  if (Object.hasOwn(data, "officialBackup")) {
+    const target = data.officialBackup;
+    return typeof target === "string" && /^official:\d+-[a-f0-9]{8}$/.test(target) ? target : undefined;
+  }
+  const blocks = data.summary;
+  let footer, bare, ambiguous = false;
+  const pattern = /\[shadow:(official:\d+-[a-f0-9]{8})\](\r?\n\[Live Compact official backup:)?/g;
+  for (const [, id, attached] of summaryBlocksText(blocks).matchAll(pattern)) {
+    if (attached) footer = id;
+    if (bare && bare !== id) ambiguous = true;
+    bare = id;
+  }
+  return footer ?? (ambiguous ? undefined : bare);
+}
+
 // Build the first level from the current surface. Never discover archive IDs
 // by scanning Shadow or by following strings in user/tool content.
 function visibleIndex(session) {
   const rows = [];
+  const seenOfficial = new Set();
   for (const seq of session.surface.nodes) {
     const event = session.eventAt(seq);
     if (event?.type !== "user/message") continue;
@@ -59,22 +89,31 @@ function visibleIndex(session) {
     else if (source?.kind === "spine-checkpoint" && validId(source.compactionId) &&
         /^cut-[0-9]+-[a-f0-9]{8}[.]txt$/.test(source.backupName))
       target = "cut:" + source.compactionId;
-    else continue;
+    else {
+      const ref = seq > 0 && source?.kind === "compact-checkpoint" ? session.eventAt(seq - 1) : undefined;
+      if (event.seq !== seq || ref?.seq !== seq - 1 || replacementKind(event, ref) !== "native") continue;
+      const backup = officialIndexTarget(ref.data);
+      if (backup && !seenOfficial.has(backup)) {
+        seenOfficial.add(backup);
+        rows.push(`x${String(seq).padStart(6, "0")} Official compaction backup → ${backup}`);
+      }
+      continue;
+    }
     const title = (content?.[1]?.text ?? "").slice(0, 96).replace(/[<>→]/g, " ").replace(/\s+/g, " ").trim();
     rows.push(`x${String(seq).padStart(6, "0")} ${title.toWellFormed()} → ${target}`);
   }
   return rows.join("\n") || "No visible Live Compact checkpoints.";
 }
 
-function readPrivate(root, dir, path) {
+function readPrivate(root, dir, path, cap = Infinity, access) {
   for (const folder of [root, dir]) {
     if (!fs.lstatSync(folder).isDirectory()) denied();
-    tightenShadow(folder, "dir");
+    tightenShadow(folder, "dir", access);
   }
   const parent = directoryIdentity(dir);
   const entry = fs.lstatSync(path);
-  if (!entry.isFile() || entry.nlink !== 1 || entry.size > shadowMaxBytes()) denied();
-  tightenShadow(path, "file");
+  if (!entry.isFile() || entry.nlink !== 1 || entry.size > Math.min(cap, shadowMaxBytes())) denied();
+  tightenShadow(path, "file", access);
   const fd = fs.openSync(
     path,
     fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0),
@@ -97,11 +136,24 @@ export function archive(engine, agent, target, text, extra = {}) {
 }
 
 export function archiveBatch(engine, agent, items, verify) {
+  return commitArchiveBatch(agent.session, items, () => engine.shadowProtection(engine.stateFor(agent), agent.session), verify);
+}
+
+// A repeated tool ID cannot replace the archive referenced by its first result.
+export function archiveIngress(session, { target, body, extra }, getProtection) {
+  try {
+    return commitArchiveBatch(session, [{ target, text: body, extra }], getProtection)[0];
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+}
+
+function commitArchiveBatch(session, items, getProtection, verify) {
   const cap = shadowMaxBytes();
   const writes = new Map();
   let remaining = 0;
   const destinations = items.map(({ target, text, extra }) => {
-    const { root, dir, sid, file, meta } = location(agent.session, target);
+    const { root, dir, sid, file, meta } = location(session, target);
     if (typeof text !== "string" || !text.isWellFormed() || writes.has(file) || writes.has(meta)) denied();
     const bytes = Buffer.byteLength(text);
     const record = JSON.stringify({ ...extra, sid, target, sha256: digest(text), bytes });
@@ -114,7 +166,7 @@ export function archiveBatch(engine, agent, items, verify) {
   });
   if (!destinations.length) return [];
   const { root, dir, sid } = destinations[0];
-  const protection = engine.shadowProtection(engine.stateFor(agent), agent.session);
+  const protection = getProtection();
   ensureShadowDir(root);
   ensureShadowDir(dir);
   return withShadowRoot(root, () => {
@@ -124,18 +176,31 @@ export function archiveBatch(engine, agent, items, verify) {
         throw Object.assign(Error("Unknown or unavailable session archive"), { code: "EEXIST" });
     }
     const created = [];
+    // The first admission includes all remaining bytes. Only a normal
+    // rotation lock excludes other writers until this synchronous batch
+    // ends. Recovered and linkless guards still need per-file admission.
+    const start = directoryIdentity(dir) ? shadowBatchWriteCount() : null;
     try {
       for (const [file, { body, bytes }] of writes) {
         remaining -= bytes;
-        const result = saveShadowTransaction({
+        const options = {
           ...protection, shadow: root, sessionKey: sid, file, body, reserveBytes: remaining, required: true, cap,
-        });
-        if (!result.ok) denied();
-        const identity = shadowFileIdentity(file);
-        if (!identity) denied();
-        created.push({ file, identity });
+        };
+        if (start !== null && created.length && shadowBatchWriteCount() === start + created.length) {
+          // Keep exclusive publication, ACLs, the root/parent identity
+          // checks and dedicated-root byte accounting on every write.
+          writeShadowFile(file, body, options.access, { root, exclusive: true, canRollbackPostPublish: () => true });
+        } else if (!saveShadowTransaction(options).ok) denied();
+        const stamp = shadowFileStamp(file);
+        if (!stamp) denied();
+        created.push({ file, ...stamp });
+        if (stamp.size !== bytes) denied();
       }
       verify?.();
+      for (const { file, identity, size, mtimeNs } of created) {
+        const current = shadowFileStamp(file);
+        if (current?.identity !== identity || current.size !== size || current.mtimeNs !== mtimeNs) denied();
+      }
       return destinations.map(({ file, meta }) => ({ file, meta }));
     } catch (error) {
       for (const { file, identity } of created.reverse()) {
@@ -152,9 +217,13 @@ export function archiveBatch(engine, agent, items, verify) {
 // or any part of its log after the fork. This marker is not a tool argument.
 const inheritedEvent = Symbol("inherited event");
 
-export function loadArchive(session, target) {
+export function loadArchive(session, target, cap) {
+  return loadArchivePair(session, target, cap);
+}
+
+function loadArchivePair(session, target, cap, access) {
   const { root, dir, sid, file, meta } = location(session, target);
-  const record = JSON.parse(readPrivate(root, dir, meta));
+  const record = JSON.parse(readPrivate(root, dir, meta, cap, access));
   if (record.sid !== sid || record.target !== target) denied();
   const event = session[inheritedEvent];
   if (event && target.startsWith("ingress:")) {
@@ -164,13 +233,45 @@ export function loadArchive(session, target) {
     if (!Number.isSafeInteger(record.resultFrom) || record.resultFrom < 0 || record.resultFrom > event.seq ||
         record.previewSha256 !== digest(preview)) denied();
   }
-  const text = readPrivate(root, dir, file);
+  const text = readPrivate(root, dir, file, cap, access);
   if (record.bytes !== Buffer.byteLength(text) || record.sha256 !== digest(text)) denied();
   return { record, text };
 }
 
+// Pass only the binding to the worker, never a Session or a candidate body.
+// A later result quoting an earlier preview cannot reuse its proof.
+export function ingressProof(session, event) {
+  const message = event.data.message;
+  const id = message.toolCallId;
+  let from = Math.max(0, event.seq - 64);
+  for (let i = event.seq - 1; i >= from; i--) {
+    const previous = session.eventAt(i);
+    if (previous?.seq !== i) denied();
+    if (previous.type === "tool/result" && previous.data.message.toolCallId === id) {
+      from = i + 1;
+      break;
+    }
+  }
+  const preview = message.content.filter(b => b.type === "text").map(b => b.text).join("\n");
+  return { target: "ingress:" + id, seq: event.seq, from, previewSha256: digest(preview) };
+}
+
+// Both worker lookups have a 1.5 s deadline. A cold read verifies two
+// directories and two files per pair (up to four pairs for evidence).
+// Prefer the native DACL verifier here without changing ordinary reads.
+export function loadWorkerIngress(sid, target, cap) {
+  return loadArchivePair({ id: sid }, target, cap, { preferIcacls: true });
+}
+
+export function loadBoundIngress(sid, proof, budget) {
+  const { text, record } = loadWorkerIngress(sid, proof.target, budget);
+  if (!Number.isSafeInteger(record.resultFrom) || record.resultFrom < proof.from ||
+      record.resultFrom > proof.seq || record.previewSha256 !== proof.previewSha256) denied();
+  return { text, bytes: record.bytes };
+}
+
 function lookup(session, target, resultSeq) {
-  const match = /^(?:(ingress|cut|fold):)?([^:]+)(:catalog)?$/.exec(target);
+  const match = /^(?:(ingress|cut|fold|official):)?([^:]+)(:catalog)?$/.exec(target);
   if (!match || !validId(session.id)) denied();
   const [, kind, id, catalog] = match;
   if (!validArchiveId(kind ?? "ingress", id)) denied();
@@ -183,6 +284,19 @@ function lookup(session, target, resultSeq) {
   const root = shadowDirectory(),
     dir = sessionDir(root, session.id);
   const events = session.snapshotEvents();
+  if (kind === "official") {
+    if (!/^\d+-[a-f0-9]{8}$/.test(id)) denied();
+    const marker = `[shadow:official:${id}]`;
+    const authorized = events.some(
+      (e) => e.type === "compaction/summary" && e.data && (Object.hasOwn(e.data, "officialBackup")
+        ? e.data.officialBackup === target : summaryBlocksText(e.data.summary).includes(marker)),
+    );
+    if (!authorized) denied();
+    const body = readPrivate(root, dir, join(dir, `official-${id}.txt`));
+    const header = "# spine-session " + session.id + "\n";
+    if (!body.startsWith(header)) denied();
+    return { text: body.slice(header.length), source: target };
+  }
   if (kind === "cut") {
     const source = events.find(
       (e) =>
@@ -233,10 +347,25 @@ function lookup(session, target, resultSeq) {
     toolCallId: id,
     expectedDirIdentity,
     includeText: true,
+    eventText: original,
   });
   if (!raw.ok || raw.text !== original) denied();
   if (session[inheritedEvent] && original.includes(`[shadow:${ingress}]\n[Live Compact ingress preview:`)) denied();
   return { text: raw.text, source: "raw:" + event.seq };
+}
+
+// query is a line filter. Do not seek the normal page to the match: existing
+// readers concatenate lines using nextOffset/nextColumn. Add a separate,
+// bounded source slice on the first page of a clipped matching line.
+function matchWindow(line, number, query) {
+  const matchColumn = line.indexOf(query);
+  let column = Math.max(0, matchColumn - 128);
+  let end = Math.min(line.length, matchColumn + query.length + 192);
+  // All archive columns are zero-based UTF-16 offsets.
+  if (column && /[\uDC00-\uDFFF]/.test(line[column])) column--;
+  if (end < line.length && /[\uD800-\uDBFF]/.test(line[end - 1])) end++;
+  return { line: number, column, matchColumn, text: line.slice(column, end),
+    more: line.indexOf(query, matchColumn + 1) >= 0 };
 }
 
 export function readArchive(session, args, estimate, origin, onContent) {
@@ -269,6 +398,7 @@ export function readArchive(session, args, estimate, origin, onContent) {
       break;
     }
     const start = i === offset - 1 ? column : 0;
+    if (start && /[\uDC00-\uDFFF]/.test(lines[i][start]) && /[\uD800-\uDBFF]/.test(lines[i][start - 1])) denied();
     const row = { line: i + 1, text: lines[i].slice(start, start + 16000) };
     result.lines.push(row);
     if (start + row.text.length < lines[i].length || !fits()) {
@@ -277,10 +407,25 @@ export function readArchive(session, args, estimate, origin, onContent) {
         result.lines.pop();
         break;
       }
-      while (!fits() && row.text.length) row.text = row.text.slice(0, Math.floor(row.text.length / 2));
-      if (!row.text.isWellFormed()) row.text = row.text.slice(0, -1);
+      const trimPage = () => {
+        while (row.text) {
+          if (!row.text.isWellFormed()) row.text = row.text.slice(0, -1);
+          result.nextColumn = start + row.text.length;
+          if (fits()) break;
+          row.text = row.text.slice(0, Math.floor(row.text.length / 2));
+        }
+      };
+      trimPage();
       if (!row.text) denied();
-      result.nextColumn = start + row.text.length;
+      if (query && !start && !row.text.includes(query)) {
+        // The hint may spend only the budget left by the sequential page.
+        const hit = result.hit = matchWindow(lines[i], row.line, query);
+        if (!fits()) {
+          hit.column = hit.matchColumn;
+          hit.text = query;
+          if (!fits() || !query.isWellFormed()) delete result.hit;
+        }
+      }
       break;
     }
   }

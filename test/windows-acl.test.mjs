@@ -8,12 +8,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import Spine from "../index.js";
-import { contentHash, rawName, readRawToolResult } from "../raw.js";
+import { captureOwnedToolResult, contentHash, rawName, readRawToolResult } from "../raw.js";
 import {
-  ensureShadowDir, resetShadowAccessState, sessionDir, shadowAccessFused, shadowAccessPlan,
-  tightenShadow, win32Tool, writeShadowFile,
+  directoryIdentity, ensureShadowDir, isWindowsAmsiCrash, resetShadowAccessState, sessionDir, shadowAccessFused, shadowAccessPlan,
+  tightenShadow, verifyWindowsSddlDacl, win32Tool, writeShadowFile,
 } from "../shadow.js";
 import { windowsAclCall } from "./helpers/windows-acl.mjs";
+import { withRecoveryClock } from "./helpers/recovery-clock.mjs";
 
 const SID = "S-1-5-21-100-200-300-1001";
 const ENV = { SystemRoot: "D:\\WinX", Path: "untrusted-path" };
@@ -157,7 +158,7 @@ test("large recovered surfaces refuse prune before per-file ACL work", (t) => {
   assert.equal(f.actions.length, 0, "large recovery must fail closed without per-file ACL work");
 });
 
-test("recovery entry secures the existing session directory once, not each raw file", (t) => {
+test("recovery entry secures the existing session directory once, not each raw file", async (t) => {
   const f = fixture(t);
   const previous = process.env.SPINE_SHADOW_DIR;
   process.env.SPINE_SHADOW_DIR = f.dir;
@@ -176,8 +177,12 @@ test("recovery entry secures the existing session directory once, not each raw f
   const engine = Object.create(Spine.prototype);
   engine.rawSeen = new Map();
   engine.surfaceToolIds = () => [toolCallId];
-  engine.recoverVisibleRaw(session, f.access);
-  assert.equal(engine.rawSeen.get(`${session.id}\0${toolCallId}`).ok, true);
+  // Concurrent suites create siblings in the shared temp directory. Keep
+  // the session and shadow root checks real, isolating only ancestor clocks.
+  await withRecoveryClock(t, dir, toolCallId, 0, () => engine.recoverVisibleRaw(session, f.access));
+  const recovered = engine.rawSeen.get(`${session.id}\0${toolCallId}`);
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.sha256, contentHash(text));
   assert.deepEqual(f.actions.map(({ kind }) => kind), ["dir"], "recovery should recheck only the session directory ACL");
 });
 
@@ -337,3 +342,286 @@ test("failure before secret bytes removes the created empty file", (t) => {
   assert.equal(written, false);
   assert.equal(existsSync(file), false);
 });
+
+test("#188 Huorong AMSI AccessViolation on PowerShell switches to AMSI-free icacls with SDDL verification without fusing", (t) => {
+  const f = fixture(t);
+  const icaclsExe = win32Tool("icacls.exe", ENV);
+  const psExe = win32Tool("WindowsPowerShell\\v1.0\\powershell.exe", ENV);
+  let psCalls = 0;
+  let icaclsGrantCalls = 0;
+  let icaclsSaveCalls = 0;
+  f.access.execFile = (file, args) => {
+    if (file === win32Tool("whoami.exe", ENV)) return `"DOMAIN\\user","${SID}"\r\n`;
+    if (file === psExe) {
+      psCalls += 1;
+      const err = new Error("Command failed: powershell.exe");
+      err.stderr = "System.AccessViolationException: at System.Management.Automation.AmsiUtils.AmsiNativeMethods.AmsiScanBuffer";
+      err.status = 1;
+      throw err;
+    }
+    if (file === icaclsExe) {
+      if (args.includes("/save")) {
+        icaclsSaveCalls += 1;
+        const outFile = args[args.indexOf("/save") + 1];
+        const sddl = `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})`;
+        writeFileSync(outFile, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`dir\r\n${sddl}\r\n`, "utf16le")]));
+        return "";
+      }
+      if (args.includes("/grant:r")) {
+        icaclsGrantCalls += 1;
+        assert.ok(args.includes("/inheritance:r"));
+        assert.ok(args.includes(`*${SID}:(OI)(CI)F`));
+        return "";
+      }
+    }
+    throw new Error(`unexpected call: ${file}`);
+  };
+
+  for (let i = 0; i < 4; i += 1) {
+    const sub = join(f.base, `sub-${i}`);
+    mkdirSync(sub);
+    ensureShadowDir(sub, f.access);
+  }
+  assert.equal(shadowAccessFused(), false);
+  assert.equal(psCalls, 1, "subsequent directories should stay on native icacls after AMSI crash");
+  assert.equal(icaclsGrantCalls, 4);
+  assert.equal(icaclsSaveCalls, 4);
+  assert.equal(isWindowsAmsiCrash({ status: -1073741819 }), true);
+  assert.equal(isWindowsAmsiCrash({ status: 3221225477 }), true);
+  assert.equal(isWindowsAmsiCrash(new Error("readback failed")), false);
+});
+
+for (const match of ["present", "absent", "ambiguous", "empty control"]) {
+  test(`#201 icacls: LA needs the exact current SID on the target (${match})`, t => {
+    const env = { ...ENV, SPINE_WINDOWS_ACL_ENGINE: "icacls" };
+    const f = fixture(t, env);
+    const sid = "S-1-5-21-100-200-300-500";
+    const sddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)";
+    assert.equal(verifyWindowsSddlDacl(sddl, sid, "dir").ok, false, "a RID alone cannot identify a local trustee");
+    f.access.execFile = (file, args) => {
+      if (file === win32Tool("whoami.exe", env)) return `"HOST\\admin","${sid}"\r\n`;
+      assert.equal(file, win32Tool("icacls.exe", env));
+      if (args.includes("/save")) writeFileSync(args[2], sddl);
+      if (args.includes("/findsid")) {
+        assert.equal(args[0], f.dir);
+        if (match === "ambiguous") return "same response";
+        if (match === "empty control" && args[2] === "*S-1-1-0") return "";
+        if (args[2] === "*" + sid) return match === "absent" ? "absent" : "found";
+        return args[2] === "*S-1-5-18" ? "found" : "absent";
+      }
+      return "";
+    };
+    if (match === "present") ensureShadowDir(f.dir, f.access);
+    else assert.throws(() => ensureShadowDir(f.dir, f.access), { code: "ESHADOWACCESS" });
+    assert.equal(shadowAccessFused(), match !== "present");
+  });
+}
+
+test("timed reads fall back only before modifying a Windows ACL", (t) => {
+  const f = fixture(t);
+  const native = win32Tool("icacls.exe", ENV);
+  const calls = [];
+  let probe;
+  const access = {
+    ...f.access, preferIcacls: true,
+    execFile(file, args, opts) {
+      if (file !== native) return f.access.execFile(file, args, opts);
+      if (args.includes("/grant:r")) { calls.push("grant"); return; }
+      assert.ok(args.includes("/save"));
+      calls.push("save");
+      if (!probe || calls.includes("grant")) throw new Error("cannot save DACL");
+      writeFileSync(args.at(-1), probe);
+    },
+  };
+  ensureShadowDir(f.dir, access);
+  assert.deepEqual(calls, ["save"], "unavailable scratch file");
+  probe = `D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;${SID})(A;OICI;FA;;;WD)`;
+  ensureShadowDir(join(f.base, "legacy"), access);
+  probe = `D:AI(A;OICIID;FA;;;BA)(A;OICI;FA;;;SY)(A;OICIID;FA;;;${SID})`;
+  ensureShadowDir(join(f.base, "mixed"), access);
+  ensureShadowDir(join(f.base, "regular"), { ...f.access, execFile: access.execFile });
+  ensureShadowDir(join(f.base, "configured"), {
+    ...access, env: { ...ENV, Spine_Windows_Acl_Engine: "powershell" },
+  });
+  assert.deepEqual(calls, ["save", "save", "save"]);
+  assert.equal(f.actions.length, 5, "PowerShell verifies each directory");
+  probe = `D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;${SID})`;
+  ensureShadowDir(join(f.base, "protected"), access);
+  assert.deepEqual(calls.slice(3), ["save"]);
+  assert.equal(f.actions.length, 5, "no writes for a protected directory");
+  probe = `D:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;FA;;;${SID})`;
+  const old = join(f.dir, "old.raw");
+  writeFileSync(old, "old");
+  assert.throws(() => tightenShadow(old, "file", access), { code: "ESHADOWACCESS" });
+  assert.deepEqual(calls.slice(4), ["save", "grant", "save"]);
+  assert.equal(f.actions.length, 5, "no fallback after a grant");
+  assert.ok(shadowAccessFused());
+});
+
+test("#188 SPINE_WINDOWS_ACL_ENGINE=icacls skips PowerShell, strips legacy ACE via /restore, and fails closed on bad SDDL", (t) => {
+  const env = { ...ENV, SPINE_WINDOWS_ACL_ENGINE: "icacls" };
+  const f = fixture(t, env);
+  const icaclsExe = win32Tool("icacls.exe", env);
+  const psExe = win32Tool("WindowsPowerShell\\v1.0\\powershell.exe", env);
+  let restored = false;
+  f.access.execFile = (file, args) => {
+    assert.notEqual(file, psExe, "PowerShell must not be spawned when SPINE_WINDOWS_ACL_ENGINE=icacls");
+    if (file === win32Tool("whoami.exe", env)) return `"DOMAIN\\user","${SID}"\r\n`;
+    if (file === icaclsExe) {
+      if (args.includes("/restore")) {
+        restored = true;
+        return "";
+      }
+      if (args.includes("/save")) {
+        const outFile = args[args.indexOf("/save") + 1];
+        const sddl = restored
+          ? `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})`
+          : `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})(A;OICI;FA;;;WD)`;
+        writeFileSync(outFile, `${sddl}\r\n`);
+        return "";
+      }
+      if (args.includes("/grant:r")) return "";
+    }
+    throw new Error(`unexpected call: ${file}`);
+  };
+  ensureShadowDir(f.dir, f.access);
+  assert.equal(restored, true);
+  assert.equal(shadowAccessFused(), false);
+
+  // Strict SDDL verifier rejects unprotected, inherited, deny, or extra-trustee DACLs.
+  assert.equal(verifyWindowsSddlDacl(`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})`, SID, "dir").ok, true);
+  assert.equal(verifyWindowsSddlDacl(`D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;${SID})`, SID, "file").ok, true);
+  assert.equal(verifyWindowsSddlDacl(`D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})`, SID, "dir").ok, false);
+  assert.equal(verifyWindowsSddlDacl(`D:P(A;OICIID;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})`, SID, "dir").ok, false);
+  assert.equal(verifyWindowsSddlDacl(`D:P(D;OICI;FA;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})`, SID, "dir").ok, false);
+
+  // If even after /restore the readback SDDL is unsafe, fail closed and fuse.
+  const badDir = join(f.base, "bad");
+  mkdirSync(badDir);
+  f.access.execFile = (file, args) => {
+    if (file === icaclsExe && args.includes("/save")) {
+      const outFile = args[args.indexOf("/save") + 1];
+      writeFileSync(outFile, `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})(A;OICI;FA;;;WD)\r\n`);
+      return "";
+    }
+    return "";
+  };
+  assert.throws(() => ensureShadowDir(badDir, f.access), (err) => err.code === "ESHADOWACCESS");
+  assert.equal(shadowAccessFused(), true);
+});
+
+for (const race of [false, true]) test(`#80 Windows raw publication loses EEXIST before metadata, concurrent arrival=${race}`, t => {
+  const { dir: root, access } = fixture(t);
+  const dir = join(root, "session"), toolCallId = "contended", text = "first writer";
+  const file = join(dir, rawName(toolCallId)), meta = file + ".meta.json";
+  const publish = () => writeFileSync(meta, JSON.stringify({
+    toolCallId, bytes: Buffer.byteLength(text), sha256: contentHash(text),
+  }), { flag: "wx", mode: 0o600 });
+  const capture = () => captureOwnedToolResult({ root, dir, access, toolCallId, text });
+  const link = fs.linkSync, stat = fs.lstatSync;
+  let contended = false, landed = false;
+  const onLink = t.mock.method(fs, "linkSync", (src, dst) => {
+    if (dst === file && !contended) {
+      writeFileSync(file, text, { flag: "wx", mode: 0o600 });
+      contended = true;
+    }
+    return link(src, dst);
+  });
+  const onStat = t.mock.method(fs, "lstatSync", (path, ...args) => {
+    try { return stat(path, ...args); }
+    catch (error) {
+      if (race && contended && path === meta && error.code === "ENOENT" && !landed) {
+        publish();
+        landed = true;
+      }
+      throw error;
+    }
+  });
+  syncBuiltinESMExports();
+  let result;
+  try { result = capture(); }
+  finally { onLink.mock.restore(); onStat.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(contended, true);
+  assert.equal(landed, race);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "missing-meta");
+  assert.equal(result.retryable, true);
+  assert.equal(readFileSync(file, "utf8"), text);
+  assert.equal(shadowAccessFused(), false);
+  if (!race) publish();
+  assert.equal(capture().ok, true);
+});
+
+for (const vanish of [2, 3]) test("#204 missing raw before Windows ACL lookup " + vanish + " leaves access enabled", t => {
+  const { dir, actions, access } = fixture(t);
+  ensureShadowDir(dir, access);
+  const file = join(dir, rawName("recalled"));
+  writeFileSync(file, "raw");
+  const stat = fs.lstatSync;
+  let probes = 0;
+  const mock = t.mock.method(fs, "lstatSync", (target, ...args) => {
+    if (target === file && ++probes === vanish) unlinkSync(file);
+    return stat(target, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = readRawToolResult({ dir, toolCallId: "recalled", access });
+    assert.equal(result.reason, "missing-file");
+    assert.ok(probes > vanish);
+    assert.equal(shadowAccessFused(), false);
+    assert.equal(actions.length, 1);
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
+for (const bound of [false, true]) for (const vanish of [1, 2, 3]) {
+  test(`#204 #206 missing metadata before Windows ACL lookup ${vanish}, bound=${bound}`, t => {
+    const { dir, actions, access } = fixture(t);
+    ensureShadowDir(dir, access);
+    const file = join(dir, rawName("recalled")), meta = file + ".meta.json";
+    writeFileSync(file, "raw");
+    writeFileSync(meta, "{}");
+    const expectedDirIdentity = bound ? directoryIdentity(dir) : undefined;
+    const stat = fs.lstatSync;
+    let probes = 0;
+    const mock = t.mock.method(fs, "lstatSync", (target, ...args) => {
+      if (target === meta && ++probes === vanish) unlinkSync(meta);
+      return stat(target, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = readRawToolResult({ dir, toolCallId: "recalled", access, expectedDirIdentity });
+      assert.equal(result.reason, "missing-file");
+      assert.equal(result.retryable, true);
+      assert.ok(probes > vanish);
+      assert.equal(shadowAccessFused(), false);
+      assert.deepEqual(actions.map(action => action.path), [dir, file]);
+    } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  });
+}
+
+for (const [probe, bound] of [[2, false], [1, false], [1, true]]) for (const fault of ["EACCES", "parent swap"]) {
+  test(`#204 #206 Windows metadata ACL fails closed on ${fault} at probe ${probe}, bound=${bound}`, t => {
+    const { dir, access } = fixture(t);
+    ensureShadowDir(dir, access);
+    const file = join(dir, rawName("recalled")), meta = file + ".meta.json";
+    writeFileSync(file, "raw");
+    writeFileSync(meta, "{}");
+    const expectedDirIdentity = bound ? directoryIdentity(dir) : undefined;
+    const stat = fs.lstatSync;
+    let probes = 0;
+    const mock = t.mock.method(fs, "lstatSync", (target, ...args) => {
+      if (target === meta && (++probes === probe || (probe === 1 && fault === "EACCES"))) {
+        if (fault === "EACCES") throw Object.assign(Error("denied"), { code: "EACCES" });
+        renameSync(dir, dir + "-old");
+        mkdirSync(dir);
+      }
+      return stat(target, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => readRawToolResult({ dir, toolCallId: "recalled", access, expectedDirIdentity }), { code: "ESHADOWACCESS" });
+      assert.ok(probes >= probe);
+      assert.equal(shadowAccessFused(), true);
+    } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  });
+}

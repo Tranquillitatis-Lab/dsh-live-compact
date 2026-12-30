@@ -11,6 +11,7 @@ import { captureOwnedToolResult, contentHash, pointerFor, PRUNE_MARKER, rawName,
 import { acquireExclusiveClaimChain, appendDecision, bumpSessionRawPinEpoch, canAdoptPreMetaRaw, claimSharedSessionOwner, clearSessionCutPending, dirSupportsHardlinks, inspectLinklessMarkers, isLiveInProcessPendingBackup, listShadowEntries, lookupStrandedWxi, readSessionRawPinSeq, recordSessionRawPin, recoverTimedOutShadowWorker, registerActiveShadowWorkerOwner, registerLivePendingBackup, releaseExclusiveClaim, resetShadowAccessState, rotateShadow, saveShadowTransaction, shadowAccessFused, shadowFileBody, shadowFileIdentity, shadowRawPinBusBuffer, unregisterActiveShadowWorkerOwner, unregisterLivePendingBackup, win32Tool, withShadowRoot, writeShadowFile } from "../shadow.js";
 import { fixture, runtime } from "./helpers/runtime.mjs";
 import { windowsAclCall } from "./helpers/windows-acl.mjs";
+import { ancestorClock, withRecoveryClock } from "./helpers/recovery-clock.mjs";
 
 const provider = "commandcode";
 const model = "native-test-model";
@@ -62,15 +63,24 @@ function turnEnd(f, turn) {
   f.add("turn/end", { turn, reason: { kind: "completed" } }, 0, {});
 }
 
+function addProtectedTurn(f, turn) {
+  f.add("turn/start", { turn }, 0, {});
+  f.user("Keep the preceding task intact.");
+  turnEnd(f, turn);
+}
+
 function addRecentTurn(f, extraTokens = 0) {
   turnEnd(f, 1);
-  f.add("turn/start", { turn: 2 }, 0, {});
+  // Recovery and rotation fixtures need a completed phase older than both
+  // protected turns, even after a first cut brings us below pressure.
+  addProtectedTurn(f, 2);
+  f.add("turn/start", { turn: 3 }, 0, {});
   const recent = [f.user("Keep this current task intact.")];
   if (extraTokens) recent.push(...f.round("current-work", {
-    tokens: extraTokens, turn: 2, text: "INFO current diagnostic entry.\n".repeat(90),
+    tokens: extraTokens, turn: 3, text: "INFO current diagnostic entry.\n".repeat(90),
   }));
-  for (let index = 0; index < 3; index++) recent.push(...f.round(`recent-${index}`, { turn: 2 }));
-  turnEnd(f, 2);
+  for (let index = 0; index < 3; index++) recent.push(...f.round(`recent-${index}`, { turn: 3 }));
+  turnEnd(f, 3);
   return recent;
 }
 
@@ -91,7 +101,7 @@ for (const { name, allowCut, closedTurn, longTokens, baseURL, missingBackup, old
       longLast: !olderTail,
       long: { name: "shell", text: oldText, tokens: longTokens },
     }));
-    route(f, baseURL ? { baseURL } : {});
+    route(f, { contextWindow: 400000, ...(baseURL && { baseURL }) });
     if (closedTurn) turnEnd(f, 1);
     const turn = closedTurn ? 2 : 1;
     if (closedTurn) f.add("turn/start", { turn }, 0, {});
@@ -104,7 +114,7 @@ for (const { name, allowCut, closedTurn, longTokens, baseURL, missingBackup, old
     t.after(() => {
       if (savedEngine !== undefined) process.env.SPINE_ENGINE = savedEngine;
     });
-    const { engine } = h.engine();
+    const { engine } = h.engine({ penroUsableWindow: 285000 });
     engine.engineFor = SpineCompactionEngine.prototype.engineFor;
     engine.listedProviders = () => [{ id: provider, apiKeyEnv: "UNUSED_ISSUE80_KEY", visibleModels: [model] }];
     engine.providerLayers = () => [];
@@ -489,6 +499,7 @@ test("a canceled second historical cut preserves the first checkpoint recovery f
   const h = runtime(t);
   const f = h.use(fixture({ totalTokens: 18000, long: { name: "shell", tokens: 129721 } }));
   const second = f.round("second-large", { tokens: 129721, text: "INFO Second large diagnostic.\n".repeat(500) });
+  route(f, { contextWindow: 400000 });
   addRecentTurn(f);
   const { engine } = h.engine({}, "local");
   const stop = new AbortController();
@@ -581,6 +592,7 @@ test("changing a configured endpoint escapes the old pressure delay", async (t) 
 test("ongoing historical drain continues below the urgent entry threshold", async (t) => {
   const h = runtime(t);
   const f = h.use(fixture({ totalTokens: 9000, long: { name: "shell", tokens: 129721 } }));
+  route(f, { contextWindow: 262144 });
   const second = f.round("second-large", { tokens: 35000 });
   const recent = addRecentTurn(f, 1100);
   const { engine } = h.engine({}, "local");
@@ -658,10 +670,11 @@ test("committing a historical cut preserves the earlier ordinary checkpoint back
     turn: 2, tokens: 129721, text: "INFO Historical diagnostic entry.\n".repeat(350),
   });
   turnEnd(f, 2);
-  f.add("turn/start", { turn: 3 }, 0, {});
+  addProtectedTurn(f, 3);
+  f.add("turn/start", { turn: 4 }, 0, {});
   f.user("Continue the current task.");
-  for (let n = 0; n < 3; n++) f.round(`active-${n}`, { turn: 3 });
-  turnEnd(f, 3);
+  for (let n = 0; n < 3; n++) f.round(`active-${n}`, { turn: 4 });
+  turnEnd(f, 4);
   h.capture(engine, f);
   forceCutRotation(t, h, engine);
 
@@ -1019,10 +1032,11 @@ for (const crashLeftover of [false, true]) {
     const retryText = "RETRY_CUT_ORIGINAL_PAYLOAD\n".repeat(280);
     const targetRound = f.round("retry-target", { turn: 2, tokens: 129721, text: retryText });
     turnEnd(f, 2);
-    f.add("turn/start", { turn: 3 }, 0, {});
+    addProtectedTurn(f, 3);
+    f.add("turn/start", { turn: 4 }, 0, {});
     f.user("Keep latest turn intact.");
-    for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 3 });
-    turnEnd(f, 3);
+    for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 4 });
+    turnEnd(f, 4);
 
     const { engine } = h.engine({ cooldownMs: 0 }, "local");
     h.capture(engine, f);
@@ -1165,10 +1179,11 @@ test("failed sessions.flush keeps .pending sidecar so reopening a durable legacy
     const retryText = "FLUSH_ORPHAN_PAYLOAD\n".repeat(280);
     const targetRound = f.round("flush-target", { turn: 2, tokens: 129721, text: retryText });
     turnEnd(f, 2);
-    f.add("turn/start", { turn: 3 }, 0, {});
+    addProtectedTurn(f, 3);
+    f.add("turn/start", { turn: 4 }, 0, {});
     f.user("Keep latest turn intact.");
-    for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 3 });
-    turnEnd(f, 3);
+    for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 4 });
+    turnEnd(f, 4);
     return { f, retryText, targetRound };
   };
   const sessionId = "legacy-flush-crash";
@@ -1371,10 +1386,11 @@ test("concurrent official summary decision rotation preserves an in-flight pendi
   f.user("Continue after legacy checkpoint.");
   const targetRound = f.round("concurrent-target", { turn: 2, tokens: 129721, text: "LIVE_PENDING_CUT_BODY\n".repeat(200) });
   turnEnd(f, 2);
-  f.add("turn/start", { turn: 3 }, 0, {});
+  addProtectedTurn(f, 3);
+  f.add("turn/start", { turn: 4 }, 0, {});
   f.user("Keep latest turn intact.");
-  for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 3 });
-  turnEnd(f, 3);
+  for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 4 });
+  turnEnd(f, 4);
 
   const { engine } = h.engine({ cooldownMs: 0 }, "local");
   h.capture(engine, f);
@@ -1658,10 +1674,11 @@ test("two engines sharing a session preserve Engine 1's live local cut during En
   f.user("Continue after legacy checkpoint.");
   const targetRound = f.round("two-engine-target", { turn: 2, tokens: 129721, text: "ENGINE1_LIVE_LOCAL_CUT\n".repeat(200) });
   turnEnd(f, 2);
-  f.add("turn/start", { turn: 3 }, 0, {});
+  addProtectedTurn(f, 3);
+  f.add("turn/start", { turn: 4 }, 0, {});
   f.user("Keep latest turn intact.");
-  for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 3 });
-  turnEnd(f, 3);
+  for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 4 });
+  turnEnd(f, 4);
 
   const { engine: engine1 } = h.engine({ cooldownMs: 0 }, "local");
   const { engine: engine2 } = h.engine({ cooldownMs: 0 }, "local");
@@ -3475,24 +3492,30 @@ test("Round 13 invariants: unreadable meta never unlinks or rebinds, ENOENT/2-li
     let contended = false;
     let landed = false;
     const origLink2 = fs.linkSync;
-    // On NTFS the pre-open lstat observes absence first.
-    const metaLookup = process.platform === "win32" ? "lstatSync" : "openSync";
-    const origOpen2 = fs[metaLookup];
+    const origOpen2 = fs.openSync;
+    const publishMeta = () => writeFileSync(meta2,
+      JSON.stringify({ toolCallId: id2, bytes: helper2.bytes, sha256: helper2.sha256 }), { flag: "wx", mode: 0o600 });
     const linkRace = t.mock.method(fs, "linkSync", (src, dst) => {
       if (!contended && String(dst).endsWith(rawName(id2))) {
+        writeFileSync(raw2, body2, { flag: "wx", mode: 0o600 });
+        // Both names must survive the publication and Windows ACL probes
+        // for this race to exercise the descriptor open itself.
+        publishMeta();
         contended = true;
-        writeFileSync(raw2, body2, { mode: 0o600 });
       }
       return origLink2(src, dst);
     });
-    const openRace = t.mock.method(fs, metaLookup, (p, ...args) => {
-      if (contended && !landed && String(p).endsWith(`${rawName(id2)}.meta.json`) &&
-          (process.platform !== "win32" || new Error().stack.includes("readExistingSafe"))) {
+    const openRace = t.mock.method(fs, "openSync", (p, ...args) => {
+      if (!contended || landed || !String(p).endsWith(`${rawName(id2)}.meta.json`))
+        return origOpen2(p, ...args);
+      unlinkSync(meta2);
+      try { return origOpen2(p, ...args); }
+      catch (error) {
+        assert.equal(error.code, "ENOENT");
         landed = true;
-        writeFileSync(meta2, JSON.stringify({ toolCallId: id2, bytes: helper2.bytes, sha256: helper2.sha256 }), { mode: 0o600 });
-        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        publishMeta();
+        throw error;
       }
-      return origOpen2.call(fs, p, ...args);
     });
     syncBuiltinESMExports();
     unlinkSync(lockFile);
@@ -3507,7 +3530,7 @@ test("Round 13 invariants: unreadable meta never unlinks or rebinds, ENOENT/2-li
     assert.equal(contended, true);
     assert.equal(landed, true);
     assert.equal(enoentFirst.ok, false);
-    assert.equal(enoentFirst.reason, "missing-meta", "readFileSync ENOENT must never be misclassified as bad-meta even if meta lands right after");
+    assert.equal(enoentFirst.reason, "missing-meta", "ENOENT must never be misclassified as bad-meta even if meta lands right after");
     assert.equal(enoentFirst.retryable, true);
     assert.equal(engine.captureOne(f.session, ev2).ok, true, "retry after ENOENT race must succeed");
   } finally {
@@ -3840,7 +3863,10 @@ test("Round 15 invariants: saturated cut/official callers fail closed, shared no
         eventAt(seq) {
           if (seq === 0) return { seq: 0, type: "system/message", data: { message: { role: "system", content: "sys" } } };
           if (seq === 1) return { seq: 1, type: "user/message", data: { message: { role: "user", content: "hi" } } };
-          return { seq: 2, type: "assistant/message", data: { message: { role: "assistant", content: [{ type: "text", text: "done" }] } } };
+          return { seq: 2, type: "assistant/message", data: { message: {
+            role: "assistant", source: { kind: "model", provider: "fixture", model: "fixture" },
+            content: [{ type: "text", text: "done" }],
+          } } };
         },
         snapshotEvents() { return [this.eventAt(0), this.eventAt(1), this.eventAt(2)]; },
       };
@@ -4651,14 +4677,10 @@ test("Round 18 invariants: linkless partial-write keeps peer-pinned prefix, Wind
   //    it must queue retry and schedule maintenance retry instead!
   const h5 = runtime(t);
   const f5 = h5.use(fixture({ totalTokens: 155000, long: { name: "shell", tokens: 80000 } }));
-  route(f5);
+  route(f5, { contextWindow: 400000 });
   // Add a second large historical round after the first, then a new turn with recent rounds.
   f5.round("second-old", { tokens: 50000, turn: 1, text: "SECOND_OLD_LOG\n".repeat(400) });
-  turnEnd(f5, 1);
-  f5.add("turn/start", { turn: 2 }, 0, {});
-  f5.user("Continue current work.");
-  for (let i = 0; i < 3; i += 1) f5.round(`recent-${i}`, { turn: 2 });
-  turnEnd(f5, 2);
+  addRecentTurn(f5);
   const { engine: eng5 } = h5.engine({}, "local");
   h5.capture(eng5, f5);
   let scheduledRetries5 = 0;
@@ -4709,13 +4731,24 @@ test("Round 18 invariants: linkless partial-write keeps peer-pinned prefix, Wind
     eng6.recoverVisibleRawBatch(f6.session, {}, 0, 10);
     assert.equal(eng6.rawSeen.get(mapKey6)?.reason, "duplicate-tool-call-id", "recoverVisibleRawBatch under B must never erase permanent duplicate-tool-call-id");
     process.env.SPINE_SHADOW_DIR = h6.root;
-    eng6.recoverVisibleRaw(f6.session);
-    assert.equal(eng6.rawSeen.get(mapKey6)?.ok, false, "returning to A must NOT resurrect a permanently refused duplicate-tool-call-id");
-    assert.equal(eng6.rawSeen.get(mapKey6)?.reason, "duplicate-tool-call-id");
+    const shortKey6 = eng6.rawKey(f6.session, "short-0");
+    await withRecoveryClock(t, join(h6.root, f6.session.id), "short-0", 2, opens => {
+      eng6.recoverVisibleRaw(f6.session);
+      assert.equal(eng6.rawSeen.get(mapKey6)?.ok, false, "returning to A must NOT resurrect a permanently refused duplicate-tool-call-id");
+      assert.equal(eng6.rawSeen.get(mapKey6)?.reason, "duplicate-tool-call-id");
+      if (process.platform !== "linux") {
+        assert.equal(opens.length, 2, "cold recovery must stop after two disrupted reads");
+        const interrupted = eng6.rawSeen.get(shortKey6);
+        assert.equal(interrupted?.ok, false);
+        assert.equal(interrupted.retryable, true);
+        eng6.recoverVisibleRaw(f6.session);
+        assert.equal(opens.length, 3, "the next independent recovery succeeds on its first read");
+        assert.equal(eng6.rawSeen.get(mapKey6)?.reason, "duplicate-tool-call-id");
+      } else assert.equal(opens.length, 1);
+      assert.equal(eng6.rawSeen.get(shortKey6)?.ok, true);
+    });
 
     // 6b: warm ok record for short-0 must be invalidated BEFORE failing ensureShadowDir on root B.
-    const shortKey6 = eng6.rawKey(f6.session, "short-0");
-    assert.equal(eng6.rawSeen.get(shortKey6)?.ok, true);
     process.env.SPINE_SHADOW_DIR = rootB6;
     const failingAccess = { runner() { throw new Error("ACL denied on B"); } };
     assert.throws(() => eng6.recoverVisibleRaw(f6.session, failingAccess));
@@ -4724,7 +4757,7 @@ test("Round 18 invariants: linkless partial-write keeps peer-pinned prefix, Wind
 
     // Restore short-0 under A, then test recoverVisibleRawBatch with failing ensureShadowDir on B.
     process.env.SPINE_SHADOW_DIR = h6.root;
-    eng6.recoverVisibleRaw(f6.session);
+    await withRecoveryClock(t, join(h6.root, f6.session.id), "short-0", 0, () => eng6.recoverVisibleRaw(f6.session));
     assert.equal(eng6.rawSeen.get(shortKey6)?.ok, true);
     process.env.SPINE_SHADOW_DIR = rootB6;
     const batchRes = eng6.recoverVisibleRawBatch(f6.session, failingAccess, 0, 10);
@@ -4965,13 +4998,9 @@ test("Round 19 invariants: linkless forbids prefix adoption & rolls back short w
   //    MUST STILL block committing a later checkpoint instead of falling through and stranding it behind the floor!
   const h5 = runtime(t);
   const f5 = h5.use(fixture({ totalTokens: 155000, long: { name: "shell", tokens: 80000 } }));
-  route(f5);
+  route(f5, { contextWindow: 400000 });
   f5.round("second-old", { tokens: 50000, turn: 1, text: "SECOND_OLD_EXHAUST\n".repeat(400) });
-  turnEnd(f5, 1);
-  f5.add("turn/start", { turn: 2 }, 0, {});
-  f5.user("Continue.");
-  for (let i = 0; i < 3; i += 1) f5.round(`recent-${i}`, { turn: 2 });
-  turnEnd(f5, 2);
+  addRecentTurn(f5);
   const { engine: eng5 } = h5.engine({}, "local");
   h5.capture(eng5, f5);
   const st5 = eng5.stateFor(f5.agent());
@@ -6408,6 +6437,30 @@ test("Round 24 invariants: owned guard refuses extending unmarked original (incl
   assert.equal(rawSeenWrites8, 1, "limit=1 first batch must write at most 1 refused entry instead of scanning all permanent refusals");
 });
 
+test("cold recovery freezes intermediate multi-hop parents and changes only the shared clock once", t => {
+  const { root } = runtime(t);
+  const middle = join(root, "middle"), shared = join(root, "shared");
+  const shadow = join(shared, "shadow"), session = join(shadow, "session");
+  mkdirSync(middle);
+  mkdirSync(session, { recursive: true });
+  const alias = join(root, "alias"), hop = join(middle, "hop");
+  fs.symlinkSync(shared, hop, "junction");
+  fs.symlinkSync(hop, alias, "junction");
+  let tick = 100n;
+  const clock = ancestorClock(join(alias, "shadow", "session"), () => Number(tick > 100n));
+  const read = fn => clock((path, options) => Object.assign(fn(path, options), { ctimeNs: tick }));
+  const stat = read(fs.statSync), lstat = read(fs.lstatSync);
+  const opts = { bigint: true };
+  assert.equal(lstat(middle, opts).ctimeNs, 100n);
+  assert.equal(stat(alias, opts).ctimeNs, 100n);
+  for (tick of [110n, 120n, 130n]) {
+    assert.equal(stat(middle, opts).ctimeNs, 100n);
+    assert.equal(lstat(shared, opts).ctimeNs, 101n);
+    assert.equal(stat(hop, opts).ctimeNs, 101n);
+    for (const path of [shadow, session, hop]) assert.equal(lstat(path, opts).ctimeNs, tick);
+  }
+});
+
 test("Round 25 invariants: digest-certified .wx blocks extending complete/empty raw, surviving meta without raw fails closed, shared unmarked conflict refuses permanently, depth-1025 provenance never reverses, post-summary unverified schedules retry, release-time tombstone lets peer chain immediately, cold recovery avoids verifiedRaw reopen & tracks physical aliases, standalone worker registers live owner, limit=1 bounds cross-session & cached-retryable passes", async (t) => {
   // 1. Dead .wx-* carrying digest of complete "OK" or empty "" MUST refuse longer prefix replay as duplicate-tool-call-id!
   const h1 = runtime(t);
@@ -6592,7 +6645,6 @@ test("Round 25 invariants: digest-certified .wx blocks extending complete/empty 
   // 7. Cold recovery does NOT reopen record.path in verifiedRaw, AND physical ancestor swap behind symlink alias is refused!
   const h7 = runtime(t);
   const f7 = h7.use(fixture({ totalTokens: 18000, long: { name: "shell", tokens: 3000 } }));
-  const { engine: eng7 } = h7.engine({}, "local");
   const sDir7 = join(h7.root, f7.session.id);
   mkdirSync(sDir7, { recursive: true, mode: 0o700 });
   const longText7 = f7.session.eventAt(f7.longRound[1]).data.message.content[0].text;
@@ -6601,21 +6653,26 @@ test("Round 25 invariants: digest-certified .wx blocks extending complete/empty 
   // Add non-replace PRUNE_MARKER so inspectVisibleSurface needs the original text:
   const longData7 = f7.session.eventAt(f7.longRound[1]).data;
   f7.add("tool/result", { ...longData7, message: { ...longData7.message, content: [{ type: "text", text: PRUNE_MARKER }] } }, 100);
-  let openCallsForRaw7 = 0;
-  const origOpen7 = fs.openSync;
-  const openM7 = t.mock.method(fs, "openSync", (p, ...rest) => {
-    if (String(p).endsWith(rawName("long"))) openCallsForRaw7 += 1;
-    return origOpen7(p, ...rest);
-  });
-  syncBuiltinESMExports();
-  try {
-    eng7.recoverVisibleRaw(f7.session);
-  } finally {
-    openM7.mock.restore();
-    syncBuiltinESMExports();
+  for (const changes of [0, 1]) {
+    const { engine } = h7.engine({}, "local");
+    const inspect = t.mock.method(engine, "inspectVisibleSurface");
+    try {
+      await withRecoveryClock(t, sDir7, "long", changes, opens => {
+        engine.recoverVisibleRaw(f7.session);
+        assert.equal(opens.length, process.platform === "linux" ? 1 : 1 + changes);
+        for (const stack of opens) {
+          assert.match(stack, /\breadExistingSafe\b[\s\S]*\breadRawToolResult\b/);
+          assert.doesNotMatch(stack, /\bverifiedRaw\b/);
+        }
+      });
+      const inspections = inspect.mock.calls.filter(call => call.arguments[0] === "long");
+      assert.equal(inspections.length, 1);
+      assert.equal(inspections[0].arguments[4], longText7, "cold recovery must pass freshText to surface inspection");
+      assert.equal(engine.rawSeen.get(engine.rawKey(f7.session, "long"))?.ok, true);
+    } finally {
+      inspect.mock.restore();
+    }
   }
-  assert.equal(openCallsForRaw7, 1, "cold recovery must open raw file only once without reopening via verifiedRaw");
-  assert.equal(eng7.rawSeen.get(eng7.rawKey(f7.session, "long"))?.ok, true);
   // Symlink passed directly to verifiedRaw must be rejected via O_NOFOLLOW without following!
   const symTarget7 = join(h7.root, "outside-verified.txt");
   writeFileSync(symTarget7, longText7, { mode: 0o600 });
@@ -7818,7 +7875,9 @@ test("Round 31 invariants: stranded raw keeps certification across Path A1 + fai
   assert.equal(readRawToolResult({ dir: dir1, toolCallId: id1, tighten: false, includeText: true }).text, body1);
 
   // 1b. External dead PID .wxi-* + rotateShadow unlink(raw) EBUSY: rotateShadow restores the external dead PID .wxi-* on disk.
-  const dir1b = join(h.root, "r31-ext-pid-rotate");
+  // #201: keep the marker beyond MAX_PATH even on a short Windows temp root.
+  const session1b = "r31-ext-pid-rotate".padEnd(112, "x");
+  const dir1b = join(h.root, session1b);
   mkdirSync(dir1b, { recursive: true, mode: 0o700 });
   const id1b = "r31-ext-rot";
   const body1b = "ROUND31_EXT_PID_ROTATE\n".repeat(40);
@@ -7832,13 +7891,14 @@ test("Round 31 invariants: stranded raw keeps certification across Path A1 + fai
   });
   syncBuiltinESMExports();
   try {
-    const rot1b = rotateShadow({ dir: h.root, incomingBytes: 4000, sessionKey: "r31-ext-pid-rotate", cap: 100 });
+    const rot1b = rotateShadow({ dir: h.root, incomingBytes: 4000, sessionKey: session1b, cap: 100 });
     assert.equal(rot1b.failed, true);
   } finally {
     unlinkM1b.mock.restore();
     syncBuiltinESMExports();
   }
   assert.equal(readdirSync(dir1b).some((n) => n.startsWith(`${rawName(id1b)}.wxi-999999995-`)), true, "rotate must restore external dead PID .wxi-* when raw unlink fails");
+  assert.equal(shadowAccessFused(), false, "a long marker must not block subsequent backups");
   assert.equal(captureOwnedToolResult({ dir: dir1b, root: h.root, toolCallId: id1b, text: "" }).reason, "duplicate-tool-call-id");
   assert.equal(captureOwnedToolResult({ dir: dir1b, root: h.root, toolCallId: id1b, text: body1b }).ok, true);
 
