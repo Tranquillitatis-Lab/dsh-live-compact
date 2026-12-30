@@ -272,12 +272,12 @@ export function configSchema(z, stockSchema) {
     firstStepPrefix: z.boolean().description("前缀缓存优化（默认关闭）。新会话和独立子代理首轮优先写入共享指令，旧会话在下次原生大压缩后自动尝试复用已核实的指令和技能目录，不改写已有记录。").volatile(),
     localCut: z.boolean().description("启用本地确定性小切。默认 true（三层融合）适合前端调试、高频命令和测试循环，默认按可用窗口大小在本地修剪旧工具轮，无需模型摘要。跨多轮重构、排障或调研需要保留更多原文时，设为 false（原生 Penro Loop），停用轮中和轮末小切，保留动态归档和阶段折叠。").volatile(),
     ingressOffload: z.boolean().description("在工具结果进入上下文前归档大型文本。").volatile(),
-    ingressMinTokens: count(0).description("工具结果动态归档的附加下限；0（默认）表示完全由 Penro 信息流缓存经济学动态计算。").volatile(),
+    ingressMinTokens: count(0).description("工具结果动态归档的附加下限；0（默认）使用动态阈值。").volatile(),
     stageFold: z.boolean().description("允许按缓存收益提示折叠已完成阶段。").volatile(),
     penroUsableWindow: z.union([z.const(0), count(4096)])
       .description("Penro 可用窗口上限。留空或 0 自动跟随宿主，正整数至少 4096。").volatile(),
     billingMode: z.union(["auto", "metered", "local", "flat"].map(value => z.const(value)))
-      .description("计费模式。自动识别、按量、本地或包月。本地和包月仅在窗口压力下压缩。").volatile(),
+      .description("压缩依据。auto（默认）按窗口、token 和实测缓存，不计价格；metered 启用价格优化；local、flat 仅在窗口压力下压缩。").volatile(),
     penroPreset: z.union(["latest", "vnext", "paper-v1", "experimental"].map(value => z.const(value)))
       .description("Penro 策略。默认 latest（别名 vnext），可选择 paper-v1 或 experimental。").volatile(),
     activeWorkHysteresis: z.number().min(Number.MIN_VALUE)

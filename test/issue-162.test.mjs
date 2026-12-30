@@ -68,6 +68,24 @@ async function batch(t, { provider = "antigravity", config, usage, interrupted, 
   return { engine, skip, committed: rows.some(r => r.result === "committed") };
 }
 
+test("#287 only tighten a deferrable L2 rewrite for measured reuse, never for a price card", async t => {
+  const run = (read, config = {}) => batch(t, {
+    tail: 440, growth: 50, config: { billingMode: "auto", stageFold: false, ...config },
+    extraBetween(x) {
+      x.notice({ contextWindow: 1000000, priceRates: [0, 0, 0] });
+      for (let i = 0; i < 3; i++) x.controller().observe({ type: "assistant/message", data: {
+        message: { source: x.agent.options, content: [] },
+        usage: { inputTokens: 40000 - read, cacheReadTokens: read, outputTokens: 10 },
+      } }, x.session);
+    },
+  });
+  const cold = await run(0);
+  const hot = await run(36000);
+  assert.ok(cold.committed);
+  assert.ok(hot.skip && hot.skip.estimatedSaved > 0);
+  assert.ok((await run(36000, { turnEndMinGain: 0 })).committed);
+});
+
 test("#162 default guard defers a 300K suffix even above 48K with known headroom", async t => {
   const { engine, skip, committed } = await batch(t, { tail: 36000 });
   assert.equal(engine.cacheEconomicsActive, true);

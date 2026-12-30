@@ -97,23 +97,27 @@ const positiveRates = p => Array.isArray(p) && p.length === 3 &&
 const zeroRates = p => Array.isArray(p) && p.length === 3 && p[0] === 0 && p[1] === 0 && p[2] === 0;
 
 function localSignal(route) {
-  return route && (route.engine === "local" || route.transport === "local" ||
-    isLocalProviderId(route.provider) || isZeroCostCard(route.cost) || zeroRates(route.priceRates) ||
-    zeroRates(route.explicitRates) || [route.baseUrl, route.baseURL, route.endpoint, route.url].some(isLocalEndpointUrl));
+  return route && ((route.engine === "local" && route.source !== "unknown") || route.transport === "local" ||
+    isLocalProviderId(route.provider) || [route.baseUrl, route.baseURL, route.endpoint, route.url].some(isLocalEndpointUrl));
 }
 
 export function resolveBillingRegime(route = {}, sources = []) {
-  const { billingMode, cost, model, explicitRates = route.priceRates } = route;
+  const { billingMode } = route;
   if (billingMode === "local" || billingMode === "free") return "local";
   if (billingMode === "flat" || billingMode === "subscription") return "flat";
-  if (billingMode !== "metered" && (localSignal(route) || sources.some(localSignal))) return "local";
+  if (billingMode !== "metered") return localSignal(route) || sources.some(localSignal) ? "local" : "observed";
+  const { cost, model, explicitRates = route.priceRates } = route;
   const priced = Number.isFinite(cost?.input) && cost.input > 0;
   return positiveRates(explicitRates) || priced || referenceCard(model) ? "known_cloud" : "unlisted_cloud";
 }
 
 export function resolvePriceRates(model, explicit, cost, options = {}) {
-  const regime = options.regime ?? resolveBillingRegime({ ...options, model, explicitRates: explicit, cost });
-  if (regime === "local" || regime === "flat") return [...LOCAL_COMPUTE_RATES];
+  // Direct tariff queries may still request the local compute estimate. The
+  // automatic planner never needs a rate, including for a zero-price card.
+  const regime = options.regime ?? options.billingMode;
+  if (regime === "observed" || regime === "auto") return;
+  if (regime === "local" || regime === "flat" || (!regime &&
+      (localSignal(options) || isZeroCostCard(cost) || zeroRates(explicit)))) return [...LOCAL_COMPUTE_RATES];
   const card = referenceCard(model);
   const ratio = card ? card.rates[1] / card.rates[0] : 0.05;
   const priced = ([input, cached, output]) => [input, cached || ratio * input, output];

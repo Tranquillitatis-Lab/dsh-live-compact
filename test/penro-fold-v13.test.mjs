@@ -219,7 +219,7 @@ test("v13: presets freeze paper parameters and DeepSeek Flash defaults", async (
   for (const model of ["deepseek-v4-flash", "vendor/DeepSeekV5Flash", "deepseek-custom-fastflash"])
     assert.equal(resolveModelConservatism(model).lambda, 2);
   assert.equal(resolveModelConservatism("deepseek-v4-pro").lambda, 1);
-  const x = await setup(t, { penroPreset: "vnext", activeWorkHysteresis: 3.5 });
+  const x = await setup(t, { billingMode: "metered", penroPreset: "vnext", activeWorkHysteresis: 3.5 });
   x.begin();
   x.notice({ model: "deepseek-v4-flash", contextWindow: 64000, priceRates: [4, 1, 8] });
   const c = x.controller(), state = x.engine.stateFor(x.agent);

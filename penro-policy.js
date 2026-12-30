@@ -28,7 +28,14 @@ export function computeFixedCompactionCost(
   inputAfter,
   compactOutputTokens,
   suffixRewriteTokens,
+  measuredHitRate,
 ) {
+  if (!rates) {
+    // Token work, not a tariff: only the previously cached part of the
+    // suffix can lose reuse. Without reliable usage, protect the full suffix.
+    const reused = measuredHitRate ?? 1;
+    return Math.max(1, Math.round(Math.max(0, inputAfter) + compactOutputTokens + reused * suffixRewriteTokens));
+  }
   const [rIn, rC, rOut] = relativeRates(rates);
   const kOut = rOut / rC;
   const kRewrite = Math.max(0, (rIn * cacheWriteMultiplier - rC) / rC);
@@ -40,6 +47,8 @@ export function computeFixedCompactionCost(
 
 /** [Exact Price Accounting] Cache-equivalent cost of 1 re-read round trip (plus reloading itemTokens). */
 export function computeReworkCost(rates, cacheWriteMultiplier, latestTokens, itemTokens = 0) {
+  if (!rates) return Math.max(1, Math.round(Math.max(0, latestTokens) + POLICY_PRIORS.ROUNDTRIP_IN_TOKENS +
+    POLICY_PRIORS.ROUNDTRIP_OUT_TOKENS + Math.max(0, itemTokens)));
   const [rIn, rC, rOut] = relativeRates(rates);
   const kOut = rOut / rC;
   const kIn = (rIn * cacheWriteMultiplier) / rC;
@@ -61,7 +70,14 @@ export function measuredPreviewFloorBase(actualPreviewTokens, contentPreviewToke
     : actualPreviewTokens;
 }
 
-/** [Exact Price Accounting] Optimal bash ingress offload threshold with exact carryFactor = rIn*cw/rC + carryCalls. */
+// A new tool result is uncached. In token mode count the first input once.
+function ingressCarry(rates, cacheWriteMultiplier, carryCalls) {
+  const carry = Math.max(0, carryCalls);
+  if (!rates) return 1 + carry;
+  const [rIn, rC] = relativeRates(rates);
+  return (rIn * cacheWriteMultiplier) / rC + carry;
+}
+
 export function shouldOffloadMeasuredIngress(
   rates,
   cacheWriteMultiplier,
@@ -78,8 +94,7 @@ export function shouldOffloadMeasuredIngress(
   const floorBase = measuredPreviewFloorBase(actualPreviewTokens, contentPreviewTokens);
   if (totalTokens < 2 * floorBase) return false;
   const kRt = computeReworkCost(rates, cacheWriteMultiplier, latestTokens, Math.min(totalTokens, readHardCap));
-  const [rIn, rC] = relativeRates(rates);
-  const carryFactor = (rIn * cacheWriteMultiplier) / rC + Math.max(0, carryCalls);
+  const carryFactor = ingressCarry(rates, cacheWriteMultiplier, carryCalls);
   return D * carryFactor > Math.max(0, Math.min(1, qOffload)) * kRt;
 }
 
@@ -93,14 +108,13 @@ export function computeBashIngressThreshold(
     (POLICY_PRIORS.INIT_OFFLOAD_ALPHA + POLICY_PRIORS.INIT_OFFLOAD_BETA),
   readHardCap = POLICY_PRIORS.DEFAULT_READ_HARD_CAP,
 ) {
-  const [rIn, rC] = relativeRates(rates);
   const kRt = computeReworkCost(
     rates,
     cacheWriteMultiplier,
     latestTokens,
     POLICY_PRIORS.DEFAULT_RELOAD_SLICE_TOKENS,
   );
-  const carryFactor = (rIn * cacheWriteMultiplier) / rC + Math.max(0, carryCalls);
+  const carryFactor = ingressCarry(rates, cacheWriteMultiplier, carryCalls);
   const rework = Math.max(0, Math.min(1, qOffload)) * kRt;
   const raw = previewTokens + (rework === 0 ? 0 : rework / carryFactor);
   return Math.min(readHardCap, Math.max(2 * previewTokens, Math.round(raw)));
@@ -215,6 +229,11 @@ export class PolicyController {
   updateConfig(cfg) {
     const settings = policySettings({ ...cfg, preset: cfg.preset ?? this.settings.preset });
     if (settings.preset !== this.settings.preset) throw Error("Create a new controller to switch presets");
+    if (!!cfg.rates !== !!this.cfg.rates) {
+      // Accrued token work and cache-price equivalents use different units.
+      this.rentDone = this.rentActive = this.rentSummary = this.rentMixed = 0;
+      this.activeSplitUnlocked = this.foldAuthorized = this.foldOnlyLatch = false;
+    }
     this.#generation++;
     this.settings = settings;
     if (cfg.usableWindow !== this.cfg.usableWindow) this.lastUrgentHeadroom = undefined;
@@ -338,15 +357,18 @@ export class PolicyController {
     const brakingMargin = this.est.getBrakingMargin(this.cfg.usableWindow, readHardCap);
 
     // --- 1. Emergent Protection via Global Prefix Optimum k* = argmax(tau*D(k) - E_rework(k)) ---
-    const [rInRate, rCachedRate, rOutRate] = relativeRates(this.cfg.rates);
     const { preset, lambda } = this.settings;
     const rentCost = this.settings.rentCost ?? this.cfg.rentCost;
-    const clamp = preset !== "paper-v1";
-    const rCachedL3 = clamp ? Math.min(rCachedRate, 0.10 * rInRate) : rCachedRate;
-    const rOutL3 = clamp ? Math.max(rOutRate, 50 * rCachedL3) : rOutRate;
-    const l3Rates = [rInRate, rCachedL3, rOutL3];
-    const kInReload = (rInRate * cw) / rCachedL3;
-    const kRewriteRate = Math.max(0, kInReload - 1);
+    let l3Rates, kInReload = 1, kOut = 1, kRewriteRate = this.cfg.measuredHitRate ?? 1;
+    if (this.cfg.rates) {
+      const [input, cached, output] = relativeRates(this.cfg.rates);
+      const read = preset === "paper-v1" ? cached : Math.min(cached, 0.10 * input);
+      const generated = preset === "paper-v1" ? output : Math.max(output, 50 * read);
+      l3Rates = [input, read, generated];
+      kInReload = (input * cw) / read;
+      kRewriteRate = Math.max(0, kInReload - 1);
+      kOut = generated / read;
+    }
 
     const nAct = inv.activeWorkNodes.length;
     let bestK = 0;
@@ -432,17 +454,12 @@ export class PolicyController {
     const compactOut = this.est.getCompactOut();
     const suffixDone = POLICY_PRIORS.SUFFIX_TEXT_TOKENS + inv.postDoneNonWorkTokens + inv.activeTotalTokens;
     const suffixActive = POLICY_PRIORS.SUFFIX_TEXT_TOKENS + protectedTokens;
-    const cFixDone = computeFixedCompactionCost(l3Rates, cw, latestTokens, compactOut, suffixDone);
-    const cFixActiveAll = computeFixedCompactionCost(l3Rates, cw, latestTokens, compactOut, suffixActive);
-    const cFixFold =
-      lambda *
-      computeFixedCompactionCost(
-        l3Rates,
-        cw,
-        latestTokens,
-        foldOut,
-        POLICY_PRIORS.SUFFIX_TEXT_TOKENS + inv.postSummarySuffixTokens,
-      );
+    const fixed = (output, suffix) => computeFixedCompactionCost(
+      l3Rates, cw, latestTokens, output, suffix, this.cfg.measuredHitRate,
+    );
+    const cFixDone = fixed(compactOut, suffixDone);
+    const cFixActiveAll = fixed(compactOut, suffixActive);
+    const cFixFold = lambda * fixed(foldOut, POLICY_PRIORS.SUFFIX_TEXT_TOKENS + inv.postSummarySuffixTokens);
 
     const maxPaybackCalls = Math.max(
       POLICY_PRIORS.MIN_PAYBACK_CALLS,
@@ -490,7 +507,7 @@ export class PolicyController {
       if (inv.summaryCount < 2 || mixedNet <= 0) return false;
       const workNodeSuffix = Math.max(0, workSuffixWithText - POLICY_PRIORS.SUFFIX_TEXT_TOKENS);
       const extraRewrite = Math.max(0, inv.postSummarySuffixTokens - deletedWorkTokens - workNodeSuffix);
-      const deltaCost = Math.round((rOutL3 / rCachedL3) * incrementalOut + kRewriteRate * extraRewrite);
+      const deltaCost = Math.round(kOut * incrementalOut + kRewriteRate * extraRewrite);
       return this.rentMixed >= lambda * Math.max(1, deltaCost);
     };
 
@@ -775,7 +792,7 @@ export * from "./penro-rates.js";
 export * from "./penro-presets.js";
 
 export function resolveModelConservatism(model, override = "auto", preset, hysteresis, { regime, uncachedObserved } = {}) {
-  if (regime === "unlisted_cloud" && override === "auto" && preset !== "paper-v1") {
+  if ((regime === "observed" || regime === "unlisted_cloud") && override === "auto" && preset !== "paper-v1") {
     return { lambda: uncachedObserved ? 3 : 2, activeWorkHysteresis: hysteresis ?? 2, fidelityContract: true };
   }
   const light =

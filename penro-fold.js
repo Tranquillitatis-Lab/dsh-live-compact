@@ -1,7 +1,7 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { recordHybridStats, shadowDirectory } from "./shadow.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { archiveBatch, loadArchive, readArchive } from "./penro-vault.js";
 import { inheritedSource } from "./penro-inheritance.js";
 import { linkedEvidence } from "./penro-evidence.js";
@@ -369,14 +369,34 @@ export function penroContext(engine, agent, state, options = {}, settings = hybr
   const hostPressureLimit = engine.resolveDshPressureLimit?.(agent, route, window, reserve);
   const userCap = settings.penroUsableWindow > 0 ? settings.penroUsableWindow : Infinity;
   const usableWindow = Math.min(physicalBudget, hostPressureLimit > 0 ? hostPressureLimit : Infinity, userCap);
-  const cost = options.cost ?? request.cost ?? current.cost ?? defaults?.cost;
-  const explicitRates = options.priceRates ?? request.priceRates ?? current.priceRates ?? defaults?.priceRates;
+  const priced = settings.billingMode === "metered";
+  const cost = priced ? options.cost ?? request.cost ?? current.cost ?? defaults?.cost : undefined;
+  const explicitRates = priced ? options.priceRates ?? request.priceRates ?? current.priceRates ?? defaults?.priceRates : undefined;
   const routing = resolved ?? engine.engineFor?.(agent, undefined, route, { billing: true });
-  // A positive price on one layer cannot cancel a local signal on another.
   const regime = resolveBillingRegime({
     ...route, cost, explicitRates, billingMode: settings.billingMode,
   }, [routing, options, request, current, defaults]);
-  return { ...route, window, usableWindow, regime, cost, explicitRates };
+  const endpoint = endpointKey(options, request, current, defaults) ?? routing?.endpointId;
+  return { ...route, window, usableWindow, regime, cost, explicitRates, endpoint };
+}
+
+// Keep only token counts. A missing read counter is not evidence of a miss.
+function cacheSample(usage) {
+  const { inputTokens: input, cacheReadTokens: read, cacheWriteTokens: write = 0,
+    outputTokens: output, totalTokens: total } = usage;
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  if (![input, read, write].every(count) || (output !== undefined && !count(output))) return;
+  const prompt = input + read + write;
+  if (!count(prompt) || !prompt || (total !== undefined &&
+      (!count(total) || !count(output) || total !== prompt + output))) return;
+  return { prompt, read };
+}
+
+function endpointKey(...routes) {
+  for (const route of routes) {
+    const url = route?.baseURL || route?.baseUrl || route?.endpoint || route?.url;
+    if (typeof url === "string" && url) return createHash("sha256").update(url).digest("hex");
+  }
 }
 
 export class PenroSessionController {
@@ -406,7 +426,7 @@ export class PenroSessionController {
       return cost;
     };
   }
-  configure(agent, options = {}) {
+  configure(agent, options = {}, previousEndpoint) {
     if (this.session?.deref() !== agent.session) {
       if (this.session) {
         // A reopened session may replay identical sequence and generation numbers.
@@ -429,37 +449,41 @@ export class PenroSessionController {
       // Each binding gets a unique token, even if A is reopened after A → B.
       this.session = new WeakRef(agent.session);
     }
-    this.configureOptions = Object.fromEntries(["model", "contextWindow", "maxTokens", "reserveTokens", "cacheWriteMultiplier", "priceRates", "cost", "transport"]
+    const settings = hybridSettings(this.engine.liveConfig);
+    const priced = settings.billingMode === "metered";
+    const keys = ["model", "contextWindow", "maxTokens", "reserveTokens", "transport"];
+    if (priced) keys.push("cacheWriteMultiplier", "priceRates", "cost");
+    this.configureOptions = Object.fromEntries(keys
       .filter((key) => options[key] !== undefined).map((key) => [key, options[key]]));
     // Preserve the local hint on preset refresh without retaining a URL or its credentials.
     if (options.engine === "local" || [options.baseURL, options.baseUrl, options.endpoint, options.url].some(isLocalEndpointUrl))
       this.configureOptions.transport = "local";
-    const settings = hybridSettings(this.engine.liveConfig);
     const preset = resolvePreset(this.state.preset ?? settings.penroPreset ?? "latest");
-    const { provider, model, window, usableWindow, regime, cost, explicitRates } =
+    const { provider, model, window, usableWindow, regime, cost, explicitRates, endpoint } =
       penroContext(this.engine, agent, this.state, options, settings);
     const routeKey = routeKeyOf(provider, model);
     if (this.contextWindow !== window || this.policy?.cfg.usableWindow !== usableWindow) this.revokeGrant();
     this.contextWindow = window;
-    this.rates = resolvePriceRates(model, explicitRates, cost, { regime });
-    const cw = options.cacheWriteMultiplier ?? (cost?.cacheWrite && cost.input > 0 ? cost.cacheWrite / cost.input : 1);
+    this.rates = priced ? resolvePriceRates(model, explicitRates, cost, { regime }) : undefined;
+    const cw = priced ? options.cacheWriteMultiplier ?? (cost?.cacheWrite && cost.input > 0 ? cost.cacheWrite / cost.input : 1) : 1;
     this.cacheWriteMultiplier = Number.isFinite(cw) && cw > 0 ? cw : 1;
-    if (!this.policy || this.routeKey !== routeKey || this.regime !== regime) {
+    const endpointId = endpoint ?? previousEndpoint;
+    if (!this.policy || this.routeKey !== routeKey || this.endpointId !== endpointId || this.regime !== regime) {
+      this.endpointId = endpointId;
+      this.cacheSamples = [];
+      this.measuredHitRate = undefined;
       this.observedRequests = this.observedCacheRead = this.consecutiveUncachedRequests = 0;
       this.uncachedObserved = false;
-      this.revokeGrant();
-    }
-    this.regime = regime;
-    const preserve = regime === "local" || regime === "flat";
-    const tier = resolveModelConservatism(model, settings.foldConservatism, preset, settings.activeWorkHysteresis,
-      { regime, uncachedObserved: this.uncachedObserved });
-    if (this.routeKey !== routeKey) {
       this.revokeGrant();
       this.resetUsageBaseline();
       if (this.implicitUsageRoute) this.implicitUsageRoute = false;
       this.lastOutputTokens = undefined;
       this.routeKey = routeKey;
     }
+    this.regime = regime;
+    const preserve = regime === "local" || regime === "flat";
+    const tier = resolveModelConservatism(model, settings.foldConservatism, preset, settings.activeWorkHysteresis,
+      { regime, uncachedObserved: this.uncachedObserved });
     this.provider = provider;
     this.model = model;
     this.tier = { ...tier, fidelityContract: preset !== "paper-v1" && tier.fidelityContract };
@@ -470,7 +494,8 @@ export class PenroSessionController {
       explicitPriceRates: explicitRates != null,
       rentCost: preserve ? zeroRent : undefined,
       rates: this.rates,
-      cliff: preserve ? undefined : resolvePricingCliff(model),
+      measuredHitRate: this.measuredHitRate,
+      cliff: priced ? resolvePricingCliff(model) : undefined,
       cacheWriteMultiplier: this.cacheWriteMultiplier,
     };
     if (this.policy && this.policy.settings.preset !== preset) {
@@ -498,7 +523,7 @@ export class PenroSessionController {
   }
   refreshPreset(agent) {
     return this.configure(agent, this.session?.deref() === agent.session
-      ? { ...this.configureOptions, provider: this.provider } : {});
+      ? { ...this.configureOptions, provider: this.provider } : {}, this.endpointId);
   }
   cancelCorrection() {
     this.pendingCorrection = undefined;
@@ -837,7 +862,9 @@ export class PenroSessionController {
     const source = event.data.message?.source;
     const usageRoute = source ? routeKeyOf(source.provider, source.model)
       : event.seq == null && !event.data.message && this.implicitUsageRoute;
-    const u = usageRoute === this.routeKey ? event.data.usage : undefined;
+    const fromEndpoint = endpointKey(source);
+    const u = usageRoute === this.routeKey && (!fromEndpoint || fromEndpoint === this.endpointId)
+      ? event.data.usage : undefined;
     this.lastOutputTokens = Number.isFinite(u?.outputTokens) && u.outputTokens > 0
       ? Math.round(u.outputTokens) : undefined;
     if (this.grant && this.requestGeneration !== session?.surface?.contentGeneration) this.onSurfaceChanged();
@@ -845,13 +872,24 @@ export class PenroSessionController {
       const promptIn = (u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
       const nextLatest = promptIn > 0 ? promptIn : (u.totalTokens ?? 0) - (u.outputTokens ?? 0);
       if (Number.isFinite(nextLatest) && nextLatest > 0) {
-        const qualified = nextLatest >= 4096 && !event.data.interrupted;
-        if (this.regime === "unlisted_cloud" && (qualified || u.cacheReadTokens > 0)) {
+        const sample = event.data.interrupted ? undefined : cacheSample(u);
+        const qualified = sample && sample.prompt >= 4096;
+        if (this.regime === "observed" && qualified) {
+          this.cacheSamples.push(sample);
+          if (this.cacheSamples.length > 3) this.cacheSamples.shift();
+          if (this.cacheSamples.length === 3) {
+            const total = this.cacheSamples.reduce((sum, row) => sum + row.prompt, 0);
+            const read = this.cacheSamples.reduce((sum, row) => sum + row.read, 0);
+            this.measuredHitRate = Number.isSafeInteger(total) ? read / total : undefined;
+            this.policy.updateConfig({ ...this.policy.cfg, measuredHitRate: this.measuredHitRate });
+          }
+        }
+        if (this.regime === "unlisted_cloud" && (qualified || sample?.read > 0)) {
           if (qualified) {
             this.observedRequests++;
-            this.observedCacheRead += Math.max(0, u.cacheReadTokens ?? 0);
+            this.observedCacheRead += sample.read;
           }
-          this.consecutiveUncachedRequests = u.cacheReadTokens > 0 ? 0 : this.consecutiveUncachedRequests + 1;
+          this.consecutiveUncachedRequests = sample.read > 0 ? 0 : this.consecutiveUncachedRequests + 1;
           const uncached = this.consecutiveUncachedRequests >= 3;
           if (uncached !== this.uncachedObserved) {
             this.uncachedObserved = uncached;

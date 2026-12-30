@@ -272,7 +272,7 @@ test("billing precedence, zero price cards and nonzero output-free host rates", 
   assert.equal(resolveBillingRegime({ ...local, billingMode: "metered", cost: zero, explicitRates: [2, 1, 3] }), "known_cloud");
   assert.deepEqual(resolvePriceRates("gpt-5.4", [2, 1, 3], zero), LOCAL_COMPUTE_RATES);
   assert.equal(resolveBillingRegime({ ...cloud, cost: zero, billingMode: "metered" }), "unlisted_cloud");
-  assert.equal(resolveBillingRegime({ ...cloud, explicitRates: [0, 0, 0] }), "local");
+  assert.equal(resolveBillingRegime({ ...cloud, explicitRates: [0, 0, 0] }), "observed");
   for (const billingMode of ["flat", "subscription"]) assert.equal(resolveBillingRegime({ ...local, billingMode }), "flat");
   for (const billingMode of ["free", "local"])
     assert.equal(resolveBillingRegime({ ...cloud, billingMode, explicitRates: [1, 1, 3] }), "local");
@@ -286,7 +286,7 @@ test("billing precedence, zero price cards and nonzero output-free host rates", 
 });
 
 for (const [signal, route, billingMode = "auto", engineMode, profile] of [
-  ["zero card", { cost: { input: 0, cacheRead: 0, output: 0 } }],
+  ["explicit local with zero card", { cost: { input: 0, cacheRead: 0, output: 0 } }, "local"],
   ["loopback", { baseURL: "http://127.0.0.1:11434/v1" }],
   ["private endpoint", { endpoint: "http://192.168.1.8/v1" }],
   ["configured baseURL", {}, "auto", "cloud", { baseURL: "http://127.0.0.1:11434/v1" }],
@@ -322,7 +322,7 @@ for (const [signal, route, billingMode = "auto", engineMode, profile] of [
     c.refreshPreset(x.agent);
   }
   assert.equal(c.regime, billingMode === "flat" ? "flat" : "local");
-  assert.deepEqual(c.rates, [10, 1, 25]);
+  assert.equal(c.rates, undefined);
   assert.equal(c.policy.cfg.rentCost(), 0);
   assert.equal(c.policy.cfg.cliff, undefined);
   assert.ok(c.policy.cfg.usableWindow - c.brakingMargin > 48000);
@@ -340,7 +340,7 @@ for (const [signal, route, billingMode = "auto", engineMode, profile] of [
 });
 
 for (const [name, route, penroPreset] of [
-  ["zero card", { cost: { input: 0, cacheRead: 0, output: 0 } }, "latest"],
+  ["zero card on local endpoint", { provider: "ollama", cost: { input: 0, cacheRead: 0, output: 0 } }, "latest"],
   ["loopback", { baseURL: "http://127.0.0.1:11434/v1" }, "paper-v1"],
   ["ollama", { provider: "ollama" }, "experimental"],
   ["flat", {}, "paper-v1"],
@@ -423,9 +423,107 @@ test("35,651 tokens at turn three never pays for routine L3 on a 1M route", () =
   assert.equal(computeFixedCompactionCost(UNLISTED_CLOUD_RATES, 1, 0, 1, 1), 119);
 });
 
+test("#287 defaults ignore model aliases, price cards, write prices and pricing cliffs", async () => {
+  const { default: Engine } = await host(true);
+  const decisions = [];
+  for (const options of [
+    { model: "gpt-5.4" }, { model: "private-alias" },
+    { model: "private-alias", cost: { input: 0, output: 0 }, priceRates: [0, 0, 0] },
+    { model: "gpt-5.4", priceRates: [1, 0.0001, 50], cacheWriteMultiplier: 12 },
+    { model: "private-alias", get priceRates() { assert.fail("read a tariff in auto mode"); },
+      get cost() { assert.fail("read a price card in auto mode"); } },
+  ]) {
+    options.contextWindow = 1048576;
+    const { controller: c } = firstRequest(Engine, defaults, options);
+    assert.equal(c.regime, "observed");
+    assert.equal(c.rates, undefined);
+    assert.equal(c.policy.cfg.cliff, undefined);
+    assert.equal(c.cacheWriteMultiplier, 1);
+    const runs = Array.from({ length: 20 }, () => c.policy.decide(history, 271000).mode);
+    assert.ok(!runs.includes("cliff"));
+    decisions.push(runs);
+  }
+  for (const runs of decisions) assert.deepEqual(runs, decisions[0]);
+  const { controller: c, engine, agent } = firstRequest(Engine, defaults,
+    { model: "gpt-5.4", contextWindow: 1048576 }, { billingMode: "metered" });
+  assert.equal(c.policy.decide(history, 271000).mode, "cliff");
+  assert.deepEqual(c.rates, [2.5, 0.25, 15]);
+  engine.liveConfig.billingMode = "auto";
+  c.refreshPreset(agent);
+  assert.equal(c.policy.cfg.cliff, undefined);
+  assert.equal(c.policy.decide(history, 271000).mode, "none");
+});
+
+test("#287 route-local cache observations distinguish missing, zero, partial and stale usage", async () => {
+  const { default: Engine } = await host(true);
+  const options = { ...cloud, contextWindow: 1048576, baseURL: "https://a.invalid" };
+  const { controller: c, agent } = firstRequest(Engine, defaults, options);
+  const observe = (usage, source = cloud, interrupted = false) => c.observe({ type: "assistant/message",
+    data: { usage, interrupted, message: { source, content: [] } } }, agent.session);
+  const miss = { inputTokens: 4096, cacheReadTokens: 0 };
+  observe(miss);
+  observe({ inputTokens: 4096, cacheReadTokens: 8192, cacheWriteTokens: 4096 });
+  observe({ inputTokens: 10000 });
+  assert.equal(c.latest, 10000, "usage still updates pressure");
+  observe({ inputTokens: 9000, cacheReadTokens: -1 });
+  observe({ ...miss, totalTokens: 1, outputTokens: 0 });
+  observe({ inputTokens: 1, cacheReadTokens: 1 });
+  observe(miss, { ...cloud, model: "other" });
+  observe(miss, { ...cloud, baseURL: "https://old.invalid" });
+  observe(miss, cloud, true);
+  assert.equal(c.measuredHitRate, undefined);
+  observe(miss);
+  assert.equal(c.measuredHitRate, 1 / 3);
+  c.refreshPreset(agent);
+  assert.equal(c.policy.cfg.measuredHitRate, 1 / 3);
+  observe(miss);
+  observe(miss);
+  assert.equal(c.measuredHitRate, 0);
+  c.configure(agent, { ...options, baseURL: "https://b.invalid" });
+  assert.equal(c.measuredHitRate, undefined);
+  for (let i = 0; i < 3; i++) observe({ inputTokens: 0, cacheReadTokens: 16384 });
+  assert.equal(c.measuredHitRate, 1);
+  assert.ok(!JSON.stringify(c.configureOptions).includes("https://"));
+  c.configure(agent, { ...options, model: "other" });
+  assert.equal(c.measuredHitRate, undefined);
+});
+
+test("#287 a private route without a price or public address can build its own evidence", async t => {
+  const x = await setup(t);
+  delete x.engine.engineFor;
+  Object.assign(x.agent.options, { provider: "private", model: "alias" });
+  x.begin();
+  let baseURL = "custom+ipc://a";
+  x.engine.providerRoute = () => ({ ...x.agent.options, baseURL });
+  x.notice();
+  const c = x.controller();
+  const observe = () => c.observe({ type: "assistant/message", data: {
+    usage: { inputTokens: 1024, cacheReadTokens: 3072 }, message: { source: x.agent.options, content: [] },
+  } }, x.session);
+  for (let i = 0; i < 3; i++) observe();
+  assert.equal(c.measuredHitRate, 0.75);
+  baseURL = "custom+ipc://b";
+  x.notice();
+  assert.equal(c.measuredHitRate, undefined);
+  assert.equal(c.policy.cfg.measuredHitRate, undefined);
+});
+
+test("#287 measured reuse protects a long cached suffix, never blocks emergency relief", () => {
+  const nodes = [work(80000), user, work(180000, "r2")];
+  const run = measuredHitRate => {
+    const p = new PolicyController({ usableWindow: 500000, measuredHitRate });
+    const results = Array.from({ length: 6 }, () => p.decide(nodes, 265000).mode);
+    assert.ok(p.decide(nodes, 499900).urgent);
+    return results.indexOf("done");
+  };
+  assert.ok(run(0) >= 0);
+  assert.ok(run(1) > run(0));
+  assert.equal(run(undefined), run(1));
+});
+
 test("uncached escalation counts only large prompts on the active unlisted route", async () => {
   const { default: Engine } = await host(true);
-  const { controller: c, agent } = firstRequest(Engine, defaults, { contextWindow: 1048576 });
+  const { controller: c, agent } = firstRequest(Engine, defaults, { contextWindow: 1048576 }, { billingMode: "metered" });
   const observe = (inputTokens, cacheReadTokens = 0) => c.observe({ type: "assistant/message",
     data: { usage: { inputTokens, cacheReadTokens }, message: { source: cloud, content: [] } } }, agent.session);
   assert.equal(c.regime, "unlisted_cloud");
@@ -471,7 +569,7 @@ test("known price cards match explicit policy decisions and retain the 272K clif
     ["deepseek-v4.1-flash", [0.15, 0.003, 0.6]], ["claude-sonnet-4-6", [3, 0.3, 15]],
     ["gpt-5.4", [2.5, 0.25, 15]], ["gpt-6.3-astra", [8, 0.4, 40]], ["gemini-4-pro", [1.25, 0.125, 10]],
   ]) {
-    assert.equal(resolveBillingRegime({ model }), "known_cloud");
+    assert.equal(resolveBillingRegime({ model, billingMode: "metered" }), "known_cloud");
     assert.deepEqual(resolvePriceRates("vendor/" + model), rates);
     const cfg = { usableWindow: 838860, rates, ...resolveModelConservatism(model) };
     const a = new PolicyController(cfg), b = new PolicyController({ ...cfg, explicitPriceRates: true });
@@ -482,7 +580,7 @@ test("known price cards match explicit policy decisions and retain the 272K clif
   }
   for (const model of ["deepseek-v4-pro", "deepseek-v4-flash", "gemini-4-flash-preview", "gemini-pro-orchestrator-neon",
     "gemini-helium", "hy3", "tencent-hy4-flash", "glm-5.3-flash", "qwen3.8-flash", "step-3.7-flash"])
-    assert.equal(resolveBillingRegime({ model }), "known_cloud");
+    assert.equal(resolveBillingRegime({ model, billingMode: "metered" }), "known_cloud");
   const p = new PolicyController({ usableWindow: 838860, rates: resolvePriceRates("gpt-5.4"), cliff: 272000 });
   assert.equal(p.decide(history, 271000).mode, "cliff");
 });

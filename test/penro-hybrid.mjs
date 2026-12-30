@@ -3282,7 +3282,7 @@ test("ingress samples a unique matrix width but never guesses which ordinary row
 });
 
 test("hybrid: dynamic tool ingress, exact read/error boundaries and request pricing", async (t) => {
-  const x = await setup(t);
+  const x = await setup(t, { billingMode: "metered" });
   x.begin();
   x.notice({ cost: { input: 2, cacheWrite: 3, cacheRead: 0.5, output: 8 } });
   const c = x.controller();

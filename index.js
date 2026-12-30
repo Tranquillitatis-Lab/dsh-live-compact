@@ -662,13 +662,15 @@ function localCutPolicy(agent, engine, state, resolved, guarded = engine.appendO
   const header = agent.session.requestHeader?.()?.config;
   const prepared = controller?.configureOptions && (!header?.model || sameRoute(controller, header))
     ? { ...controller.configureOptions, provider: controller.provider } : {};
-  const { usableWindow, regime } = penroContext(engine, agent, state, prepared, hybrid, resolved);
+  const { provider, model, usableWindow, regime, endpoint } = penroContext(engine, agent, state, prepared, hybrid, resolved);
+  const measuredHitRate = regime === "observed" && sameRoute(controller, { provider, model }) &&
+    (!endpoint || endpoint === controller?.endpointId) ? controller?.measuredHitRate : undefined;
   const est = controller?.policy?.est ?? new SessionEstimators(hybrid.penroPreset);
   const brakingMargin = est.getBrakingMargin(usableWindow, POLICY_PRIORS.DEFAULT_READ_HARD_CAP);
   const stageFoldActive = hybrid.stageFold && !controller?.foldPaused?.() && !guarded;
   const settings = effectiveCutSettings(cutSettings(engine.liveConfig), usableWindow, brakingMargin, stageFoldActive);
   const preserve = regime === "local" || regime === "flat";
-  return { ...settings, preserve, regime, stageFoldActive };
+  return { ...settings, preserve, regime, stageFoldActive, measuredHitRate };
 }
 
 function preserveLocalWindow(agent, engine, state, midTurn, events) {
@@ -4566,8 +4568,12 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           const configuredTurnEndMinGain = settings.turnEndMinGain;
           const effectiveTurnEndMinGain = midTurn ? 0 :
             turnEndGainFloor(agent, this, settings, last, state.maxTurnGrowth);
+          // Keep the existing 8:1 safety limit. With measured reuse, also
+          // bound the expected loss of cached suffix tokens by the saving.
+          const hitRate = settings.measuredHitRate;
+          const rewriteLimit = hitRate > 0 ? Math.min(8, 1 / hitRate) : 8;
           const maxRewriteRatio = !midTurn && cacheEconomicsActive && turnEndGainSetting(this.liveConfig) == null &&
-            roomToDefer(agent, this, settings, last, state.maxTurnGrowth) ? 8 : 0;
+            roomToDefer(agent, this, settings, last, state.maxTurnGrowth) ? rewriteLimit : 0;
           const gainGuardReason = maxRewriteRatio ? "cache-rewrite" : !configuredTurnEndMinGain ? "disabled" : midTurn ? "mid-turn" :
             !effectiveTurnEndMinGain ? "pressure-or-unverified-route" :
             proxy ? "proxy-cache" : local ? "explicit-local" : "cloud";
@@ -5997,13 +6003,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const { engineMode } = routeSettings(this.liveConfig);
     const route = this.providerRoute(agent, target);
     const resolved = resolveEngine({ ...route, engineMode });
-    // An engine override selects the planner independently of billing.
-    // Pass only the local signal so diagnostics never carry endpoint URLs.
-    if (billing && resolved.engine === "cloud" && isLocalEndpointUrl(route.baseURL))
-      return { ...resolved, transport: "local" };
-    if (resolved.source !== "unknown") return resolved;
-    const cacheObserved = observedCache(agent.session, events, route);
-    return cacheObserved ? resolveEngine({ ...route, engineMode, cacheObserved }) : resolved;
+    if (resolved.source === "unknown" && observedCache(agent.session, events, route)) {
+      Object.assign(resolved, resolveEngine({ ...route, engineMode, cacheObserved: true }));
+    }
+    // A provider configuration may be the only place an endpoint is visible.
+    // Keep only its fingerprint for matching feedback across requests.
+    if (billing && typeof route.baseURL === "string" && route.baseURL) {
+      resolved.endpointId = contentHash(route.baseURL);
+      if (isLocalEndpointUrl(route.baseURL)) resolved.transport = "local";
+    }
+    return resolved;
   }
 
   listedProviders() {

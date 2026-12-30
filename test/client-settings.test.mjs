@@ -654,7 +654,7 @@ test("inheritance labels and previews follow composition values rather than hard
   assert.equal(preview.engineMode, "cloud");
   assert.equal(preview.appendOnlyReasoningGuard, "off");
   const labels = { localCut: "Off", firstStepPrefix: "On", ingressOffload: "On", stageFold: "Off",
-    engineMode: "Cloud cache billing", appendOnlyReasoningGuard: "Off", foldConservatism: "2" };
+    billingMode: "Cache usage (no pricing)", engineMode: "Cloud", appendOnlyReasoningGuard: "Off", foldConservatism: "2" };
   for (const [name, label] of Object.entries(labels)) {
     assert.equal(selectOf(ui, name).props.value, "", name);
     assert.equal(textContent(selectOf(ui, name, "en").children[0]), "Inherit · " + label, name);
@@ -974,7 +974,7 @@ test("groups are visible in both languages and reset controls identify their own
 test("all selection changes stay beside their controls and clear on discard", () => {
   const ui = harness({ selectedSlot: "plugins.bundle.config", user: { engineMode: "local", foldConservatism: 1.5 } });
   for (const [name, value, expected] of [
-    ["engineMode", "cloud", /纯本地.*云端缓存计费/],
+    ["engineMode", "cloud", /纯本地.*云端/],
     ["foldConservatism", "custom:2.5", /1\.5.*2\.5/],
     ["firstStepPrefix", "false", /继承.*关闭.*待保存.*关闭/],
   ]) {

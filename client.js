@@ -72,8 +72,8 @@ window.__ModuleLoader__.load({
         hostHint: "当前仅显示这个子代理的 DSH 统计。压缩明细可用后会自动显示。",
         continuable: "可继续", singleTask: "单次任务",
         sessionTotals: "本会话累计",
-        usableWindow: "可用窗口", billingRegime: "计费类型", foldCalls: "折叠调用次数",
-        local: "本地", flat: "包月", known_cloud: "按量计费", unlisted_cloud: "未列价云模型",
+        usableWindow: "可用窗口", billingRegime: "压缩依据", foldCalls: "折叠调用次数",
+        local: "本地", flat: "包月", observed: "实测缓存（不计价格）", known_cloud: "价格优化", unlisted_cloud: "价格优化（估价）",
         breakdown: "处理次数", offloads: "入站归档", cuts: "本地小切", folds: "阶段折叠", native: "原生压缩",
         afterCompact: "最近压缩后首步", nextWaiting: "等待回复", nextUnknown: "未上报",
         nextHint: "最近一次原生压缩后首个完成请求的缓存读取和输入，不含摘要请求或本地小切。",
@@ -133,8 +133,8 @@ window.__ModuleLoader__.load({
         hostHint: "Only this subagent’s DSH statistics are available. Compression details will appear when available.",
         continuable: "Continuable", singleTask: "One-shot",
         sessionTotals: "Session total",
-        usableWindow: "Usable window", billingRegime: "Billing", foldCalls: "Fold calls",
-        local: "Local", flat: "Flat rate", known_cloud: "Metered", unlisted_cloud: "Unlisted cloud",
+        usableWindow: "Usable window", billingRegime: "Compaction basis", foldCalls: "Fold calls",
+        local: "Local", flat: "Flat rate", observed: "Cache usage (no pricing)", known_cloud: "Pricing", unlisted_cloud: "Pricing (estimated)",
         breakdown: "Operations", offloads: "Offloads", cuts: "Local cuts", folds: "Stage folds", native: "Native compactions",
         afterCompact: "First step after compaction", nextWaiting: "Pending", nextUnknown: "Not reported",
         nextHint: "Cache reads and input for the first completed request after the last native compaction. Excludes the summary request and local cuts.",
@@ -841,7 +841,7 @@ window.__ModuleLoader__.load({
               h("details", null,
                 h("summary", { ref: advanced }, icon("M9 6l6 6-6 6", 12), t("parameters")),
                 finite(data.usableWindow) && row(t("usableWindow"), tokenValue(data.usableWindow)),
-                ["local", "flat", "known_cloud", "unlisted_cloud"].includes(data.billingRegime) &&
+                ["local", "flat", "observed", "known_cloud", "unlisted_cloud"].includes(data.billingRegime) &&
                   row(t("billingRegime"), t(data.billingRegime)),
                 finite(data.foldCallCount) && row(t("foldCalls"), data.foldCallCount),
                 row(t("reuse"), policy(data.tau)),
@@ -940,7 +940,7 @@ window.__ModuleLoader__.load({
     };
     const OPTION_LABELS = {
       takeoverPresets: { true: "allPresets", false: "noPresets", list: "somePresets" },
-      billingMode: { auto: "auto", metered: "billMetered", local: "billLocal", flat: "billFlat" },
+      billingMode: { auto: "billObserved", metered: "billMetered", local: "billLocal", flat: "billFlat" },
       engineMode: { auto: "engineAuto", cloud: "engineCloud", local: "engineLocal" },
       appendOnlyReasoningGuard: { auto: "guardAuto", on: "guardOn", off: "guardOff" },
     };
@@ -1042,7 +1042,7 @@ window.__ModuleLoader__.load({
       ingressOffload: [["入站归档", "在大型工具结果进入上下文前归档原文。"], ["Archive on ingress", "Archive large tool outputs before they enter the context."]],
       ingressMinTokens: [["工具结果归档下限", "在动态阈值之上再设一个下限。默认 0，仅使用动态阈值。"], ["Additional ingress token floor", "Default 0 lets Penro calculate the threshold dynamically."]],
       penroUsableWindow: [["Penro 可用窗口上限", "留空或填 0 跟随宿主。正整数至少 4,096，只能缩小窗口。"], ["Penro window cap", "Leave blank or use 0 to follow the host. A cap of 4,096 tokens or more can only lower the limit."]],
-      billingMode: [["计费模式", "本地和包月保留 KV 缓存，仅在接近窗口上限时压缩。"], ["Billing mode", "Local and flat-rate modes preserve the KV cache until the context approaches its limit."]],
+      billingMode: [["压缩依据", "默认按窗口余量、token 数和实测缓存判断。只有选择价格优化时才使用报价。本地和包月仅在窗口压力下压缩。"], ["Compaction basis", "Use window headroom, tokens and reported cache reads by default. Only pricing mode uses rates. Local and flat-rate modes wait for window pressure."]],
       penroPreset: [["Penro 预设", "默认 latest。会话预设优先于此设置。"], ["Penro preset", "Defaults to latest. A session override takes precedence."]],
       activeWorkHysteresis: [["活跃工作触发倍率", "输入正数，默认 2。paper-v1 固定为 2。"], ["Active work hysteresis", "Enter a positive number. Defaults to 2 and is fixed at 2 for paper-v1."]],
       stageFold: [["阶段折叠", "根据缓存收益，提示折叠已完成的工作阶段。"], ["Stage folding", "Suggest folding completed stages when the cache savings justify it."]],
@@ -1103,8 +1103,8 @@ window.__ModuleLoader__.load({
       overridden: "已覆盖", reset: "恢复继承", unavailableHost: "宿主没有提供这一项配置",
       inherit: "继承 · {value}", automatic: "留空继承",
       auto: "自动", on: "开启", off: "关闭", light: "轻度", standard: "标准", custom: "自定义", multiplier: "自定义正数倍率",
-      billMetered: "按量付费", billLocal: "本地或免费", billFlat: "包月或固定费率",
-      engineAuto: "自动选择", engineCloud: "云端缓存计费", engineLocal: "纯本地", guardAuto: "自动（GPT-6.2+ / Responses / 带签名的 thinking）", guardOn: "强制开启", guardOff: "关闭",
+      billObserved: "实测缓存（默认不计价格）", billMetered: "按价格优化（按量付费）", billLocal: "本地或免费", billFlat: "包月或固定费率",
+      engineAuto: "自动选择", engineCloud: "云端", engineLocal: "纯本地", guardAuto: "自动（GPT-6.2+ / Responses / 带签名的 thinking）", guardOn: "强制开启", guardOff: "关闭",
     });
     const en = dictionary("en", {
       latest: "latest", "paper-v1": "paper-v1", experimental: "experimental",
@@ -1131,8 +1131,8 @@ window.__ModuleLoader__.load({
       overridden: "Overridden", reset: "Restore inheritance", unavailableHost: "The host does not serve this namespace",
       inherit: "Inherit · {value}", automatic: "Inherit when blank",
       auto: "Auto", on: "On", off: "Off", light: "Light", standard: "Standard", custom: "Custom", multiplier: "Custom positive multiplier",
-      billMetered: "Metered", billLocal: "Local or free", billFlat: "Flat rate or subscription",
-      engineAuto: "Auto routing", engineCloud: "Cloud cache billing", engineLocal: "Purely local", guardAuto: "Auto (GPT-6.2+ / Responses / signed thinking)", guardOn: "Force on", guardOff: "Off",
+      billObserved: "Cache usage (no pricing)", billMetered: "Optimize by price (metered)", billLocal: "Local or free", billFlat: "Flat rate or subscription",
+      engineAuto: "Auto routing", engineCloud: "Cloud", engineLocal: "Purely local", guardAuto: "Auto (GPT-6.2+ / Responses / signed thinking)", guardOn: "Force on", guardOff: "Off",
     });
 
     // Scope layout and colors to the two Live Compact form surfaces.
