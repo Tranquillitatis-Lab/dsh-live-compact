@@ -2770,20 +2770,51 @@ function assertCompactionOwner(engine, agent, session) {
 // Bind the receipt to that exact array until the durable summary is appended.
 // An explicit null distinguishes a failed backup from a legacy checkpoint.
 const officialBackupTargets = new WeakMap();
+const officialCommitGuards = new WeakMap();
 
 // Basic publishes compaction/summary synchronously, after its last stability
 // check. A listener can rebind the preset before Basic appends the checkpoint.
 // Keep the real Session identity for projections, observers and generation counts.
 function guardOfficialCommit(engine, agent, session, receipt) {
-  const descriptor = Object.getOwnPropertyDescriptor(session, "append");
-  const append = session.append;
+  let chain = officialCommitGuards.get(session);
+  if (!chain) {
+    chain = {
+      descriptor: Object.getOwnPropertyDescriptor(session, "append"),
+      append: session.append,
+      guards: [],
+    };
+    officialCommitGuards.set(session, chain);
+  }
   let id;
+  let released = false;
+  const record = { guardedAppend: null };
+  const next = () => {
+    const index = chain.guards.indexOf(record);
+    for (let i = index + 1; i < chain.guards.length; i++) return chain.guards[i].guardedAppend;
+    return chain.append;
+  };
   function release() {
-    if (session.append !== guardedAppend) return;
-    if (descriptor) Object.defineProperty(session, "append", descriptor);
-    else delete session.append;
+    if (released) return;
+    released = true;
+    const index = chain.guards.indexOf(record);
+    if (index >= 0) chain.guards.splice(index, 1);
+    if (!chain.guards.length) {
+      officialCommitGuards.delete(session);
+      if (session.append === guardedAppend) {
+        if (chain.descriptor) Object.defineProperty(session, "append", chain.descriptor);
+        else delete session.append;
+      }
+    } else if (session.append === guardedAppend) {
+      Object.defineProperty(session, "append", {
+        configurable: true,
+        writable: true,
+        value: chain.guards[chain.guards.length - 1].guardedAppend,
+      });
+    }
   }
   function guardedAppend(type, data, ...options) {
+    if (released) return chain.append.call(this, type, data, ...options);
+    const delegate = next();
     if (type === "compaction/start" && id === undefined) {
       assertCompactionOwner(engine, agent, session);
       id = data.compactionId;
@@ -2800,8 +2831,10 @@ function guardOfficialCommit(engine, agent, session, receipt) {
     }
     // Leave the close event and any later transaction to the host.
     if (type === "compaction/end" && data.compactionId === id) release();
-    return append.call(this, type, data, ...options);
+    return delegate.call(this, type, data, ...options);
   }
+  record.guardedAppend = guardedAppend;
+  chain.guards.push(record);
   Object.defineProperty(session, "append", { configurable: true, writable: true, value: guardedAppend });
   return release;
 }

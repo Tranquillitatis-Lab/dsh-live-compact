@@ -1071,3 +1071,36 @@ for (const change of ["window", "reserve"]) test("#237 dedicated summary retries
   assert.equal(await x.pressure(), null);
   assert.equal(x.calls.length, 2);
 });
+
+test("official commit guards restore append after non-LIFO completion", async (t) => {
+  const x = await setup(t, { auto: false });
+  const { engine, agent, session } = x;
+  const originalAppend = session.append;
+  let startA, startB, finishA, finishB;
+  const aStarted = new Promise((resolve) => { startA = resolve; });
+  const bStarted = new Promise((resolve) => { startB = resolve; });
+  const finishAPromise = new Promise((resolve) => { finishA = resolve; });
+  const finishBPromise = new Promise((resolve) => { finishB = resolve; });
+
+  const a = engine.trackNativeReplacement(agent, async () => {
+    session.append("compaction/start", { compactionId: "guard-a", turn: 1 });
+    startA();
+    await finishAPromise;
+    session.append("compaction/end", { compactionId: "guard-a", turn: 1 });
+  });
+  const b = engine.trackNativeReplacement(agent, async () => {
+    await aStarted;
+    session.append("compaction/start", { compactionId: "guard-b", turn: 1 });
+    startB();
+    await finishBPromise;
+    session.append("compaction/end", { compactionId: "guard-b", turn: 1 });
+  });
+
+  await bStarted;
+  finishA();
+  await a;
+  finishB();
+  await b;
+
+  assert.equal(session.append, originalAppend, "a released guard must not remain wrapped around session.append");
+});
