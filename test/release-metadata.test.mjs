@@ -71,16 +71,21 @@ test("manual dispatch defaults to a branch dry-run and live publication requires
   assert.throws(() => validateTag(event(), manifest.version + "-rc.1"), /Expected a stable package version/);
 });
 
-test("engine and peer ranges accept every tested host with ordinary npm prerelease semantics", () => {
-  const hosts = ["0.2.0-rc.2", "0.2.2-rc.1", "0.3.0-rc.2", "0.3.0-rc.3",
-    "0.3.0-rc.4", "0.3.0-rc.5", "0.4.0-alpha.1", "0.4.0-rc.1", "0.4.0",
-    "0.4.1-alpha.1", "0.4.1-alpha.2", "0.4.1", "0.4.2"];
+test("engine and peer ranges accept every tested host with DSH prerelease semantics", () => {
+  const hosts = ["0.2.0-rc.2", "0.2.0", "0.2.1", "0.2.2-rc.1", "0.2.2",
+    "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4", "0.3.0-rc.5", "0.3.0",
+    "0.4.0-alpha.1", "0.4.0-rc.1", "0.4.0", "0.4.1-alpha.1",
+    "0.4.1-alpha.2", "0.4.1", "0.4.2"];
   const ranges = [manifest.engines.dsh, ...["compaction", "compaction-basic", "llm"]
     .map((name) => manifest.peerDependencies["@deepseek-ai/dsh-" + name])];
+  const options = { includePrerelease: true };
   for (const range of ranges) {
-    for (const version of hosts) assert.equal(semver.satisfies(version, range), true, `${version}: ${range}`);
-    for (const version of ["0.2.2-rc.2", "0.4.1-alpha.0", "0.5.0-alpha.1", "0.5.0"]) {
-      assert.equal(semver.satisfies(version, range), false, "do not opt into untested prereleases: " + version);
+    for (const version of hosts) assert.equal(semver.satisfies(version, range, options), true, `${version}: ${range}`);
+    for (const version of ["0.2.0-rc.3", "0.2.1-alpha.1", "0.2.2-alpha.1", "0.2.2-rc.2",
+      "0.2.3-alpha.1", "0.3.0-alpha.1", "0.3.0-rc.1", "0.3.0-rc.6", "0.3.1-alpha.1",
+      "0.4.0-alpha.0", "0.4.0-alpha.2", "0.4.0-beta.1", "0.4.1-alpha.0", "0.4.1-alpha.3",
+      "0.4.2-rc.1", "0.4.3-alpha.1", "0.5.0-alpha.1", "0.5.0"]) {
+      assert.equal(semver.satisfies(version, range, options), false, "do not opt into untested prereleases: " + version);
     }
   }
   const schema = manifest.peerDependencies["@deepseek-ai/schemastery"];

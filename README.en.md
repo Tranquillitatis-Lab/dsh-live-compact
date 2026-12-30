@@ -32,7 +32,7 @@ Aligned with **`arXiv:2612.27532` §4.2 Table 3** (`1,000K` context window, `max
 
 ## Installation
 
-Supported DSH range is `>=0.2.0-rc.2 <0.3.0-0 || 0.2.2-rc.1 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <0.5.0-0 || >=0.4.1-alpha.1 <0.5.0-0`. DSH includes prereleases when matching this range. npm may warn about peers on later patch prereleases.
+Supported DSH range is `0.2.0-rc.2 || >=0.2.0 <0.2.1-0 || >=0.2.1 <0.2.2-0 || 0.2.2-rc.1 || >=0.2.2 <0.2.3-0 || 0.3.0-rc.2 || 0.3.0-rc.3 || 0.3.0-rc.4 || 0.3.0-rc.5 || >=0.3.0 <0.3.1-0 || 0.4.0-alpha.1 || 0.4.0-rc.1 || >=0.4.0 <0.4.1-0 || 0.4.1-alpha.1 || 0.4.1-alpha.2 || >=0.4.1 <0.4.2-0 || >=0.4.2 <0.4.3-0`. DSH includes prereleases when matching this range, so only tested prerelease builds are allowlisted.
 
 For the web profile, run
 
