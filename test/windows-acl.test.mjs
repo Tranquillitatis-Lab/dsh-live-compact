@@ -108,6 +108,28 @@ test("legacy raw and meta files each require replacement even under a confirmed 
   assert.equal(readFileSync(unrelated, "utf8"), "leave alone");
 });
 
+test("raw recovery rejects a directory before ACL tightening", (t) => {
+  const f = fixture(t);
+  ensureShadowDir(f.dir, f.access);
+  const toolCallId = "planted-directory";
+  mkdirSync(join(f.dir, rawName(toolCallId)));
+  f.actions.length = 0;
+  f.calls.length = 0;
+
+  const result = readRawToolResult({
+    dir: f.dir,
+    toolCallId,
+    access: f.access,
+    expectedDirIdentity: directoryIdentity(f.dir),
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "unreadable-file");
+  assert.equal(result.retryable, false);
+  assert.equal(f.actions.length, 0, "a directory target must be rejected before ACL work");
+  assert.equal(shadowAccessFused(), false);
+});
+
 test("read-only recovery can skip repeated ACL tightening while retaining raw/meta verification", (t) => {
   const f = fixture(t);
   ensureShadowDir(f.dir, f.access);

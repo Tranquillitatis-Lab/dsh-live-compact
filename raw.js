@@ -363,6 +363,16 @@ export function readRawToolResult({
         // (kernel openat semantics — immune to dir AND ancestor substitution).
         const readBase = join(`/proc/self/fd/${dirFd}`, base);
         if (tighten) {
+          let target;
+          try {
+            target = lstatSync(file, { bigint: true });
+          } catch (error) {
+            if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
+              return { ok: false, reason: "missing-file", toolCallId, retryable: true };
+            }
+            throw error;
+          }
+          if (!target.isFile()) return { ok: false, reason: "unreadable-file", toolCallId, retryable: false };
           ensureShadowDir(dir, access);
           if (!tightenRawPair(file, access, expectedDirIdentity))
             return { ok: false, reason: "missing-file", toolCallId, retryable: true };
@@ -405,11 +415,18 @@ export function readRawToolResult({
         }
         const ancestorsBefore = snapshotAncestorChain(dir, dirBefore);
         if (tighten) {
-          // Rotation may have retired just the raw. Never send a known-missing
-          // target to the Windows ACL runner or read a file that appears later.
-          if (process.platform === "win32" && pathDefinitelyAbsent(file)) {
-            return { ok: false, reason: "missing-file", toolCallId, retryable: true };
+          // Rotation may have retired just the raw. Reject missing and
+          // non-regular targets before invoking platform ACL tools.
+          let target;
+          try {
+            target = lstatSync(file, { bigint: true });
+          } catch (error) {
+            if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
+              return { ok: false, reason: "missing-file", toolCallId, retryable: true };
+            }
+            throw error;
           }
+          if (!target.isFile()) return { ok: false, reason: "unreadable-file", toolCallId, retryable: false };
           ensureShadowDir(dir, access);
           if (!tightenRawPair(file, access, expectedDirIdentity))
             return { ok: false, reason: "missing-file", toolCallId, retryable: true };
