@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Context } from "@deepseek-ai/cordis";
-import { loadBase, loadSchema, STOCK_ENGINE } from "../adapter.js";
+import { loadBase, loadSchema, STOCK_ENGINE, usesWindowPressure } from "../adapter.js";
 import { configSchema, engineConfig, normalizeRetryConfig, stockRetryKeys } from "../settings.js";
 import Entry, { preflightConfig } from "../shell.js";
 import Spine from "../index.js";
@@ -238,4 +238,194 @@ test("preset takeover log reports the host native retry budgets", () => {
     }
     assert.equal(line.includes("undefined"), false);
   } finally { for (const dispose of disposers.reverse()) dispose?.(); }
+});
+
+test("routePressureLimit falls back when requestHeader omits maxTokens on DSH 0.4 routes", async (t) => {
+  const shadow = mkdtempSync(join(tmpdir(), "compact-rpl-fallback-"));
+  const previous = process.env.SPINE_SHADOW_DIR;
+  process.env.SPINE_SHADOW_DIR = shadow;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SPINE_SHADOW_DIR;
+    else process.env.SPINE_SHADOW_DIR = previous;
+    rmSync(shadow, { recursive: true, force: true });
+  });
+
+  const windowPressure = await usesWindowPressure();
+  const makeFixture = ({
+    routeConfig = { provider: "opencode-go", model: "deepseek-v4.1-flash", reasoningEffort: "high" },
+    contextWindow = 1000000,
+    liveConfig = { penroUsableWindow: 450000, bigGate: 750000 },
+    preparedMaxTokens = 65536,
+    totalTokens = 235000,
+    firstCutTokens = 2000,
+    tailTokens = 54000,
+    appendOnly = false,
+  } = {}) => {
+    const decisions = [];
+    const cuts = [];
+    const events = [];
+    const surfaceNodes = [];
+    const tokenBySeq = new Map();
+    const appendEv = (type, data, tok = 0) => {
+      const seq = events.length;
+      const ev = { type, seq, data, time: Date.now() };
+      events.push(ev);
+      surfaceNodes.push(seq);
+      if (tok > 0) tokenBySeq.set(seq, tok);
+      return ev;
+    };
+    const fixedOverhead = 10000 + 500 + 200 + 300;
+    const prefixTokens = Math.max(1000, totalTokens - fixedOverhead - firstCutTokens - tailTokens);
+    appendEv("system/message", { message: { role: "system", content: [{ type: "text", text: "sys" }] } }, 10000);
+    appendEv("user/message", { message: { role: "user", content: [{ type: "text", text: "turn 1" }], source: { kind: "user" } } }, 500);
+    appendEv("assistant/message", { message: { role: "assistant", content: [{ type: "text", text: "early work" }] } }, prefixTokens);
+    appendEv("user/message", { message: { role: "user", content: [{ type: "text", text: "turn 2" }], source: { kind: "user" } } }, 200);
+    const c1CallTok = Math.floor(firstCutTokens * 0.2);
+    appendEv("assistant/message", {
+      message: { role: "assistant", content: [{ type: "tool-call", id: "call_cut_1", name: "ops_bash", arguments: '{"command":"ls"}' }] },
+    }, c1CallTok);
+    appendEv("tool/result", {
+      message: { role: "tool", toolCallId: "call_cut_1", source: { kind: "tool", callId: "call_cut_1" }, content: [{ type: "text", text: "line\n".repeat(20) }] },
+    }, firstCutTokens - c1CallTok);
+    const perTail = Math.floor(tailTokens / 3);
+    const remTail = tailTokens - perTail * 3;
+    for (let i = 0; i < 3; i++) {
+      const cid = `call_tail_${i}`;
+      const thisTail = perTail + (i === 0 ? remTail : 0);
+      appendEv("assistant/message", {
+        message: { role: "assistant", content: [{ type: "tool-call", id: cid, name: "ops_bash", arguments: `{"command":"step ${i}"}` }] },
+      }, 300);
+      appendEv("tool/result", {
+        message: { role: "tool", toolCallId: cid, source: { kind: "tool", callId: cid }, content: [{ type: "text", text: `tail ${i}` }] },
+      }, thisTail - 300);
+    }
+    appendEv("assistant/message", { message: { role: "assistant", content: [{ type: "text", text: "done" }] } }, 300);
+
+    const session = {
+      id: `rpl-${Math.random().toString(36).slice(2, 8)}`,
+      inheritedEventCount: 0,
+      get seq() { return events.length; },
+      surface: { get nodes() { return surfaceNodes; }, contentGeneration: 1, replaceGeneration: 1 },
+      eventAt: (seq) => events[seq],
+      snapshotEvents: () => events.slice(),
+      deriveEventMessage: (ev) => ev?.data?.message,
+      requestHeader: () => ({ config: routeConfig }),
+      requestContext: () => ({ provider: routeConfig.provider, model: routeConfig.model, contextWindow }),
+      append(type, data, opts = {}) {
+        const seq = events.length;
+        const ev = { type, seq, data, surfaceOp: opts.surfaceOp };
+        events.push(ev);
+        if (opts.surfaceOp === "append") surfaceNodes.push(seq);
+        else if (opts.surfaceOp?.op === "replace") {
+          const sIdx = surfaceNodes.indexOf(opts.surfaceOp.startSeq);
+          const eIdx = surfaceNodes.indexOf(opts.surfaceOp.endSeq);
+          surfaceNodes.splice(sIdx, eIdx - sIdx + 1, seq);
+        }
+        return ev;
+      },
+    };
+    const agent = {
+      session,
+      model: { current: () => ({ provider: routeConfig.provider, model: routeConfig.model }) },
+      runMaintenance: async (job) => job(new AbortController().signal),
+    };
+    const engine = Object.create(Spine.prototype);
+    engine.config = { auto: true, thresholdRatio: 0.8, headroomTokens: 65536, retainTokens: 8192, maxTokens: 65536, minSummaryTokens: 16384 };
+    engine.liveConfig = { ...liveConfig };
+    engine.disposed = false;
+    engine.catalogCache = [{ id: routeConfig.provider, baseUrl: "https://api.example.com/v1" }];
+    engine.rawSeen = new Map();
+    engine.permanentRawRefusals = new Set();
+    engine.pendingCuts = new Set();
+    engine.sessionState = new Map();
+    engine.hostService = () => null;
+    engine.standDown = () => false;
+    engine.appendOnlyGuard = () => appendOnly;
+    engine.recordDecision = (_st, entry) => { decisions.push(entry); return true; };
+    engine.recordCut = (_st, entry) => { cuts.push(entry); };
+    engine.providerRoute = () => ({ provider: routeConfig.provider, model: routeConfig.model, baseURL: "https://api.example.com/v1" });
+    engine.accountLaunchURL = () => "";
+    engine.catalogProviders = () => engine.catalogCache;
+    engine.ctx = {
+      compaction: engine,
+      logger: { warn() {}, info() {}, debug() {} },
+      sessions: { flush: async () => {} },
+      tokenMeter: {
+        estimateMessage: (m) => Math.max(10, Math.ceil(JSON.stringify(m?.content ?? m ?? "").length / 4)),
+        measure(s) {
+          const nodes = s.surface.nodes.map((seq) => ({ seq, tokens: tokenBySeq.get(seq) ?? 100 }));
+          return { nodes, totalTokens: nodes.reduce((a, b) => a + b.tokens, 0) };
+        },
+      },
+    };
+    engine.stateFor = () => {
+      let st = engine.sessionState.get(session.id);
+      if (!st) {
+        st = {
+          key: session.id, enabled: true, frozen: false,
+          turnBase: totalTokens - 10000, maxTurnGrowth: 10000,
+          penro: preparedMaxTokens != null
+            ? { configureOptions: { provider: routeConfig.provider, model: routeConfig.model, maxTokens: preparedMaxTokens }, defersLocalCut: false, foldPaused: () => false }
+            : undefined,
+        };
+        engine.sessionState.set(session.id, st);
+      }
+      return st;
+    };
+    if (preparedMaxTokens != null) engine.stateFor();
+    return { engine, agent, decisions, cuts };
+  };
+
+  // 1) Guarded ingress (request != null) stays strictly fail-closed when route omits maxTokens
+  {
+    const { engine, agent } = makeFixture({ appendOnly: true, totalTokens: 799999, preparedMaxTokens: 65536 });
+    const req = { provider: "opencode-go", model: "deepseek-v4.1-flash", contextWindow: 1000000, maxTokens: 65536 };
+    assert.equal(engine.avoidsGuardedPressure(agent, req, 1, 0), false);
+  }
+
+  // 2) Explicit route.maxTokens mismatch with request.maxTokens still fails closed
+  {
+    const { engine, agent } = makeFixture({
+      routeConfig: { provider: "opencode-go", model: "deepseek-v4.1-flash", maxTokens: 8192 },
+      appendOnly: true,
+      totalTokens: 795000,
+    });
+    const mismatch = { provider: "opencode-go", model: "deepseek-v4.1-flash", contextWindow: 1000000, maxTokens: 65536 };
+    assert.equal(engine.avoidsGuardedPressure(agent, mismatch, 10000, 1000), false);
+  }
+
+  // 3) Turn-end maintenance (request == null) with omitted route.maxTokens:
+  //    - with prepared reserve (all DSH versions) restores maxRewriteRatio=8 & blocks 36:1 low-gain cut
+  //    - bare (no prepared reserve) restores maxRewriteRatio=8 on DSH 0.4 and stays fail-closed on 0.2/0.3
+  {
+    const withPrepared = makeFixture({ totalTokens: 235000, firstCutTokens: 2000, tailTokens: 54000, preparedMaxTokens: 65536 });
+    await withPrepared.engine.finishTurn(withPrepared.agent, undefined, { skipCapture: true, stoppingTurn: 1 });
+    const engP = withPrepared.decisions.find((d) => d.phase === "engine" && d.trigger === "turn-end");
+    assert.equal(engP?.maxRewriteRatio, 8);
+    assert.equal(engP?.gainGuardReason, "cache-rewrite");
+    assert.equal(withPrepared.cuts.length, 0);
+
+    const bare = makeFixture({ totalTokens: 235000, firstCutTokens: 2000, tailTokens: 54000, preparedMaxTokens: null });
+    await bare.engine.finishTurn(bare.agent, undefined, { skipCapture: true, stoppingTurn: 1 });
+    const engB = bare.decisions.find((d) => d.phase === "engine" && d.trigger === "turn-end");
+    assert.equal(engB?.maxRewriteRatio, windowPressure ? 8 : 0);
+    assert.equal(engB?.gainGuardReason, windowPressure ? "cache-rewrite" : "disabled");
+  }
+
+  // 4) Turn-end explicit turnEndMinGain & near-bigGate emergency lift
+  {
+    const explicitGain = makeFixture({
+      totalTokens: 235000, firstCutTokens: 4000, tailTokens: 54000, preparedMaxTokens: 65536,
+      liveConfig: { penroUsableWindow: 450000, bigGate: 750000, turnEndMinGain: 12000 },
+    });
+    await explicitGain.engine.finishTurn(explicitGain.agent, undefined, { skipCapture: true, stoppingTurn: 1 });
+    const eng2 = explicitGain.decisions.find((d) => d.phase === "engine" && d.trigger === "turn-end");
+    assert.equal(eng2?.effectiveTurnEndMinGain, 12000);
+    assert.equal(eng2?.gainGuardReason, "cloud");
+
+    const nearGate = makeFixture({ totalTokens: 700000, firstCutTokens: 2000, tailTokens: 54000, preparedMaxTokens: 65536 });
+    await nearGate.engine.finishTurn(nearGate.agent, undefined, { skipCapture: true, stoppingTurn: 1 });
+    const eng3 = nearGate.decisions.find((d) => d.phase === "engine" && d.trigger === "turn-end");
+    assert.equal(eng3?.maxRewriteRatio, 0);
+  }
 });
