@@ -4,8 +4,8 @@
  * Every upstream DSH dependency belongs in this file, including future ones.
  */
 
-import { realpathSync, statSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { createRequire, registerHooks } from "node:module";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -105,19 +105,70 @@ function resolveFromDesktop(name, anchor, modulesDir = join(dirname(anchor), "no
   return resolved;
 }
 
+// Agent Loop brands requests in a module-private WeakSet. A pnpm peer in the
+// profile may have identical code and still not recognize the host object.
+export function agentLoopMarkers(packages, fallback, logger) {
+  if (process.versions.electron) return fallback;
+  try {
+    const dir = packages?.resolution?.profileDir;
+    if (typeof dir !== "string" || !isAbsolute(dir) || typeof packages.packageOf !== "function") return fallback;
+    const root = pathToFileURL(join(dir, "cordis.yml")).href;
+    const loop = packages.packageOf("@deepseek-ai/dsh-agent-loop", root);
+    if (typeof loop?.manifestPath !== "string" || !isAbsolute(loop.manifestPath)) return fallback;
+    // Both parents can resolve different ESM instances. Keep each brand
+    // paired with its own writer, including the logical Windows spelling.
+    const manifests = new Set([loop.manifestPath]);
+    try { manifests.add(realpathSync(loop.manifestPath)); } catch {}
+    const peers = new Map();
+    for (const manifest of manifests) {
+      try {
+        const fromLoop = createRequire(manifest);
+        const entry = fromLoop.resolve("@deepseek-ai/dsh-llm", { conditions: new Set(["node", "import"]) });
+        if (peers.has(entry)) continue;
+        const { isAgentLoopRequest, markAgentLoopRequest } = fromLoop(entry);
+        if (typeof isAgentLoopRequest === "function" && typeof markAgentLoopRequest === "function")
+          peers.set(entry, { isAgentLoopRequest, markAgentLoopRequest });
+      } catch { /* The other parent may still supply a complete pair. */ }
+    }
+    if (!peers.size) throw Error("missing Agent Loop request markers");
+    const pairs = [...peers.values()];
+    return pairs.length === 1 ? pairs[0] : { ...pairs[0], pairs };
+  } catch (error) {
+    logger?.warn?.("Live Compact: Agent Loop markers unavailable; keeping the original identity check (" +
+      (error?.code ?? "unavailable") + ")");
+    return fallback;
+  }
+}
+
 function canUseEntryRuntime() {
   return Boolean(process.versions.electron)
     && !(process.type === "browser" && !process.defaultApp);
 }
 
-async function loadHostDependency(name, loadProfileDependency) {
+function desktopDependency(name) {
   if (canUseEntryRuntime()) {
     const runtime = entryRuntimeRoot();
-    if (runtime) return import(resolveFromDesktop(name, runtime.anchor, runtime.modules));
+    if (runtime) return resolveFromDesktop(name, runtime.anchor, runtime.modules);
   }
   const manifest = desktopRuntimeManifest();
-  if (manifest) return import(resolveFromDesktop(name, manifest));
-  return loadProfileDependency();
+  if (manifest) return resolveFromDesktop(name, manifest);
+}
+
+async function loadHostDependency(name, loadProfileDependency) {
+  const url = desktopDependency(name);
+  return url ? import(url) : loadProfileDependency();
+}
+
+// Basic 0.4 RC no longer subtracts completion tokens at the pressure
+// boundary. Read the same peer as loadBase(), even in a desktop profile
+// with an older private copy. Older hosts may not export their manifest.
+export function usesWindowPressure() {
+  try {
+    const id = STOCK_ENGINE + "/package.json";
+    const url = desktopDependency(id) ?? import.meta.resolve(id);
+    const { version } = JSON.parse(readFileSync(new URL(url), "utf8"));
+    return /^0\.4\.(?:0(?:-rc\.[1-9]\d*)?|[1-9]\d*(?:-[0-9A-Za-z.-]+)?)(?:\+[\w.-]+)?$/.test(version);
+  } catch { return false; }
 }
 
 export const loadBase = () => loadHostDependency(STOCK_ENGINE, () => import("@deepseek-ai/dsh-compaction-basic"));

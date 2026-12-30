@@ -5,7 +5,7 @@ const legacyReaders = new Set([
   "ops_inspect_local_file", "ops_read_files", "ops_read_table", "ops_read_docx", "ops_read_pdf",
 ]);
 
-function weakToken(value) {
+export function weakToken(value) {
   return value != null && (typeof value === "object" ||
     (typeof value === "symbol" && Symbol.keyFor(value) === undefined));
 }
@@ -32,7 +32,12 @@ function declaredKind(definition, args) {
 
 function ingressHint(meta) {
   const hint = meta?.liveCompact?.ingress;
-  return hint === undefined ? undefined : hint === "read";
+  const op = meta?.toolOperation;
+  if (hint !== undefined && hint !== "read") return false;
+  if (op === undefined) return hint === "read" ? true : undefined;
+  // Unknown revisions, incomplete records and non-content responses do not inherit a name fallback.
+  return op !== null && typeof op === "object" && !Array.isArray(op) && op.version === 1 &&
+    op.operation === "read" && op.mutates === false && op.resultKind === "content";
 }
 
 function operation(exec, result) {
@@ -113,7 +118,9 @@ export function readIngress(exec, result, dispatches, sources) {
   for (const { type, data } of dispatches) {
     const { name, subCallId: id } = data;
     const hint = type === "tool/ptc-dispatch" ? ingressHint(data.meta) : undefined;
-    if (hint === false) return false;
+    if (typeof name !== "string" || !name.trim() || hint === false) return false;
+    // A failed dispatch cannot substantiate a new positive result hint.
+    if (hint === true && (data.isError || data.error)) return false;
     if (typeof id !== "string" || !id) {
       if (!legacyReaders.has(name)) return false;
       continue;

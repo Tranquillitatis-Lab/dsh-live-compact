@@ -4,6 +4,7 @@ import Entry, { preflightConfig } from "../shell.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createAssistantMessage, createToolResultMessage } from "@deepseek-ai/dsh-llm";
+import { usesWindowPressure } from "../adapter.js";
 import { appendOnlyReason } from "../penro-route.js";
 import { outerCall, setup } from "./helpers/hybrid.mjs";
 
@@ -262,8 +263,11 @@ test("the pressure exception needs a protected route and room for the complete p
 
 test("a model-specific headroom limit can trigger guarded ingress before the ratio", async t => {
   const policy = { provider: guarded.provider, model: guarded.model, headroomTokens: 91808 };
-  const x = await nearPressure(t, { input: 697000, window: 800000, config: { thresholdRatio: 0.95, modelPolicies: [policy] } });
-  assert.ok((await x.ingress()).content); // 800000 - 8192 - 91808 = 700000
+  // RC subtracts headroom from the window; earlier versions also reserve 8192 for completion.
+  const line = usesWindowPressure() ? 708192 : 700000;
+  const config = { thresholdRatio: 0.95, modelPolicies: [policy] };
+  const x = await nearPressure(t, { input: line - 3000, window: 800000, config });
+  assert.ok((await x.ingress()).content);
 });
 
 test("guarded ingress respects user limits, errors, reads, attachments and existing archives", async t => {
@@ -300,6 +304,13 @@ test("only completed, successful PTC searches qualify for the pressure exception
     dispatch(id, name, settled, error);
     assert.equal((await x.ingress(id, "run_code")).content, undefined);
   }
+  for (const id of ["duplicate", "reused", "mismatch"]) {
+    dispatch(id, "grep", id === "reused");
+    if (id === "mismatch") x.append("tool/ptc-dispatch", { rootCallId: id, parentCallId: id,
+      subCallId: id + ":ptc:1", name: "glob", isError: false, content: [] });
+    else dispatch(id, "grep", true);
+    assert.equal((await x.ingress(id, "run_code")).content, undefined);
+  }
   dispatch(x.id, "grep", true);
   assert.ok((await x.ingress(x.id, "run_code")).content);
 });
@@ -328,7 +339,7 @@ test("prepared request protects a delayed commit before its durable header catch
 });
 
 const responses = { provider: "magpie-responses", model: "project/gpt-6.3" };
-const replayConfig = { appendOnlyReasoningGuard: "auto", statelessResponsesRoutes: [responses] };
+const replayConfig = { bigGate: 100000, appendOnlyReasoningGuard: "auto", statelessResponsesRoutes: [responses] };
 
 async function replayFixture(t, config = replayConfig) {
   const x = await setup(t, config);
@@ -490,4 +501,42 @@ test("revoking the route declaration during a pending L2 commit leaves the origi
   assert.ok(reached);
   assert.equal(x.session.seq, before);
   assert.ok(x.engine.appendOnlyGuard(x.agent));
+});
+
+test("#194 protected ingress archives only when the preview avoids the adjusted pressure line", async t => {
+  // Before RC the adjusted headroom binds at 113900; on RC the 80% ratio binds at 209600.
+  const line = usesWindowPressure() ? 209600 : 113900;
+  const preview = 650;
+  const cases = new Set([67000, 112000, line - 4001, line - 4000, line - 801, line - 800,
+    line - preview - 1, line - preview]);
+  for (const used of cases) await t.test(String(used), async t => {
+    const x = await nearPressure(t, { input: used, window: 262000, route: { ...guarded, maxTokens: 128000 },
+      config: { headroomTokens: undefined, appendOnlyReasoningGuard: "on" } });
+    const measure = x.meter.measure.bind(x.meter);
+    t.mock.method(x.meter, "measure", (...args) => ({ ...measure(...args), totalTokens: used }));
+    t.mock.method(x.controller(), "estimate", text => text === buildLog ? 4000 : preview);
+    // An expected re-read makes ordinary cost-based offload unattractive.
+    t.mock.method(x.controller().policy, "getOffloadPrior", () => 1);
+    const pressure = t.mock.method(x.engine, "avoidsGuardedPressure");
+    const result = await x.ingress();
+    assert.equal(pressure.mock.callCount(), 1);
+    assert.equal(pressure.mock.calls[0].arguments[3], preview);
+    const crosses = used + 4000 >= line && used + preview < line;
+    assert.equal(pressure.mock.calls[0].result, crosses);
+    if (!crosses) assert.equal(result.content, undefined);
+    else assert.match(result.content[0].text, /shadow:ingress:build/);
+    assert.equal(x.engine.stateFor(x.agent).ingressOffloadCount ?? 0, crosses ? 1 : 0);
+  });
+});
+
+test("#194 protected pressure cannot override the modern preview limit", async t => {
+  const used = (usesWindowPressure() ? 209600 : 113900) - 801;
+  const x = await nearPressure(t, { input: used, window: 262000, route: { ...guarded, maxTokens: 128000 },
+    config: { headroomTokens: undefined, appendOnlyReasoningGuard: "on" } });
+  // Even the compact excerpt is too expensive, though 800 would avoid pressure.
+  t.mock.method(x.controller(), "estimate", text => text === buildLog ? 4000 : 800);
+  const pressure = t.mock.method(x.engine, "avoidsGuardedPressure");
+  assert.equal((await x.ingress()).content, undefined);
+  assert.equal(pressure.mock.callCount(), 0);
+  assert.equal(x.engine.stateFor(x.agent).ingressOffloadCount ?? 0, 0);
 });

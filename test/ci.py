@@ -18,7 +18,10 @@ HOST = {
     "0.3.0-rc.4": ("4.2.1", "1.2.1", "1.2.1", "1.2.1", "3.20.1"),
     "0.3.0-rc.5": ("4.2.1", "1.2.1", "1.2.1", "1.2.1", "3.20.1"),
     "0.4.0-alpha.1": ("4.2.2-alpha.3", "1.2.2-alpha.3", "1.2.2-alpha.3", "1.2.2-alpha.3", "3.20.2-alpha.3"),
+    "0.4.0-rc.1": ("4.3.0", "1.3.0", "1.3.0", "1.3.0", "3.21.0"),
+    "0.4.1-alpha.1": ("4.3.1-alpha.1", "1.3.1-alpha.1", "1.3.1-alpha.1", "1.3.1-alpha.1", "3.21.1-alpha.1"),
 }
+DOCK_HOSTS = {"0.3.0-rc.5", "0.4.0-alpha.1", "0.4.0-rc.1", "0.4.1-alpha.1"}
 
 
 def peers(version):
@@ -30,6 +33,8 @@ def peers(version):
     modules += """ptc-runtime ptc-runtime-node sandbox sandbox-policy fs subprocess
         subprocess-local http-proxy session-persistence session-persistence-jsonl
         session-format-catalog""".split()
+    if version == "0.3.0-rc.4":
+        modules += ["agent-loop", "tool-registry-native"]
     if version == "0.2.2-rc.1":
         modules += ["tool-executor-ptc", "working-directory"]
     if version == "0.2.0-rc.2":
@@ -40,10 +45,12 @@ def peers(version):
             launch-environment llm-retry settings timeout typert-protocol user-approval""".split()
     if version.startswith(("0.3.", "0.4.")):
         modules += """session-store session-data tool-todo tool-registry-ptc working-directory""".split()
-    if version in ("0.3.0-rc.5", "0.4.0-alpha.1"):
+    if version in DOCK_HOSTS:
         modules += ["host-webserver", "client-ui-conversation"]
     versions.update({"dsh-" + name: version for name in modules})
-    return ["@deepseek-ai/" + name + "@" + v for name, v in versions.items()] + ["js-yaml@4", "react@19"]
+    return ["@deepseek-ai/" + name + "@" + v for name, v in versions.items()] + [
+        "js-yaml@4.3.3", "semver@7.8.6", "react@19",
+    ]
 
 
 def run(root, *command, capture=False):
@@ -55,6 +62,8 @@ def run(root, *command, capture=False):
 def check(root, version):
     (root / "package.json").write_text('{"private":true}', encoding="utf-8")
     os.environ["SPINE_SHADOW_DIR"] = str(root / "shadow")
+    # Historical host fixtures have incomplete upstream peer metadata. Validate
+    # this plugin's peers independently against each installed host below.
     args = ["install", "--no-audit", "--no-fund", "--no-save", "--no-package-lock",
             "--legacy-peer-deps", "--registry=https://registry.npmjs.org", *peers(version)]
     compat = version == "0.2.2-rc.1"
@@ -83,6 +92,7 @@ def check(root, version):
             raise ValueError("packed file mismatch: " + path)
     print("Verified packed files:", len(pack["files"]), flush=True)
     shutil.copytree(REPO / "test", package / "test")
+    run(package, "node", "--test", "test/peer-dependencies.test.mjs")
     cli = root / "node_modules/.bin" / ("dsh-live-compact.cmd" if os.name == "nt" else "dsh-live-compact")
     os.environ["SPINE_SHADOW_DIR"] = str(root / "empty")
     if run(root, str(cli), "--version", capture=True).strip() != pack["version"]:
@@ -93,8 +103,11 @@ def check(root, version):
     run(package, NPM, "run", "test:penro")
     run(package, NPM, "run", "test:release124")
     run(package, NPM, "run", "test:release131")
+    run(package, NPM, "run", "test:release133")
+    if version == "0.3.0-rc.4":
+        run(package, NPM, "run", "test:evidence")
     if version.startswith(("0.3.", "0.4.")):
-        if version in ("0.3.0-rc.5", "0.4.0-alpha.1"):
+        if version in DOCK_HOSTS:
             run(package, "node", "test/ci-dock.mjs", version)
         run(package, NPM, "run", "test:compat03")
         run(package, NPM, "run", "test:issue104")

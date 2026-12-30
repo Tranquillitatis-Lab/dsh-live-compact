@@ -11,6 +11,7 @@ import { basename, dirname, join, parse, resolve } from "node:path";
 import {
   acquireExclusiveClaimChain,
   claimSharedSessionOwner,
+  registerShadowParticipant,
   clearLinklessMarker,
   clearStrandedWxi,
   directoryIdentity,
@@ -324,9 +325,26 @@ function snapshotAncestorChain(dir, dirStat) {
   return [...byPath.values()];
 }
 
+// Both members of the pair can disappear between discovery and either
+// Windows ACL probe. Only beforeAcl can confirm absence under this parent.
+function tightenRawPair(file, access, rawParentId) {
+  if (tightenShadow(file, "file", { ...access, rawParentId }) === false) return false;
+  const meta = `${file}.meta.json`;
+  const absent = pathDefinitelyAbsent(meta);
+  if (absent && ((access.platform ?? process.platform) !== "win32" || access.runner)) return true;
+  // Even a first-probe miss needs beforeAcl's parent check on Windows.
+  // Do not read a sidecar that appeared only after that miss.
+  const secured = tightenShadow(meta, "file", {
+    ...access, rawParentId, allowSharedFileDisplacement: !isShadowRootOwned(),
+  });
+  return secured !== false && !absent;
+}
+
 // Restart recovery is read-only: never manufacture an original from the surface.
 // Resolve only the requested ID, with the same permissions/meta checks as capture.
-export function readRawToolResult({ dir, toolCallId, access = {}, tighten = true, expectedDirIdentity = "", includeText = false }) {
+export function readRawToolResult({
+  dir, toolCallId, access = {}, tighten = true, expectedDirIdentity = "", includeText = false, eventText,
+}) {
   const base = rawName(toolCallId);
   const file = join(dir, base);
   if (expectedDirIdentity) {
@@ -346,13 +364,8 @@ export function readRawToolResult({ dir, toolCallId, access = {}, tighten = true
         const readBase = join(`/proc/self/fd/${dirFd}`, base);
         if (tighten) {
           ensureShadowDir(dir, access);
-          tightenShadow(file, "file", access);
-          if (!pathDefinitelyAbsent(`${file}.meta.json`)) {
-            tightenShadow(`${file}.meta.json`, "file", {
-              ...access,
-              allowSharedFileDisplacement: !isShadowRootOwned(),
-            });
-          }
+          if (!tightenRawPair(file, access, expectedDirIdentity))
+            return { ok: false, reason: "missing-file", toolCallId, retryable: true };
         }
         const result = readExistingSafe(readBase, toolCallId, { includeText });
         if (result.ok) return { ...result, path: file };
@@ -370,10 +383,12 @@ export function readRawToolResult({ dir, toolCallId, access = {}, tighten = true
     // macOS/BSD & Windows: snapshot BOTH lexical and physical canonical
     // ancestor chains before opening raw & meta once via O_NOFOLLOW|O_NONBLOCK.
     // Any identity change on ANY ancestor, or ctimeNs change on dir or
-    // shadowRoot, immediately throws ESHADOWACCESS. Any ctimeNs change on a
-    // higher ancestor (e.g. tmpdir) discards the read completely and retries at
-    // most once so an ancestor A->B->A substitution can never be trusted.
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    // shadowRoot, immediately throws ESHADOWACCESS. Discard every read during
+    // higher ancestor churn (e.g. other activity in tmpdir). Only explicit recall
+    // bound to the exact tool event may spend one extra attempt on a fresh snapshot.
+    const eventBound = includeText && typeof eventText === "string";
+    const attempts = eventBound ? 3 : 2;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
       let dirFd = null;
       try {
         let dirBefore;
@@ -390,14 +405,14 @@ export function readRawToolResult({ dir, toolCallId, access = {}, tighten = true
         }
         const ancestorsBefore = snapshotAncestorChain(dir, dirBefore);
         if (tighten) {
-          ensureShadowDir(dir, access);
-          tightenShadow(file, "file", access);
-          if (!pathDefinitelyAbsent(`${file}.meta.json`)) {
-            tightenShadow(`${file}.meta.json`, "file", {
-              ...access,
-              allowSharedFileDisplacement: !isShadowRootOwned(),
-            });
+          // Rotation may have retired just the raw. Never send a known-missing
+          // target to the Windows ACL runner or read a file that appears later.
+          if (process.platform === "win32" && pathDefinitelyAbsent(file)) {
+            return { ok: false, reason: "missing-file", toolCallId, retryable: true };
           }
+          ensureShadowDir(dir, access);
+          if (!tightenRawPair(file, access, expectedDirIdentity))
+            return { ok: false, reason: "missing-file", toolCallId, retryable: true };
         }
         const result = readExistingSafe(file, toolCallId, { includeText });
         let higherAncestorTouched = false;
@@ -429,7 +444,7 @@ export function readRawToolResult({ dir, toolCallId, access = {}, tighten = true
           }
         }
         if (higherAncestorTouched) {
-          if (attempt === 0) continue;
+          if (attempt + 1 < attempts && (!eventBound || (result.ok && result.text === eventText))) continue;
           throw Object.assign(new Error("spine: shadow ancestor changed during recovery read"), { code: "ESHADOWACCESS", step: "dir" });
         }
         return result;
@@ -445,8 +460,9 @@ export function readRawToolResult({ dir, toolCallId, access = {}, tighten = true
     }
   }
   if (tighten) {
-    let preInfo;
+    let preInfo, rawParentId;
     try {
+      if ((access.platform ?? process.platform) === "win32") rawParentId = directoryIdentity(dir);
       preInfo = lstatSync(file, { bigint: true });
     } catch (error) {
       if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
@@ -463,13 +479,8 @@ export function readRawToolResult({ dir, toolCallId, access = {}, tighten = true
       return { ok: false, reason: "unreadable-file", toolCallId, retryable: false };
     }
     ensureShadowDir(dir, access);
-    tightenShadow(file, "file", access);
-    if (!pathDefinitelyAbsent(`${file}.meta.json`)) {
-      tightenShadow(`${file}.meta.json`, "file", {
-        ...access,
-        allowSharedFileDisplacement: !isShadowRootOwned(),
-      });
-    }
+    if (!tightenRawPair(file, access, rawParentId))
+      return { ok: false, reason: "missing-file", toolCallId, retryable: true };
   }
   return readExistingSafe(file, toolCallId, { includeText });
 }
@@ -1063,7 +1074,10 @@ function captureToolResultLocked({
       if (pathDefinitelyAbsent(file)) {
         return { ok: false, reason: "missing-file", toolCallId, retryable: true };
       }
-      if (!isShadowRootOwned() && pathDefinitelyAbsent(metaPath)) {
+      // EEXIST means another writer published the body, even if we own
+      // the rotation lock. A first miss is a publication race. Do not let
+      // Windows ACL recovery classify it as loss of the whole pair.
+      if (pathDefinitelyAbsent(metaPath)) {
         return { ok: false, reason: "missing-meta", toolCallId, retryable: true };
       }
       const existing = readProtectedExisting();
@@ -1097,6 +1111,7 @@ function captureOwnedToolResultLocked(options) {
   const { dir, access = {}, root } = options;
   const owner = join(dir, "owner");
   if (!isShadowRootOwned()) {
+    registerShadowParticipant(dir);
     // Under a non-exclusive shared guard, run captureToolResult BEFORE touching
     // owner so a contending EEXIST loser never overwrites the winner's session
     // PID, and serialize dead-owner takeover via an exclusive per-inode claim.

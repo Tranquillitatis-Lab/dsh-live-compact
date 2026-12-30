@@ -16,7 +16,7 @@ test("#139 config wins over env, including explicit auto", () => {
 });
 
 async function run(t, config, usage, window = 256000) {
-  const x = await setup(t, config);
+  const x = await setup(t, { billingMode: "metered", auto: true, minTokens: 20000, bigGate: 256000, ...config });
   delete x.engine.engineFor;
   Object.assign(x.agent.options, { maxTokens: 8192, baseURL: "http://127.0.0.1:8080/v1" });
   x.begin("prior context\n".repeat(11000));
@@ -62,7 +62,7 @@ test("#139 explicit gain applies on local and never defeats pressure", async t =
   assert.equal(urgent.row.effectiveTurnEndMinGain, 0);
   assert.ok(urgent.committed);
   const disabled = await run(t, { turnEndMinGain: 0 }, { cacheReadTokens: 0 });
-  assert.equal(disabled.row.cacheEconomicsActive, false);
+  assert.equal(disabled.row.cacheEconomicsActive, true); // Metered proxy, even before a cache hit.
   assert.equal(disabled.row.gainGuardReason, "disabled");
   assert.ok(disabled.committed);
   const forced = await run(t, { engineMode: "cloud" });

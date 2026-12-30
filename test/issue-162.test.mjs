@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createAssistantMessage } from "@deepseek-ai/dsh-llm";
 import { resolveEngine } from "../plan.js";
 import { resolvePriceRates } from "../penro-rates.js";
 import { setup } from "./helpers/hybrid.mjs";
@@ -21,19 +22,22 @@ test("#162 bridge families use cloud economics without a URL, respecting explici
 });
 
 test("#162 Gemini aliases use family estimates only when host pricing is absent", () => {
-  for (const id of ["gemini-helium", "gemini-pro-orchestrator-neon", "gemini-4-pro-preview", "gemini-4-flash-001"]) {
+  for (const id of ["gemini-helium", "gemini-pro-orchestrator-neon", "gemini-4-pro-001", "gemini-4-flash-001"]) {
     const rates = resolvePriceRates("bridge/" + id);
     assert.deepEqual(rates, resolvePriceRates(id.includes("flash") ? "gemini-2.5-flash" : "gemini-2.5-pro"));
     assert.deepEqual(resolvePriceRates(id, null, { input: 4, cacheRead: 2, output: 7 }), [4, 2, 7]);
   }
 });
 
-async function batch(t, { provider = "antigravity", config, usage, interrupted, window = 1000000, tail = 6500, prior = 11000, growth = 0 } = {}) {
-  const x = await setup(t, config);
+async function batch(t, { provider = "antigravity", config, usage, interrupted, window = 1000000, tail = 6500, prior = 11000, growth = 0, extraBetween = null } = {}) {
+  // Isolate the rewrite guard on an admitted metered batch, including
+  // local-transport proxies and the explicit no-budget scenario.
+  const x = await setup(t, { auto: true, minTokens: 20000, billingMode: "metered", ...config });
   delete x.engine.engineFor;
   Object.assign(x.agent.options, { provider, model: "gemini-helium", maxTokens: 8192 });
   x.begin("prior context\n".repeat(prior));
   x.round("small", "ok\n".repeat(1500));
+  if (extraBetween) extraBetween(x);
   for (let i = 0; i < 3; i++) x.round("recent" + i, "recent data\n".repeat(tail));
   x.end();
   x.capture();
@@ -46,7 +50,15 @@ async function batch(t, { provider = "antigravity", config, usage, interrupted, 
   const writes = t.mock.method(x.engine, "saveShadowBodyAsync");
   await x.engine.finishTurn(x.agent, events, { skipCapture: true });
   const engine = rows.find(r => r.phase === "engine");
-  assert.ok(engine);
+  const above = rows.find(r => r.reason === "above-big-gate");
+  if (above) {
+    assert.equal(above.usableWindow, above.bigGate);
+    assert.ok(above.totalTokens >= above.bigGate);
+    assert.deepEqual([...x.session.surface.nodes], before);
+    assert.equal(writes.mock.callCount(), 0);
+    return { above };
+  }
+  assert.ok(engine, JSON.stringify(rows));
   assert.equal(x.engine.engineFor(x.agent).engine, engine.engine);
   const skip = rows.find(r => r.reason === "turn-end-low-gain");
   if (skip) {
@@ -84,8 +96,12 @@ test("#162 explicit floor including zero and pressure take precedence over autom
     assert.ok((await batch(t, { config })).committed);
   }
   assert.ok((await batch(t, { config: { turnEndMinGain: 2000 } })).skip);
-  assert.ok((await batch(t, { window: 85000 })).committed);
-  assert.ok((await batch(t, { config: { thresholdRatio: 0.08 } })).committed);
+  // Pressure inside the budget lifts deferral. At or above the host
+  // limit the adaptive L2 gate leaves the operation to native compaction.
+  const near = await batch(t, { config: { thresholdRatio: 0.105 } });
+  assert.ok(near.committed);
+  assert.ok((await batch(t, { window: 85000 })).above);
+  assert.ok((await batch(t, { config: { thresholdRatio: 0.08 } })).above);
 });
 
 test("#162 without a route budget only non-urgent cached turns defer", async t => {
@@ -96,4 +112,87 @@ test("#162 without a route budget only non-urgent cached turns defer", async t =
   assert.ok((await batch(t, { ...small, provider: "custom", usage: { cacheWriteTokens: 1 } })).skip);
   const forced = await batch(t, { ...small, config: { engineMode: "local" } });
   assert.equal(forced.engine.maxRewriteRatio, 0);
+});
+
+test("#162 rewrite ratio guard still defers when residual tail >= chunkMin causes priceOpening to return null", async t => {
+  const extraAssistant = (x) => {
+    const pair = x.nextStep();
+    x.append("step/start", pair);
+    x.append("assistant/message", {
+      ...pair,
+      stream: [],
+      message: createAssistantMessage({
+        source: x.agent.options,
+        content: [{ type: "text", text: "intermediate summary\n".repeat(400) }],
+      }),
+    }, { surfaceOp: "append" });
+    x.append("step/end", pair);
+  };
+  const { engine, skip, committed } = await batch(t, { tail: 36000, extraBetween: extraAssistant });
+  assert.equal(engine.maxRewriteRatio, 8);
+  assert.ok(skip, "residual tail >= chunkMin must not bypass maxRewriteRatio");
+  assert.equal(skip.rewriteBound, true);
+  assert.ok(skip.residualBound >= 1000);
+  assert.ok(skip.estimatedRewrite > 8 * skip.estimatedSaved);
+  assert.equal(committed, false);
+});
+
+test("#162 rewrite ratio bound does not veto when residual tail can amortize the rewrite", async t => {
+  const largeExtra = (x) => {
+    const pair = x.nextStep();
+    x.append("step/start", pair);
+    x.append("assistant/message", {
+      ...pair,
+      stream: [],
+      message: createAssistantMessage({
+        source: x.agent.options,
+        content: [{ type: "text", text: "intermediate summary\n".repeat(3000) }],
+      }),
+    }, { surfaceOp: "append" });
+    x.append("step/end", pair);
+  };
+  const { engine, skip, committed } = await batch(t, { tail: 6500, prior: 1000, extraBetween: largeExtra });
+  assert.equal(engine.maxRewriteRatio, 8);
+  assert.equal(skip, undefined);
+  assert.equal(committed, true);
+});
+
+test("#162 cache evidence is confined to the observed route and endpoint", async t => {
+  const x = await setup(t);
+  delete x.engine.engineFor;
+  const a = { provider: "private-a", model: "a", baseURL: "custom+ipc://a" };
+  let route = a;
+  x.engine.providerRoute = () => route;
+  const events = [{ type: "assistant/message", data: { usage: { cacheReadTokens: 12 }, message: { source: a } } }];
+  assert.equal(x.engine.engineFor(x.agent, events).source, "observed-cache");
+  for (const change of [{ provider: "private-b" }, { model: "b" }, { baseURL: "custom+ipc://b" }]) {
+    route = { ...a, ...change };
+    assert.equal(x.engine.engineFor(x.agent).engine, "local");
+    assert.equal(x.engine.engineFor(x.agent, events).engine, "local");
+  }
+  route = a;
+  assert.equal(x.engine.engineFor(x.agent).source, "observed-cache");
+});
+
+test("#162 endpoint-free history cannot borrow the lookup endpoint or override proven usage", async t => {
+  const x = await setup(t);
+  delete x.engine.engineFor;
+  const model = { provider: "private", model: "same" };
+  const a = { ...model, baseURL: "custom+ipc://a" }, b = { ...model, baseURL: "custom+ipc://b" };
+  const usage = { type: "assistant/message", data: { usage: { cacheReadTokens: 12 }, message: { source: model } } };
+  const events = [usage];
+  const lookup = route => {
+    x.engine.providerRoute = () => route;
+    return x.engine.engineFor(x.agent, events);
+  };
+  const unknown = { engine: "local", source: "unknown" };
+  assert.deepEqual(lookup(b), unknown);
+  assert.deepEqual(lookup(a), unknown);
+  assert.equal(lookup(model).source, "observed-cache");
+  events.push({ type: "request/header", data: { header: { config: a } } }, usage);
+  assert.deepEqual(lookup(b), unknown);
+  assert.equal(lookup(a).source, "observed-cache");
+  events.push({ type: "request/header", data: { header: { config: model } } }, usage);
+  assert.deepEqual(lookup(b), unknown);
+  assert.equal(lookup(a).source, "observed-cache");
 });
