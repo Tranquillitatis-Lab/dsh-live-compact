@@ -195,8 +195,11 @@ export function prepareOffload(engine, exec, result, controller, settings, revis
   // without feeding the logged route's cost back into fold pressure.
   const latest = controller.latest || (request && !read && !large
     ? engine.ctx.tokenMeter.measure(agent.session).totalTokens : 0);
+  const trial = controller.readTrial && read && result.isError === false && !large && !exec.parent &&
+    (!exec.rootCallId || exec.rootCallId === callId) &&
+    !dispatches.some(event => event.data.isError || event.data.error) ? controller.readTrial : undefined;
   const base = read
-    ? readCap
+    ? trial?.floor(controller, agent.session) ?? readCap
     : computeBashIngressThreshold(
         controller.rates, cw, latest, policy.getCarrySteps(),
         POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS, policy.getOffloadPrior(), readCap,
@@ -217,7 +220,10 @@ export function prepareOffload(engine, exec, result, controller, settings, revis
     return cost;
   };
   const total = modern ? priceBlocks(result.content) : controller.estimate(text);
-  if (!large && total <= floor) return;
+  if (!large && total <= floor) {
+    if (trial && total > Math.max(readCap, settings.ingressMinTokens || 0)) trial.retainedStep = controller.steps;
+    return;
+  }
   const lines = text.split("\n");
   const receipt = !result.isError && (!result.value?.kind || result.value.kind === "promoted")
     ? backgroundJobReceipt(text, name) : undefined;
@@ -357,6 +363,7 @@ export function prepareOffload(engine, exec, result, controller, settings, revis
     publish(record) {
       if (!current()) return;
       controller.pending.set(target, policy.settings.preset === "experimental" ? policy.registerOffload() : controller.steps);
+      if (trial && controller.readTrial === trial) trial.track(target);
       // Eviction drops only the reference; its recorded trial remains unchanged.
       if (policy.settings.preset === "experimental")
         while (controller.pending.size > MAX_TRACKED_OFFLOADS)

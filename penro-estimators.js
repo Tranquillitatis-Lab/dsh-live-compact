@@ -59,6 +59,9 @@ export const POLICY_PRIORS = {
 
   // --- [Physical Engineering Cap] ---
   DEFAULT_READ_HARD_CAP: 12000, // single max tool-read physical cap
+  READ_TRIAL_MIN: 8, // completed read archives before estimating excess reuse
+  READ_TRIAL_MAX_BONUS: 6000, // opt-in only; never modifies the physical read cap
+  READ_TRIAL_PENDING: 256,
   MAX_BRAKING_READS: 2, // braking margin ceiling = 2 * readHardCap (24K) even under anomalies
   MAX_BRAKING_FRACTION: 0.35, // physical cap so braking margin never exceeds 35% of tiny windows
   BRAKING_P90_MULT: 2, // 2x high-quantile burst step for physical braking

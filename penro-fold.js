@@ -13,6 +13,7 @@ import { readable } from "./penro-structure-view.js";
 import { isCheckpointKind } from "./plan.js";
 import { paused } from "./penro-controls.js";
 import { hybridSettings } from "./settings.js";
+import { ReadFloorTrial } from "./penro-read-floor.js";
 import {
   PolicyController,
   resolveModelConservatism,
@@ -469,6 +470,9 @@ export class PenroSessionController {
     this.rates = resolvePriceRates(model, explicitRates, cost, { regime });
     const cw = options.cacheWriteMultiplier ?? (cost?.cacheWrite && cost.input > 0 ? cost.cacheWrite / cost.input : 1);
     this.cacheWriteMultiplier = Number.isFinite(cw) && cw > 0 ? cw : 1;
+    if (preset !== "latest" || process.env.SPINE_ADAPTIVE_READ_FLOOR !== "1") this.readTrial = undefined;
+    else if (!this.readTrial || !this.policy || this.routeKey !== routeKey || this.regime !== regime)
+      this.readTrial = new ReadFloorTrial();
     if (!this.policy || this.routeKey !== routeKey || this.regime !== regime) {
       this.observedRequests = this.observedCacheRead = this.consecutiveUncachedRequests = 0;
       this.uncachedObserved = false;
@@ -533,6 +537,7 @@ export class PenroSessionController {
     // A store can re-enter the very same object before a queued publication
     // runs. Rotate the token synchronously, even if configure never runs.
     this.session = new WeakRef(session);
+    this.readTrial = undefined;
     this.cancelCorrection();
     this.correctionFlush = undefined;
     this.busy = false;
@@ -621,6 +626,7 @@ export class PenroSessionController {
   recordReread(target) {
     const registeredAt = this.pending.get(target);
     if (!this.pending.delete(target)) return;
+    this.readTrial?.settle(target, true);
     if (this.policy.settings.preset === "experimental") this.policy.registerReread(registeredAt);
     else this.policy.onOffloadOutcome(true);
   }
@@ -823,6 +829,7 @@ export class PenroSessionController {
     for (const [key, step] of this.pending) {
       if (!force && this.steps - step < horizon) continue;
       this.pending.delete(key);
+      this.readTrial?.settle(key, false);
       this.policy.onOffloadOutcome(false);
     }
   }
