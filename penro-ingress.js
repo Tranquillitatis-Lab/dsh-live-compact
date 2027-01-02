@@ -166,11 +166,11 @@ export function offload(engine, exec, result, controller, settings) {
     return plan.publish();
 }
 
-export function prepareOffload(engine, exec, result, controller, settings, revisionNotice, previousRead) {
+export function prepareOffload(engine, exec, result, controller, settings, revisionNotice, previousRead, sources) {
   if (paused(controller.state)) return;
   const { name, callId, agent } = exec;
   const dispatches = name === "run_code" ? ptcDispatches(agent?.session, callId) : [];
-  const read = previousRead ?? readIngress(exec, result, dispatches);
+  const read = previousRead ?? readIngress(exec, result, dispatches, sources);
   if (
     controller.sealed(exec) ||
     !settings.ingressOffload ||

@@ -11,7 +11,7 @@ import { registerLiveCompactDock } from "./penro-dock.js";
 import { priceNotice, revisionPlan } from "./penro-revisions.js";
 import { prefixInspector } from "./penro-subagents.js";
 import { pendingIngressMetrics, prepareOffload } from "./penro-ingress.js";
-import { captureLegacyKind } from "./penro-ingress-kind.js";
+import { captureLegacyKind, weakToken } from "./penro-ingress-kind.js";
 
 const registries = new WeakMap(),
   streams = new WeakMap();
@@ -146,7 +146,8 @@ function register(tools, engines, pairing) {
       return JSON.stringify(await controller.execute(args, exec, action));
     },
   });
-  let stop, stopGuard, stopCapture;
+  const sources = new WeakMap();
+  let stop, stopGuard, stopCapture, stopSources;
   try {
     const denial = (exec) => {
       if (!exec.parent && (!exec.rootCallId || exec.rootCallId === exec.callId)) return;
@@ -168,8 +169,15 @@ function register(tools, engines, pairing) {
         return next();
       });
     }
+    // Optional host event: no source can be asserted by a program argument or return value.
+    stopSources = tools.ctx.on("tools/ptc-output-sources", (token, ids) => {
+      if (!weakToken(token)) return;
+      sources.set(token, sources.has(token) || !Array.isArray(ids) || !Object.isFrozen(ids) ? null : ids);
+    });
     // Run downstream policy first. Never override a veto or safe replacement.
     stop = tools.ctx.on("tools/post-execute", async (exec, result, next) => {
+      const ids = sources.get(exec.token);
+      sources.delete(exec.token);
       const decision = await next();
       const engine = owner(exec.agent);
       if (!engine) return decision;
@@ -180,7 +188,8 @@ function register(tools, engines, pairing) {
       try {
         const { agent } = exec, { session } = agent;
         const controller = sessionController(engine, agent, pairing);
-        const compute = (notice, read) => prepareOffload(engine, exec, result, controller, hybridSettings(engine.liveConfig), notice, read);
+        const compute = (notice, read) => prepareOffload(engine, exec, result, controller,
+          hybridSettings(engine.liveConfig), notice, read, ids);
         // An intact table may fit the window but still need a dependency
         // warning. Price declared revisions with their fallback from the
         // start. Ordinary observations need no history scan until offload.
@@ -220,6 +229,7 @@ function register(tools, engines, pairing) {
       }
     });
   } catch (error) {
+    stopSources?.();
     stopCapture?.();
     stopGuard?.();
     unregister?.();
@@ -227,6 +237,7 @@ function register(tools, engines, pairing) {
   }
   return () => {
     stop?.();
+    stopSources?.();
     stopCapture?.();
     stopGuard?.();
     unregister?.();
